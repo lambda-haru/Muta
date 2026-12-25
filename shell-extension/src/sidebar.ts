@@ -5,6 +5,7 @@ import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 
 import type { CompositorDbusService } from './compositorDbus.js';
 import type { DaemonClient } from './daemonClient.js';
+import { classifyHighPrivilege, HandoverManager } from './handover.js';
 import { renderMarkdownWidget } from './markdown.js';
 import type {
   AiOwner,
@@ -12,10 +13,29 @@ import type {
   ChatMessage,
   Decision,
   DirMode,
+  HandoverMode,
+  InheritMode,
   PolicyConfig,
   PolicyProfile,
+  SandboxDirMode,
   WindowInfo,
 } from './types.js';
+
+type PendingHandoverPrompt =
+  | {
+      type: 'handover';
+      window: WindowInfo;
+      kind: 'nautilus' | 'terminal' | 'other';
+      targetOwner: AiOwner;
+      detectedPath: string;
+      confident: boolean;
+      errorMsg?: string;
+    }
+  | {
+      type: 'reclaim_busy';
+      window: WindowInfo;
+      processes: string[];
+    };
 
 type SidebarTab = 'windows' | 'policy' | 'console' | 'chat';
 
@@ -23,6 +43,8 @@ export class MutaSidebar {
   private _settings: any;
   private _compositor: CompositorDbusService;
   private _daemon: DaemonClient;
+  private _handover: HandoverManager;
+  private _pendingHandover: PendingHandoverPrompt | null = null;
 
   private _root: any = null;
   private _edgeTrigger: any = null;
@@ -96,6 +118,11 @@ export class MutaSidebar {
     this._settings = settings;
     this._compositor = compositor;
     this._daemon = daemon;
+    this._handover = new HandoverManager(compositor, daemon, () => this.render());
+  }
+
+  handleWindowMapped(metaWindow: any): void {
+    this._handover.handleWindowMapped(metaWindow, this._policy);
   }
 
   setIndicatorActor(actor: any): void {
@@ -207,7 +234,7 @@ export class MutaSidebar {
 
     // Focusing another application window also dismisses an unpinned Overlay sidebar
     this._focusWindowId = global.display.connect('notify::focus-window', () => {
-      if (!this._visible || this._pushMode || this._pinned || this._approvals.length > 0) {
+      if (!this._visible || this._pushMode || this._pinned || this._approvals.length > 0 || this._pendingHandover !== null) {
         return;
       }
       const [px, py] = global.get_pointer();
@@ -225,6 +252,7 @@ export class MutaSidebar {
   disable(): void {
     this._cancelAutoHide();
     this._stopThinkingTimer();
+    this._handover.destroy();
     if (this._overviewShowingId) {
       Main.overview.disconnect(this._overviewShowingId);
       this._overviewShowingId = 0;
@@ -354,7 +382,12 @@ export class MutaSidebar {
         return GLib.SOURCE_REMOVE;
       }
       const [px, py] = global.get_pointer();
-      if (this._isPointInsideActor(this._root, px, py) || this._hasFocusedTextInput() || this._approvals.length > 0) {
+      if (
+        this._isPointInsideActor(this._root, px, py) ||
+        this._hasFocusedTextInput() ||
+        this._approvals.length > 0 ||
+        this._pendingHandover !== null
+      ) {
         return GLib.SOURCE_REMOVE;
       }
       this.hideOverlay();
@@ -1121,6 +1154,11 @@ export class MutaSidebar {
     if (!this._approvalBox) return;
     this._approvalBox.destroy_all_children();
 
+    // Render high-privilege handover / busy reclaim confirmation card if active
+    if (this._pendingHandover) {
+      this._renderHandoverPromptCard(this._pendingHandover);
+    }
+
     for (const req of this._approvals) {
       const card = new St.BoxLayout({ vertical: true, style_class: 'muta-card-approval' });
       card.add_child(new St.Label({ text: `[${req.category}] ${req.summary}` }));
@@ -1162,8 +1200,326 @@ export class MutaSidebar {
     }
   }
 
+  private _renderHandoverPromptCard(prompt: PendingHandoverPrompt): void {
+    const card = new St.BoxLayout({
+      vertical: true,
+      style_class: 'muta-card-handover',
+      x_expand: true,
+    });
+
+    if (prompt.type === 'reclaim_busy') {
+      const title = new St.Label({
+        text: `⚠ 実行中コマンドあり: ${prompt.window.title}`,
+        style_class: 'muta-handover-title',
+        x_expand: true,
+      });
+      const sub = new St.Label({
+        text: `隔離端末内で ${prompt.processes.join(', ')} が実行中です。終了して元のウィンドウへ戻しますか？`,
+        style_class: 'muta-handover-sub',
+        x_expand: true,
+      });
+      sub.clutter_text.line_wrap = true;
+      sub.clutter_text.line_wrap_mode = 2;
+      sub.clutter_text.ellipsize = 0;
+      card.add_child(title);
+      card.add_child(sub);
+
+      const row = new St.BoxLayout({ style_class: 'muta-tabs', x_expand: true });
+      const forceBtn = new St.Button({
+        label: '終了して元へ戻す',
+        style_class: 'muta-btn muta-btn-kill',
+        x_expand: true,
+      });
+      forceBtn.connect('clicked', () => {
+        const win = prompt.window;
+        this._pendingHandover = null;
+        this._renderApprovals();
+        this._handover.reclaimSandboxedWindow(win.id, win.metaWindow);
+      });
+      const cancelBtn = new St.Button({ label: 'キャンセル', style_class: 'muta-btn' });
+      cancelBtn.connect('clicked', () => {
+        this._pendingHandover = null;
+        this._renderApprovals();
+      });
+      row.add_child(forceBtn);
+      row.add_child(cancelBtn);
+      card.add_child(row);
+      this._approvalBox.add_child(card);
+      return;
+    }
+
+    const canSandbox = prompt.kind === 'nautilus' || prompt.kind === 'terminal';
+    const defMode: SandboxDirMode = this._policy?.windows.sandbox_default_dir_mode ?? 'rw';
+    const targetLabel = prompt.targetOwner === 'OWNER_SHARED' ? 'Shared' : 'AI';
+
+    card.add_child(
+      new St.Label({
+        text: `⚠ 高権限アプリの譲渡 (${targetLabel}): ${prompt.window.title}`,
+        style_class: 'muta-handover-title',
+        x_expand: true,
+      })
+    );
+    const desc = new St.Label({
+      text: canSandbox
+        ? 'そのまま渡すとホスト全体へアクセス可能になります。現在のフォルダのみに限定して隔離起動（置き換え）できます。'
+        : 'そのまま渡すとホスト全体へアクセス可能になります。続行しますか？',
+      style_class: 'muta-handover-sub',
+      x_expand: true,
+    });
+    desc.clutter_text.line_wrap = true;
+    desc.clutter_text.line_wrap_mode = 2;
+    desc.clutter_text.ellipsize = 0;
+    card.add_child(desc);
+
+    let pathEntry: any = null;
+    if (canSandbox) {
+      pathEntry = new St.Entry({
+        text: prompt.detectedPath || '',
+        hint_text: '隔離マウントするディレクトリパス (例: /home/...)',
+        style_class: 'muta-entry',
+        x_expand: true,
+        can_focus: true,
+      });
+      card.add_child(pathEntry);
+      if (!prompt.confident) {
+        const note = new St.Label({
+          text: '現在のディレクトリを自動特定できませんでした。パスを確認・入力してください。',
+          style_class: 'muta-handover-warn',
+          x_expand: true,
+        });
+        note.clutter_text.line_wrap = true;
+        note.clutter_text.line_wrap_mode = 2;
+        note.clutter_text.ellipsize = 0;
+        card.add_child(note);
+      }
+    }
+
+    if (prompt.errorMsg) {
+      const errLbl = new St.Label({
+        text: prompt.errorMsg,
+        style_class: 'muta-handover-err',
+        x_expand: true,
+      });
+      errLbl.clutter_text.line_wrap = true;
+      errLbl.clutter_text.line_wrap_mode = 2;
+      errLbl.clutter_text.ellipsize = 0;
+      card.add_child(errLbl);
+    }
+
+    if (canSandbox) {
+      const sbxRow = new St.BoxLayout({ style_class: 'muta-tabs', x_expand: true });
+      const launchWith = (mode: SandboxDirMode) => {
+        const chosenDir = (pathEntry?.get_text() || '').trim();
+        if (!chosenDir) {
+          this._pendingHandover = { ...prompt, errorMsg: '隔離起動するディレクトリパスを入力してください。' };
+          this._renderApprovals();
+          return;
+        }
+        this._handover
+          .launchSandboxedSwap(prompt.window, prompt.kind, chosenDir, mode, prompt.targetOwner)
+          .then(() => {
+            this._pendingHandover = null;
+            this._renderApprovals();
+            this.render();
+          })
+          .catch((err) => {
+            this._pendingHandover = { ...prompt, detectedPath: chosenDir, errorMsg: `隔離起動失敗: ${err}` };
+            this._renderApprovals();
+          });
+      };
+
+      const rwBtn = new St.Button({
+        label: '隔離起動 (RW)',
+        style_class: defMode === 'rw' ? 'muta-btn muta-btn-active' : 'muta-btn',
+        x_expand: true,
+      });
+      rwBtn.connect('clicked', () => launchWith('rw'));
+
+      const roBtn = new St.Button({
+        label: '隔離起動 (RO)',
+        style_class: defMode === 'ro' ? 'muta-btn muta-btn-active' : 'muta-btn',
+        x_expand: true,
+      });
+      roBtn.connect('clicked', () => launchWith('ro'));
+
+      sbxRow.add_child(rwBtn);
+      sbxRow.add_child(roBtn);
+      card.add_child(sbxRow);
+    }
+
+    const directRow = new St.BoxLayout({ style_class: 'muta-tabs', x_expand: true });
+    const directBtn = new St.Button({
+      label: 'そのまま渡す (⚠ フル権限)',
+      style_class: 'muta-btn muta-btn-warn',
+      x_expand: true,
+    });
+    directBtn.connect('clicked', () => {
+      const wid = prompt.window.id;
+      const tgt = prompt.targetOwner;
+      this._pendingHandover = null;
+      this._renderApprovals();
+      this._compositor.setWindowOwner(wid, tgt);
+    });
+
+    const cancelBtn = new St.Button({ label: 'キャンセル', style_class: 'muta-btn' });
+    cancelBtn.connect('clicked', () => {
+      this._pendingHandover = null;
+      this._renderApprovals();
+    });
+    directRow.add_child(directBtn);
+    directRow.add_child(cancelBtn);
+    card.add_child(directRow);
+
+    if (this._policy) {
+      const suppressBtn = new St.Button({
+        label: '次回からこの確認を表示しない (direct へ変更)',
+        style_class: 'muta-composer-ghost-btn',
+      });
+      suppressBtn.connect('clicked', () => {
+        if (!this._policy) return;
+        const u: PolicyConfig = JSON.parse(JSON.stringify(this._policy));
+        u.windows.warn_high_privilege_confirm = false;
+        if (prompt.kind === 'nautilus') u.windows.nautilus_handover_mode = 'direct';
+        if (prompt.kind === 'terminal') u.windows.terminal_handover_mode = 'direct';
+        this._daemon.updatePolicy(u).catch((e) => logError(e));
+        const wid = prompt.window.id;
+        const tgt = prompt.targetOwner;
+        this._pendingHandover = null;
+        this._renderApprovals();
+        this._compositor.setWindowOwner(wid, tgt);
+      });
+      card.add_child(suppressBtn);
+    }
+
+    this._approvalBox.add_child(card);
+  }
+
+  private _requestWindowOwnerChange(w: WindowInfo, targetOwner: AiOwner): void {
+    if (w.owner === targetOwner) return;
+
+    // Reclaiming back to USER
+    if (targetOwner === 'OWNER_USER') {
+      const sbxMeta = this._handover.getSandboxMeta(w.id);
+      if (sbxMeta && sbxMeta.originalWindowId > 0) {
+        this._handover
+          .checkBusyForReclaim(w.id)
+          .then((res) => {
+            if (res.busy && res.processes.length > 0) {
+              this._pendingHandover = {
+                type: 'reclaim_busy',
+                window: w,
+                processes: res.processes,
+              };
+              this._renderApprovals();
+              this.showOverlay();
+            } else {
+              this._handover.reclaimSandboxedWindow(w.id, w.metaWindow);
+            }
+          })
+          .catch(() => {
+            this._handover.reclaimSandboxedWindow(w.id, w.metaWindow);
+          });
+        return;
+      }
+      this._compositor.setWindowOwner(w.id, 'OWNER_USER');
+      return;
+    }
+
+    // Already inside a sandbox window (e.g. AI <-> Shared): switch directly
+    if (this._handover.getSandboxMeta(w.id)) {
+      this._compositor.setWindowOwner(w.id, targetOwner);
+      return;
+    }
+
+    const pol = this._policy;
+    if (targetOwner === 'OWNER_SHARED' && pol && !pol.windows.apply_handover_to_shared) {
+      this._compositor.setWindowOwner(w.id, targetOwner);
+      return;
+    }
+
+    const cls = classifyHighPrivilege(w.appId, pol);
+    if (!cls.isHighPrivilege || !cls.kind) {
+      this._compositor.setWindowOwner(w.id, targetOwner);
+      return;
+    }
+
+    const mode: HandoverMode =
+      cls.kind === 'nautilus'
+        ? (pol?.windows.nautilus_handover_mode ?? 'ask')
+        : cls.kind === 'terminal'
+          ? (pol?.windows.terminal_handover_mode ?? 'ask')
+          : 'direct';
+
+    if (mode === 'direct') {
+      if (pol && !pol.windows.warn_high_privilege_confirm) {
+        this._compositor.setWindowOwner(w.id, targetOwner);
+        return;
+      }
+      this._pendingHandover = {
+        type: 'handover',
+        window: w,
+        kind: cls.kind,
+        targetOwner,
+        detectedPath: '',
+        confident: false,
+      };
+      this._renderApprovals();
+      this.showOverlay();
+      return;
+    }
+
+    // `ask` or `sandbox_clone`: detect directory via daemon first
+    this._daemon
+      .detectWindowDirectory(w.id, w.pid ?? 0, w.appId, w.title)
+      .then((info) => {
+        if (mode === 'sandbox_clone' && info.confident && info.path && (cls.kind === 'nautilus' || cls.kind === 'terminal')) {
+          const dirMode: SandboxDirMode = pol?.windows.sandbox_default_dir_mode ?? 'rw';
+          this._handover
+            .launchSandboxedSwap(w, cls.kind, info.path, dirMode, targetOwner)
+            .catch((err) => {
+              this._pendingHandover = {
+                type: 'handover',
+                window: w,
+                kind: cls.kind as 'nautilus' | 'terminal' | 'other',
+                targetOwner,
+                detectedPath: info.path || '',
+                confident: false,
+                errorMsg: `自動隔離起動に失敗しました: ${err}`,
+              };
+              this._renderApprovals();
+              this.showOverlay();
+            });
+          return;
+        }
+        this._pendingHandover = {
+          type: 'handover',
+          window: w,
+          kind: cls.kind as 'nautilus' | 'terminal' | 'other',
+          targetOwner,
+          detectedPath: info.path || '',
+          confident: Boolean(info.confident && info.path),
+        };
+        this._renderApprovals();
+        this.showOverlay();
+      })
+      .catch(() => {
+        this._pendingHandover = {
+          type: 'handover',
+          window: w,
+          kind: cls.kind as 'nautilus' | 'terminal' | 'other',
+          targetOwner,
+          detectedPath: '',
+          confident: false,
+        };
+        this._renderApprovals();
+        this.showOverlay();
+      });
+  }
+
   private _renderWindowsTab(): void {
-    const windows = this._compositor.getManagedWindows();
+    const windows = this._compositor
+      .getManagedWindows()
+      .filter((w) => !this._handover.isParkedOriginal(w.id));
     this._bodyBox.add_child(
       new St.Label({ text: `Managed Windows (${windows.length})`, style_class: 'muta-section-title' })
     );
@@ -1200,6 +1556,41 @@ export class MutaSidebar {
     top.add_child(titleLabel);
     top.add_child(badge);
     card.add_child(top);
+
+    // Sandbox or High-Privilege Full-Host badge row
+    const sbxMeta = this._handover.getSandboxMeta(w.id);
+    if (sbxMeta) {
+      const sbxRow = new St.BoxLayout({ style_class: 'muta-tabs', x_expand: true });
+      sbxRow.add_child(
+        new St.Label({
+          text: `SANDBOX · ${sbxMeta.dirMode.toUpperCase()}`,
+          style_class: 'muta-badge muta-badge-sandbox',
+        })
+      );
+      const shortPath =
+        sbxMeta.targetDir.length > 30 ? `…${sbxMeta.targetDir.slice(-29)}` : sbxMeta.targetDir;
+      sbxRow.add_child(
+        new St.Label({
+          text: shortPath,
+          style_class: 'muta-sandbox-path',
+          x_expand: true,
+        })
+      );
+      card.add_child(sbxRow);
+    } else if (
+      w.owner !== 'OWNER_USER' &&
+      this._policy?.windows.warn_high_privilege_badge !== false &&
+      classifyHighPrivilege(w.appId, this._policy).isHighPrivilege
+    ) {
+      const warnRow = new St.BoxLayout({ style_class: 'muta-tabs', x_expand: true });
+      warnRow.add_child(
+        new St.Label({
+          text: '⚠ FULL HOST ACCESS',
+          style_class: 'muta-badge muta-badge-fullhost',
+        })
+      );
+      card.add_child(warnRow);
+    }
 
     // ClutterClone live preview for OWNER_AI / OWNER_SHARED windows (§3.1)
     if (w.owner !== 'OWNER_USER' && w.metaWindow) {
@@ -1245,7 +1636,7 @@ export class MutaSidebar {
         label: lbl,
         style_class: w.owner === ownerVal ? 'muta-btn muta-btn-active' : 'muta-btn',
       });
-      b.connect('clicked', () => this._compositor.setWindowOwner(w.id, ownerVal));
+      b.connect('clicked', () => this._requestWindowOwnerChange(w, ownerVal));
       controls.add_child(b);
     }
 
@@ -1333,6 +1724,88 @@ export class MutaSidebar {
     makeToggleRow('Sensitive Shortcuts', pol.gui.sensitive_shortcut_decision, (next) => {
       const u: PolicyConfig = JSON.parse(JSON.stringify(pol));
       u.gui.sensitive_shortcut_decision = next;
+      this._daemon.updatePolicy(u).catch((e) => logError(e));
+    });
+
+    // High-Privilege Handover & AI-Spawned Inheritance controls
+    this._bodyBox.add_child(
+      new St.Label({ text: 'High-Privilege Handover & Sandbox', style_class: 'muta-section-title' })
+    );
+
+    const makeCycleRow = <T extends string>(
+      label: string,
+      value: T,
+      order: readonly T[],
+      apply: (next: T) => void
+    ) => {
+      const row = new St.BoxLayout({ style_class: 'muta-card' });
+      row.add_child(new St.Label({ text: label, x_expand: true }));
+      const btn = new St.Button({ label: value.toUpperCase(), style_class: 'muta-btn muta-btn-active' });
+      btn.connect('clicked', () => {
+        const next = order[(order.indexOf(value) + 1) % order.length];
+        apply(next);
+      });
+      row.add_child(btn);
+      this._bodyBox.add_child(row);
+    };
+
+    const makeBoolRow = (label: string, value: boolean, apply: (next: boolean) => void) => {
+      const row = new St.BoxLayout({ style_class: 'muta-card' });
+      row.add_child(new St.Label({ text: label, x_expand: true }));
+      const btn = new St.Button({
+        label: value ? 'ON' : 'OFF',
+        style_class: value ? 'muta-btn muta-btn-active' : 'muta-btn',
+      });
+      btn.connect('clicked', () => apply(!value));
+      row.add_child(btn);
+      this._bodyBox.add_child(row);
+    };
+
+    const handoverOrder: readonly HandoverMode[] = ['ask', 'sandbox_clone', 'direct'];
+    makeCycleRow('Nautilus Handover', pol.windows.nautilus_handover_mode, handoverOrder, (next) => {
+      const u: PolicyConfig = JSON.parse(JSON.stringify(pol));
+      u.windows.nautilus_handover_mode = next;
+      this._daemon.updatePolicy(u).catch((e) => logError(e));
+    });
+    makeCycleRow('Terminal Handover', pol.windows.terminal_handover_mode, handoverOrder, (next) => {
+      const u: PolicyConfig = JSON.parse(JSON.stringify(pol));
+      u.windows.terminal_handover_mode = next;
+      this._daemon.updatePolicy(u).catch((e) => logError(e));
+    });
+    makeCycleRow<SandboxDirMode>(
+      'Sandbox Default Mode',
+      pol.windows.sandbox_default_dir_mode,
+      ['rw', 'ro'],
+      (next) => {
+        const u: PolicyConfig = JSON.parse(JSON.stringify(pol));
+        u.windows.sandbox_default_dir_mode = next;
+        this._daemon.updatePolicy(u).catch((e) => logError(e));
+      }
+    );
+    makeBoolRow('Apply Handover to Shared', pol.windows.apply_handover_to_shared, (next) => {
+      const u: PolicyConfig = JSON.parse(JSON.stringify(pol));
+      u.windows.apply_handover_to_shared = next;
+      this._daemon.updatePolicy(u).catch((e) => logError(e));
+    });
+    makeBoolRow('Direct Handover Confirm', pol.windows.warn_high_privilege_confirm, (next) => {
+      const u: PolicyConfig = JSON.parse(JSON.stringify(pol));
+      u.windows.warn_high_privilege_confirm = next;
+      this._daemon.updatePolicy(u).catch((e) => logError(e));
+    });
+    makeBoolRow('Full-Host Warning Badge', pol.windows.warn_high_privilege_badge, (next) => {
+      const u: PolicyConfig = JSON.parse(JSON.stringify(pol));
+      u.windows.warn_high_privilege_badge = next;
+      this._daemon.updatePolicy(u).catch((e) => logError(e));
+    });
+    makeBoolRow('Mask Sensitive $HOME Dirs', pol.windows.mask_sensitive_home_dirs, (next) => {
+      const u: PolicyConfig = JSON.parse(JSON.stringify(pol));
+      u.windows.mask_sensitive_home_dirs = next;
+      this._daemon.updatePolicy(u).catch((e) => logError(e));
+    });
+    const inheritOrder: readonly InheritMode[] = ['sandboxed_only', 'all_ai_spawned', 'off'];
+    makeCycleRow('Inherit AI-Spawned Windows', pol.windows.inherit_ai_spawned_windows, inheritOrder, (next) => {
+      const u: PolicyConfig = JSON.parse(JSON.stringify(pol));
+      u.windows.inherit_ai_spawned_windows = next;
       this._daemon.updatePolicy(u).catch((e) => logError(e));
     });
 

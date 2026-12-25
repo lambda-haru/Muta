@@ -26,6 +26,7 @@ from .errors import (
 )
 from .policy import PolicyEngine
 from .power import PowerManager
+from .sandbox_app import SandboxAppManager
 from .watchdog import AgentWatchdog
 
 DAEMON_BUS_NAME = "org.muta.AiDesktop.Daemon"
@@ -126,6 +127,37 @@ DAEMON_INTROSPECTION_XML = f"""
       <arg type='s' name='session_id' direction='in'/>
       <arg type='s' name='wayland_display' direction='in'/>
       <arg type='b' name='ok' direction='out'/>
+    </method>
+
+    <!-- Sandboxed GUI Handover & Process-Tree Ownership Tracking -->
+    <method name='DetectWindowDirectory'>
+      <arg type='t' name='window_id' direction='in'/>
+      <arg type='i' name='pid' direction='in'/>
+      <arg type='s' name='app_id' direction='in'/>
+      <arg type='s' name='title' direction='in'/>
+      <arg type='s' name='info_json' direction='out'/>
+    </method>
+    <method name='LaunchSandboxedApp'>
+      <arg type='s' name='kind' direction='in'/>
+      <arg type='s' name='target_dir' direction='in'/>
+      <arg type='s' name='dir_mode' direction='in'/>
+      <arg type='s' name='target_owner' direction='in'/>
+      <arg type='t' name='original_window_id' direction='in'/>
+      <arg type='s' name='wayland_display' direction='in'/>
+      <arg type='s' name='instance_json' direction='out'/>
+    </method>
+    <method name='CheckSandboxBusy'>
+      <arg type='s' name='sandbox_id' direction='in'/>
+      <arg type='s' name='busy_json' direction='out'/>
+    </method>
+    <method name='CloseSandbox'>
+      <arg type='s' name='sandbox_id' direction='in'/>
+      <arg type='b' name='ok' direction='out'/>
+    </method>
+    <method name='MatchWindowPid'>
+      <arg type='i' name='pid' direction='in'/>
+      <arg type='ai' name='ai_window_pids' direction='in'/>
+      <arg type='s' name='match_json' direction='out'/>
     </method>
 
     <!-- Agent / Chat / Approval / Audit -->
@@ -257,6 +289,7 @@ class MutaDaemonService:
         self.chats = ChatStore(path=chat_store_path)
         self.console = ConsoleManager(self.policy, self.audit, use_bwrap=use_bwrap)
         self.a11y = A11yService()
+        self.sandbox_apps = SandboxAppManager(self.policy, self.audit, a11y=self.a11y)
         self.agents = AgentDriverRegistry()
         self.compositor = CompositorClient()
         self.capture = CaptureService(
@@ -381,6 +414,7 @@ class MutaDaemonService:
     def stop(self) -> None:
         self.power.stop()
         self.watchdog.stop()
+        self.sandbox_apps.close_all()
         self.console.close_all()
         if self._conn is not None:
             for sub_id in self._signal_sub_ids:
@@ -500,6 +534,7 @@ class MutaDaemonService:
             "GetA11ySnapshot",
             "CaptureWindowPng",
             "ListAgentModels",
+            "DetectWindowDirectory",
         }
         if method_name in blocking_methods:
             threading.Thread(
@@ -644,6 +679,47 @@ class MutaDaemonService:
         if method == "ConsoleOpenExternalTerminal":
             ok = self.console.open_external_terminal(str(args[0]), wayland_display=str(args[1]))
             return GLib.Variant("(b)", (ok,))
+
+        if method == "DetectWindowDirectory":
+            window_id, pid, app_id, title = int(args[0]), int(args[1]), str(args[2]), str(args[3])
+            info = self.sandbox_apps.detect_directory(
+                window_id=window_id, pid=pid, app_id=app_id, title=title
+            )
+            return GLib.Variant("(s)", (json.dumps(info, ensure_ascii=False),))
+
+        if method == "LaunchSandboxedApp":
+            kind, target_dir, dir_mode, target_owner, orig_wid, wl_disp = (
+                str(args[0]),
+                str(args[1]),
+                str(args[2]),
+                str(args[3]),
+                int(args[4]),
+                str(args[5]),
+            )
+            mode_val = "ro" if dir_mode == "ro" else "rw"
+            inst = self.sandbox_apps.launch_sandboxed_app(
+                kind=kind,
+                target_dir=target_dir,
+                dir_mode=mode_val,
+                target_owner=target_owner,
+                original_window_id=orig_wid,
+                wayland_display=wl_disp,
+            )
+            return GLib.Variant("(s)", (json.dumps(inst, ensure_ascii=False),))
+
+        if method == "CheckSandboxBusy":
+            busy = self.sandbox_apps.check_busy(str(args[0]))
+            return GLib.Variant("(s)", (json.dumps(busy, ensure_ascii=False),))
+
+        if method == "CloseSandbox":
+            ok = self.sandbox_apps.close_sandbox(str(args[0]))
+            return GLib.Variant("(b)", (ok,))
+
+        if method == "MatchWindowPid":
+            pid = int(args[0])
+            ai_pids = [int(p) for p in args[1]]
+            res = self.sandbox_apps.match_pid(pid, ai_window_pids=ai_pids)
+            return GLib.Variant("(s)", (json.dumps(res, ensure_ascii=False),))
 
         if method == "SubmitChat":
             text, attached = str(args[0]), [int(x) for x in args[1]]

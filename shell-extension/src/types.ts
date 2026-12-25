@@ -1,10 +1,14 @@
 export type AiOwner = 'OWNER_USER' | 'OWNER_AI' | 'OWNER_SHARED';
 export type Decision = 'allow' | 'ask' | 'deny';
 export type DirMode = 'rw' | 'ro' | 'deny';
+export type SandboxDirMode = 'rw' | 'ro';
+export type HandoverMode = 'ask' | 'sandbox_clone' | 'direct';
+export type InheritMode = 'off' | 'sandboxed_only' | 'all_ai_spawned';
 export type PolicyProfile = 'strict' | 'balanced' | 'autonomous';
 
 export interface WindowInfo {
   id: number;
+  pid?: number;
   title: string;
   appId: string;
   owner: AiOwner;
@@ -34,6 +38,16 @@ export interface PolicyConfig {
     app_read_rules: Array<{ app_id_pattern: string; decision: Decision; reason: string }>;
     shared_passthrough_apps: string[];
     shared_auto_resume_sec: number;
+    nautilus_handover_mode: HandoverMode;
+    terminal_handover_mode: HandoverMode;
+    sandbox_default_dir_mode: SandboxDirMode;
+    apply_handover_to_shared: boolean;
+    warn_high_privilege_confirm: boolean;
+    warn_high_privilege_badge: boolean;
+    mask_sensitive_home_dirs: boolean;
+    sensitive_home_dirs: string[];
+    high_privilege_apps: string[];
+    inherit_ai_spawned_windows: InheritMode;
   };
   gui: {
     default_input: Decision;

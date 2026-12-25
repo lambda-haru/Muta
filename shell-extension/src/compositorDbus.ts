@@ -113,6 +113,7 @@ interface LocalWindowState {
 
 export interface CompositorCallbacks {
   onWindowsChanged: () => void;
+  onWindowMapped?: (metaWindow: any) => void;
   onApprovalRequested: (req: ApprovalRequest) => void;
   onDisconnectPrompt: (reason: string, aiWindowIds: number[]) => void;
   onChatMessage: (role: string, text: string, meta: Record<string, string>) => void;
@@ -249,7 +250,10 @@ export class CompositorDbusService {
       obj: wm,
       id: wm.connect('map', (_wm: any, actor: any) => {
         const win = actor?.get_meta_window?.();
-        if (win) this._trackWindow(win);
+        if (win) {
+          this._trackWindow(win);
+          this._callbacks.onWindowMapped?.(win);
+        }
         this._scheduleWindowsChanged();
       }),
     });
@@ -393,8 +397,10 @@ export class CompositorDbusService {
       const rect = win.get_frame_rect();
       const rawTitle = (win.get_title?.() || '').trim();
       const appId = win.get_gtk_application_id?.() || win.get_wm_class?.() || '';
+      const pid = typeof win.get_pid === 'function' ? Number(win.get_pid()) : 0;
       out.push({
         id,
+        pid,
         title: rawTitle || appId || '(untitled)',
         appId,
         owner: st.owner,

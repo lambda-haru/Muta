@@ -235,6 +235,80 @@ export class DaemonClient {
     return Boolean(ok);
   }
 
+  async detectWindowDirectory(
+    windowId: number,
+    pid: number,
+    appId: string,
+    title: string
+  ): Promise<{ path: string; confident: boolean; source: string; is_high_privilege: boolean; kind: string }> {
+    const [raw] = await this._callAsync(
+      'DetectWindowDirectory',
+      new GLib.Variant('(tiss)', [windowId, pid, appId, title]),
+      8000
+    );
+    return JSON.parse(raw);
+  }
+
+  async launchSandboxedApp(
+    kind: string,
+    targetDir: string,
+    dirMode: 'rw' | 'ro',
+    targetOwner: string,
+    originalWindowId: number
+  ): Promise<{
+    sandbox_id: string;
+    kind: string;
+    target_dir: string;
+    dir_mode: 'rw' | 'ro';
+    target_owner: string;
+    original_window_id: number;
+    bwrap_pid: number;
+    alive: boolean;
+  }> {
+    const waylandDisplay = GLib.getenv('WAYLAND_DISPLAY') || '';
+    const [raw] = await this._callAsync(
+      'LaunchSandboxedApp',
+      new GLib.Variant('(ssssts)', [kind, targetDir, dirMode, targetOwner, originalWindowId, waylandDisplay]),
+      10000
+    );
+    return JSON.parse(raw);
+  }
+
+  async checkSandboxBusy(sandboxId: string): Promise<{ busy: boolean; processes: string[] }> {
+    const [raw] = await this._callAsync('CheckSandboxBusy', new GLib.Variant('(s)', [sandboxId]));
+    return JSON.parse(raw);
+  }
+
+  async closeSandbox(sandboxId: string): Promise<boolean> {
+    const [ok] = await this._callAsync('CloseSandbox', new GLib.Variant('(s)', [sandboxId]));
+    return Boolean(ok);
+  }
+
+  async matchWindowPid(
+    pid: number,
+    aiWindowPids: number[]
+  ): Promise<{
+    matched: boolean;
+    source: 'sandbox' | 'ai_process_tree' | 'none';
+    sandbox?: {
+      sandbox_id: string;
+      kind: string;
+      target_dir: string;
+      dir_mode: 'rw' | 'ro';
+      target_owner: string;
+      original_window_id: number;
+      bwrap_pid: number;
+    };
+    ancestor_pid?: number;
+  }> {
+    const [raw] = await this._callAsync(
+      'MatchWindowPid',
+      new GLib.Variant('(iai)', [pid, aiWindowPids]),
+      3000
+    );
+    return JSON.parse(raw);
+  }
+
   async resolveApproval(
     reqId: string,
     approved: boolean,

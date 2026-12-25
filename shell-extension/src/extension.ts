@@ -29,6 +29,9 @@ export default class MutaExtension extends Extension {
         this._overlays?.syncWindows(wins);
         this._sidebar?.render();
       },
+      onWindowMapped: (metaWindow) => {
+        this._sidebar?.handleWindowMapped(metaWindow);
+      },
       onApprovalRequested: (req) => this._sidebar?.addApprovalRequest(req),
       onDisconnectPrompt: (reason, ids) => this._sidebar?.showDisconnectPrompt(reason, ids),
       onChatMessage: (role, text, meta) => this._sidebar?.appendChatMessage(role, text, meta),

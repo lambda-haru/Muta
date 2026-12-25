@@ -19,13 +19,45 @@ from typing import Any, Literal
 
 Decision = Literal["allow", "ask", "deny"]
 DirMode = Literal["rw", "ro", "deny"]
+SandboxDirMode = Literal["rw", "ro"]
+HandoverMode = Literal["ask", "sandbox_clone", "direct"]
+InheritMode = Literal["off", "sandboxed_only", "all_ai_spawned"]
 ProfileName = Literal["strict", "balanced", "autonomous"]
 ReadScope = Literal["flagged_only", "all_windows"]
 
 VALID_DECISIONS = {"allow", "ask", "deny"}
 VALID_DIR_MODES = {"rw", "ro", "deny"}
+VALID_SANDBOX_DIR_MODES = {"rw", "ro"}
+VALID_HANDOVER_MODES = {"ask", "sandbox_clone", "direct"}
+VALID_INHERIT_MODES = {"off", "sandboxed_only", "all_ai_spawned"}
 VALID_PROFILES = {"strict", "balanced", "autonomous"}
 VALID_READ_SCOPES = {"flagged_only", "all_windows"}
+
+
+def _default_high_privilege_apps() -> list[str]:
+    return [
+        "org.gnome.Nautilus*",
+        "*nautilus*",
+        "org.gnome.Ptyxis*",
+        "*ptyxis*",
+        "org.gnome.Terminal*",
+        "com.mitchellh.ghostty*",
+        "org.wezfurlong.wezterm*",
+        "*alacritty*",
+        "*kitty*",
+        "xterm*",
+    ]
+
+
+def _default_sensitive_home_dirs() -> list[str]:
+    return [
+        ".ssh",
+        ".gnupg",
+        ".aws",
+        ".local/share/keyrings",
+        ".config/muta",
+        ".gemini",
+    ]
 
 
 def default_policy_path() -> Path:
@@ -71,6 +103,16 @@ class WindowPolicy:
     app_read_rules: list[AppRule] = field(default_factory=list)
     shared_passthrough_apps: list[str] = field(default_factory=list)
     shared_auto_resume_sec: int = 0
+    nautilus_handover_mode: HandoverMode = "ask"
+    terminal_handover_mode: HandoverMode = "ask"
+    sandbox_default_dir_mode: SandboxDirMode = "rw"
+    apply_handover_to_shared: bool = True
+    warn_high_privilege_confirm: bool = True
+    warn_high_privilege_badge: bool = True
+    mask_sensitive_home_dirs: bool = True
+    sensitive_home_dirs: list[str] = field(default_factory=_default_sensitive_home_dirs)
+    high_privilege_apps: list[str] = field(default_factory=_default_high_privilege_apps)
+    inherit_ai_spawned_windows: InheritMode = "sandboxed_only"
 
 
 @dataclass
@@ -146,6 +188,14 @@ class PolicyConfig:
                     app_read_rules=_default_password_manager_rules(),
                     shared_passthrough_apps=[],
                     shared_auto_resume_sec=0,
+                    nautilus_handover_mode="sandbox_clone",
+                    terminal_handover_mode="sandbox_clone",
+                    sandbox_default_dir_mode="ro",
+                    apply_handover_to_shared=True,
+                    warn_high_privilege_confirm=True,
+                    warn_high_privilege_badge=True,
+                    mask_sensitive_home_dirs=True,
+                    inherit_ai_spawned_windows="sandboxed_only",
                 ),
                 gui=GuiPolicy(
                     default_input="ask",
@@ -177,6 +227,14 @@ class PolicyConfig:
                     app_read_rules=_default_password_manager_rules(),
                     shared_passthrough_apps=[],
                     shared_auto_resume_sec=0,
+                    nautilus_handover_mode="ask",
+                    terminal_handover_mode="ask",
+                    sandbox_default_dir_mode="rw",
+                    apply_handover_to_shared=True,
+                    warn_high_privilege_confirm=False,
+                    warn_high_privilege_badge=True,
+                    mask_sensitive_home_dirs=True,
+                    inherit_ai_spawned_windows="all_ai_spawned",
                 ),
                 gui=GuiPolicy(
                     default_input="allow",
@@ -227,6 +285,16 @@ class PolicyConfig:
                 "app_read_rules": [asdict(r) for r in self.windows.app_read_rules],
                 "shared_passthrough_apps": list(self.windows.shared_passthrough_apps),
                 "shared_auto_resume_sec": self.windows.shared_auto_resume_sec,
+                "nautilus_handover_mode": self.windows.nautilus_handover_mode,
+                "terminal_handover_mode": self.windows.terminal_handover_mode,
+                "sandbox_default_dir_mode": self.windows.sandbox_default_dir_mode,
+                "apply_handover_to_shared": self.windows.apply_handover_to_shared,
+                "warn_high_privilege_confirm": self.windows.warn_high_privilege_confirm,
+                "warn_high_privilege_badge": self.windows.warn_high_privilege_badge,
+                "mask_sensitive_home_dirs": self.windows.mask_sensitive_home_dirs,
+                "sensitive_home_dirs": list(self.windows.sensitive_home_dirs),
+                "high_privilege_apps": list(self.windows.high_privilege_apps),
+                "inherit_ai_spawned_windows": self.windows.inherit_ai_spawned_windows,
             },
             "gui": {
                 "default_input": self.gui.default_input,
@@ -291,6 +359,38 @@ class PolicyConfig:
                 base.windows.shared_passthrough_apps = [str(x) for x in w["shared_passthrough_apps"]]
             if "shared_auto_resume_sec" in w:
                 base.windows.shared_auto_resume_sec = max(0, int(w["shared_auto_resume_sec"]))
+            if "nautilus_handover_mode" in w:
+                m = str(w["nautilus_handover_mode"])
+                if m not in VALID_HANDOVER_MODES:
+                    raise ValueError(f"Invalid nautilus_handover_mode: {m}")
+                base.windows.nautilus_handover_mode = m  # type: ignore[assignment]
+            if "terminal_handover_mode" in w:
+                m = str(w["terminal_handover_mode"])
+                if m not in VALID_HANDOVER_MODES:
+                    raise ValueError(f"Invalid terminal_handover_mode: {m}")
+                base.windows.terminal_handover_mode = m  # type: ignore[assignment]
+            if "sandbox_default_dir_mode" in w:
+                dm = str(w["sandbox_default_dir_mode"])
+                if dm not in VALID_SANDBOX_DIR_MODES:
+                    raise ValueError(f"Invalid sandbox_default_dir_mode: {dm}")
+                base.windows.sandbox_default_dir_mode = dm  # type: ignore[assignment]
+            if "apply_handover_to_shared" in w:
+                base.windows.apply_handover_to_shared = bool(w["apply_handover_to_shared"])
+            if "warn_high_privilege_confirm" in w:
+                base.windows.warn_high_privilege_confirm = bool(w["warn_high_privilege_confirm"])
+            if "warn_high_privilege_badge" in w:
+                base.windows.warn_high_privilege_badge = bool(w["warn_high_privilege_badge"])
+            if "mask_sensitive_home_dirs" in w:
+                base.windows.mask_sensitive_home_dirs = bool(w["mask_sensitive_home_dirs"])
+            if "sensitive_home_dirs" in w:
+                base.windows.sensitive_home_dirs = [str(x) for x in w["sensitive_home_dirs"]]
+            if "high_privilege_apps" in w:
+                base.windows.high_privilege_apps = [str(x) for x in w["high_privilege_apps"]]
+            if "inherit_ai_spawned_windows" in w:
+                im = str(w["inherit_ai_spawned_windows"])
+                if im not in VALID_INHERIT_MODES:
+                    raise ValueError(f"Invalid inherit_ai_spawned_windows: {im}")
+                base.windows.inherit_ai_spawned_windows = im  # type: ignore[assignment]
 
         if "gui" in data and isinstance(data["gui"], dict):
             g = data["gui"]
@@ -334,6 +434,16 @@ class PolicyConfig:
             f"ai_read_scope = {_toml_str(self.windows.ai_read_scope)}",
             f"shared_passthrough_apps = {_toml_list(self.windows.shared_passthrough_apps)}",
             f"shared_auto_resume_sec = {self.windows.shared_auto_resume_sec}",
+            f"nautilus_handover_mode = {_toml_str(self.windows.nautilus_handover_mode)}",
+            f"terminal_handover_mode = {_toml_str(self.windows.terminal_handover_mode)}",
+            f"sandbox_default_dir_mode = {_toml_str(self.windows.sandbox_default_dir_mode)}",
+            f"apply_handover_to_shared = {'true' if self.windows.apply_handover_to_shared else 'false'}",
+            f"warn_high_privilege_confirm = {'true' if self.windows.warn_high_privilege_confirm else 'false'}",
+            f"warn_high_privilege_badge = {'true' if self.windows.warn_high_privilege_badge else 'false'}",
+            f"mask_sensitive_home_dirs = {'true' if self.windows.mask_sensitive_home_dirs else 'false'}",
+            f"sensitive_home_dirs = {_toml_list(self.windows.sensitive_home_dirs)}",
+            f"high_privilege_apps = {_toml_list(self.windows.high_privilege_apps)}",
+            f"inherit_ai_spawned_windows = {_toml_str(self.windows.inherit_ai_spawned_windows)}",
             "",
             "[gui]",
             f"default_input = {_toml_str(self.gui.default_input)}",

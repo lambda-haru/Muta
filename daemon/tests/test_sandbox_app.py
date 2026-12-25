@@ -1,0 +1,123 @@
+"""Tests for high-privilege app classification, sandboxed GUI bwrap argv, masking, and policy roundtrip."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from muta_daemon.policy import DirectoryRule, PolicyConfig, PolicyEngine
+from muta_daemon.sandbox_app import (
+    _extract_path_from_title,
+    build_sandbox_gui_bwrap_argv,
+    classify_high_privilege_app,
+)
+
+
+def test_policy_handover_fields_toml_roundtrip(tmp_path: Path) -> None:
+    pol_path = tmp_path / "policy.toml"
+    eng = PolicyEngine(pol_path)
+    cfg = eng.config
+    assert cfg.windows.nautilus_handover_mode == "ask"
+    assert cfg.windows.terminal_handover_mode == "ask"
+    assert cfg.windows.sandbox_default_dir_mode == "rw"
+    assert cfg.windows.apply_handover_to_shared is True
+    assert cfg.windows.warn_high_privilege_confirm is True
+    assert cfg.windows.warn_high_privilege_badge is True
+    assert cfg.windows.mask_sensitive_home_dirs is True
+    assert cfg.windows.inherit_ai_spawned_windows == "sandboxed_only"
+
+    d = cfg.to_dict()
+    d["windows"]["nautilus_handover_mode"] = "sandbox_clone"
+    d["windows"]["terminal_handover_mode"] = "direct"
+    d["windows"]["sandbox_default_dir_mode"] = "ro"
+    d["windows"]["apply_handover_to_shared"] = False
+    d["windows"]["warn_high_privilege_confirm"] = False
+    d["windows"]["inherit_ai_spawned_windows"] = "all_ai_spawned"
+    eng.update_from_dict(d)
+
+    eng2 = PolicyEngine(pol_path)
+    c2 = eng2.config
+    assert c2.windows.nautilus_handover_mode == "sandbox_clone"
+    assert c2.windows.terminal_handover_mode == "direct"
+    assert c2.windows.sandbox_default_dir_mode == "ro"
+    assert c2.windows.apply_handover_to_shared is False
+    assert c2.windows.warn_high_privilege_confirm is False
+    assert c2.windows.inherit_ai_spawned_windows == "all_ai_spawned"
+
+
+def test_classify_high_privilege_apps() -> None:
+    cfg = PolicyConfig.for_profile("balanced")
+    assert classify_high_privilege_app("org.gnome.Nautilus", cfg) == (True, "nautilus")
+    assert classify_high_privilege_app("org.gnome.Ptyxis", cfg) == (True, "terminal")
+    assert classify_high_privilege_app("Alacritty", cfg) == (True, "terminal")
+    assert classify_high_privilege_app("org.gnome.Calculator", cfg) == (False, "")
+
+
+def test_build_sandbox_gui_bwrap_mounts_and_subpath_masking(tmp_path: Path) -> None:
+    proj = tmp_path / "project"
+    secret = proj / "secrets"
+    readonly = proj / "docs"
+    proj.mkdir()
+    secret.mkdir()
+    readonly.mkdir()
+
+    cfg = PolicyConfig.for_profile("balanced")
+    cfg.console.network = "deny"
+    cfg.directories = [
+        DirectoryRule(str(secret), "deny"),
+        DirectoryRule(str(readonly), "ro"),
+    ]
+
+    argv = build_sandbox_gui_bwrap_argv(
+        kind="nautilus",
+        target_dir=str(proj),
+        dir_mode="rw",
+        policy=cfg,
+        wayland_display="wayland-1",
+        sandbox_id="sbx_test1",
+    )
+
+    assert "--unshare-net" in argv
+    assert "--bind" in argv
+    bind_idx = argv.index("--bind", argv.index("--unshare-net"))
+    assert argv[bind_idx + 1] == str(proj.resolve())
+    assert "--tmpfs" in argv[bind_idx:]
+    assert str(secret.resolve()) in argv
+    assert "--ro-bind" in argv[bind_idx:]
+    assert str(readonly.resolve()) in argv
+    assert "dbus-run-session" in argv
+    assert "--new-window" in argv
+    assert "--unsetenv" in argv
+    assert "DBUS_SESSION_BUS_ADDRESS" in argv
+
+
+def test_build_sandbox_gui_bwrap_masks_sensitive_home_dirs(monkeypatch, tmp_path: Path) -> None:
+    fake_home = tmp_path / "home"
+    ssh_dir = fake_home / ".ssh"
+    ssh_dir.mkdir(parents=True)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+
+    cfg = PolicyConfig.for_profile("balanced")
+    cfg.windows.mask_sensitive_home_dirs = True
+    cfg.windows.sensitive_home_dirs = [".ssh"]
+
+    argv = build_sandbox_gui_bwrap_argv(
+        kind="terminal",
+        target_dir=str(fake_home),
+        dir_mode="rw",
+        policy=cfg,
+        wayland_display="wayland-1",
+        sandbox_id="sbx_test2",
+    )
+
+    # $HOME mounted RW, but ~/.ssh masked with --tmpfs afterwards
+    target_idx = argv.index(str(fake_home.resolve()))
+    tail = argv[target_idx:]
+    assert "--tmpfs" in tail
+    assert str(ssh_dir.resolve()) in tail
+    assert "--share-net" in argv
+
+
+def test_extract_path_from_terminal_title(tmp_path: Path) -> None:
+    sub = tmp_path / "work"
+    sub.mkdir()
+    assert _extract_path_from_title(f"haruhiro@ubuntu:{sub}") == str(sub.resolve())

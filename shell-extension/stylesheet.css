@@ -121,6 +121,63 @@
   color: #fcd34d;
 }
 
+.muta-badge-sandbox {
+  background-color: rgba(16, 185, 129, 0.28);
+  border: 1px solid rgba(52, 211, 153, 0.55);
+  color: #6ee7b7;
+}
+
+.muta-badge-fullhost {
+  background-color: rgba(239, 68, 68, 0.25);
+  border: 1px solid rgba(248, 113, 113, 0.65);
+  color: #fca5a5;
+}
+
+.muta-sandbox-path {
+  font-size: 10px;
+  font-family: monospace;
+  color: #94a3b8;
+}
+
+.muta-card-handover {
+  background-color: rgba(245, 158, 11, 0.14);
+  border: 1px solid rgba(251, 191, 36, 0.65);
+  border-radius: 10px;
+  padding: 9px 10px;
+  spacing: 6px;
+}
+
+.muta-handover-title {
+  font-size: 12px;
+  font-weight: 700;
+  color: #fde68a;
+}
+
+.muta-handover-sub {
+  font-size: 11px;
+  color: #e2e8f0;
+}
+
+.muta-handover-warn {
+  font-size: 10px;
+  color: #fbbf24;
+}
+
+.muta-handover-err {
+  font-size: 10px;
+  color: #fca5a5;
+}
+
+.muta-btn-warn {
+  background-color: rgba(217, 119, 6, 0.35);
+  border: 1px solid rgba(251, 191, 36, 0.65);
+  color: #fef3c7;
+}
+
+.muta-btn-warn:hover {
+  background-color: rgba(217, 119, 6, 0.55);
+}
+
 .muta-entry {
   background-color: rgba(10, 13, 19, 0.9);
   border: 1px solid rgba(255, 255, 255, 0.18);
