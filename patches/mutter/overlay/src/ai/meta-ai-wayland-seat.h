@@ -11,6 +11,7 @@
 #include <stdint.h>
 #include <wayland-server.h>
 
+#include "wayland/meta-wayland-text-input.h"
 #include "wayland/meta-wayland-types.h"
 
 typedef struct _MetaAiWaylandSeat MetaAiWaylandSeat;
@@ -38,5 +39,11 @@ gboolean meta_ai_wayland_seat_key_event (MetaAiWaylandSeat  *ai_seat,
                                          MetaWaylandSurface *surface,
                                          uint32_t            keyval,
                                          gboolean            pressed);
+
+gboolean meta_ai_wayland_seat_type_utf8_fallback (MetaAiWaylandSeat  *ai_seat,
+                                                  MetaWaylandSurface *surface,
+                                                  const char         *utf8_text);
+
+MetaWaylandTextInput * meta_ai_wayland_seat_get_text_input (MetaAiWaylandSeat *ai_seat);
 
 void meta_ai_wayland_seat_release_all (MetaAiWaylandSeat *ai_seat);

@@ -433,10 +433,10 @@ index 761896b..468c2a3 100644
  void meta_window_uninhibit_mapped (MetaWindow *window);
  
 diff --git a/src/wayland/meta-wayland-keyboard.c b/src/wayland/meta-wayland-keyboard.c
-index 8d7849c..8b783bc 100644
+index 8d7849c..2852c39 100644
 --- a/src/wayland/meta-wayland-keyboard.c
 +++ b/src/wayland/meta-wayland-keyboard.c
-@@ -890,3 +890,155 @@ meta_wayland_keyboard_get_focus_surface (MetaWaylandKeyboard *keyboard)
+@@ -890,3 +890,261 @@ meta_wayland_keyboard_get_focus_surface (MetaWaylandKeyboard *keyboard)
  {
    return keyboard->focus_surface;
  }
@@ -451,9 +451,33 @@ index 8d7849c..8b783bc 100644
 +}
 +
 +gboolean
++meta_wayland_keyboard_has_client_resources (MetaWaylandKeyboard *keyboard,
++                                            struct wl_client    *client)
++{
++  struct wl_resource *resource;
++
++  if (!keyboard || !client)
++    return FALSE;
++
++  wl_resource_for_each (resource, &keyboard->resource_list)
++    {
++      if (wl_resource_get_client (resource) == client)
++        return TRUE;
++    }
++  wl_resource_for_each (resource, &keyboard->focus_resource_list)
++    {
++      if (wl_resource_get_client (resource) == client)
++        return TRUE;
++    }
++
++  return FALSE;
++}
++
++gboolean
 +meta_wayland_keyboard_find_keycode_for_keyval (MetaWaylandKeyboard *keyboard,
 +                                               uint32_t             keyval,
-+                                               uint32_t            *keycode_out)
++                                               uint32_t            *keycode_out,
++                                               gboolean            *needs_shift_out)
 +{
 +  struct xkb_keymap *keymap;
 +  xkb_keycode_t min_kc, max_kc;
@@ -466,22 +490,27 @@ index 8d7849c..8b783bc 100644
 +  min_kc = xkb_keymap_min_keycode (keymap);
 +  max_kc = xkb_keymap_max_keycode (keymap);
 +
-+  for (xkb_keycode_t kc = min_kc; kc <= max_kc; kc++)
++  /* Search level 0 first (unshifted), then level 1 (Shift), then higher levels */
++  for (xkb_level_index_t target_lv = 0; target_lv < 4; target_lv++)
 +    {
-+      xkb_layout_index_t n_layouts = xkb_keymap_num_layouts_for_key (keymap, kc);
-+      for (xkb_layout_index_t l = 0; l < n_layouts; l++)
++      for (xkb_keycode_t kc = min_kc; kc <= max_kc; kc++)
 +        {
-+          xkb_level_index_t n_levels = xkb_keymap_num_levels_for_key (keymap, kc, l);
-+          for (xkb_level_index_t lv = 0; lv < n_levels; lv++)
++          xkb_layout_index_t n_layouts = xkb_keymap_num_layouts_for_key (keymap, kc);
++          for (xkb_layout_index_t l = 0; l < n_layouts; l++)
 +            {
++              xkb_level_index_t n_levels = xkb_keymap_num_levels_for_key (keymap, kc, l);
++              if (target_lv >= n_levels)
++                continue;
 +              const xkb_keysym_t *syms = NULL;
-+              int n_syms = xkb_keymap_key_get_syms_by_level (keymap, kc, l, lv, &syms);
++              int n_syms = xkb_keymap_key_get_syms_by_level (keymap, kc, l, target_lv, &syms);
 +              for (int i = 0; i < n_syms; i++)
 +                {
 +                  if (syms[i] == (xkb_keysym_t) keyval)
 +                    {
 +                      if (keycode_out)
 +                        *keycode_out = (uint32_t) (kc >= 8 ? kc - 8 : kc);
++                      if (needs_shift_out)
++                        *needs_shift_out = (target_lv == 1);
 +                      return TRUE;
 +                    }
 +                }
@@ -490,6 +519,83 @@ index 8d7849c..8b783bc 100644
 +    }
 +
 +  return FALSE;
++}
++
++gboolean
++meta_wayland_keyboard_ai_update_xkb_key (MetaWaylandKeyboard *keyboard,
++                                         uint32_t             keycode,
++                                         gboolean             pressed,
++                                         uint32_t            *mods_depressed,
++                                         uint32_t            *mods_latched,
++                                         uint32_t            *mods_locked,
++                                         uint32_t            *group)
++{
++  struct xkb_state *state;
++  enum xkb_state_component changed;
++
++  g_return_val_if_fail (META_IS_WAYLAND_KEYBOARD (keyboard), FALSE);
++  state = keyboard->xkb_info.state;
++  if (!state)
++    return FALSE;
++
++  changed = xkb_state_update_key (state, (xkb_keycode_t) (keycode + 8),
++                                  pressed ? XKB_KEY_DOWN : XKB_KEY_UP);
++
++  if (mods_depressed)
++    *mods_depressed = xkb_state_serialize_mods (state, XKB_STATE_MODS_DEPRESSED);
++  if (mods_latched)
++    *mods_latched = xkb_state_serialize_mods (state, XKB_STATE_MODS_LATCHED);
++  if (mods_locked)
++    *mods_locked = xkb_state_serialize_mods (state, XKB_STATE_MODS_LOCKED);
++  if (group)
++    *group = xkb_state_serialize_layout (state, XKB_STATE_LAYOUT_EFFECTIVE);
++
++  return (changed & (XKB_STATE_MODS_DEPRESSED |
++                     XKB_STATE_MODS_LATCHED |
++                     XKB_STATE_MODS_LOCKED |
++                     XKB_STATE_LAYOUT_EFFECTIVE)) != 0;
++}
++
++void
++meta_wayland_keyboard_ai_reset_xkb_state (MetaWaylandKeyboard *keyboard)
++{
++  g_return_if_fail (META_IS_WAYLAND_KEYBOARD (keyboard));
++  if (keyboard->xkb_info.keymap)
++    {
++      g_clear_pointer (&keyboard->xkb_info.state, xkb_state_unref);
++      keyboard->xkb_info.state = xkb_state_new (keyboard->xkb_info.keymap);
++    }
++}
++
++void
++meta_wayland_keyboard_ai_send_modifiers (MetaWaylandKeyboard *keyboard,
++                                         MetaWaylandSurface  *surface,
++                                         uint32_t             serial,
++                                         uint32_t             mods_depressed,
++                                         uint32_t             mods_latched,
++                                         uint32_t             mods_locked,
++                                         uint32_t             group)
++{
++  struct wl_client *client;
++  struct wl_resource *resource;
++
++  if (!keyboard || !surface || !surface->resource)
++    return;
++
++  client = wl_resource_get_client (surface->resource);
++
++  wl_resource_for_each (resource, &keyboard->resource_list)
++    {
++      if (wl_resource_get_client (resource) == client)
++        wl_keyboard_send_modifiers (resource, serial,
++                                    mods_depressed, mods_latched, mods_locked, group);
++    }
++  wl_resource_for_each (resource, &keyboard->focus_resource_list)
++    {
++      if (wl_resource_get_client (resource) == client)
++        wl_keyboard_send_modifiers (resource, serial,
++                                    mods_depressed, mods_latched, mods_locked, group);
++    }
 +}
 +
 +void
@@ -593,10 +699,10 @@ index 8d7849c..8b783bc 100644
 +  return sent;
 +}
 diff --git a/src/wayland/meta-wayland-keyboard.h b/src/wayland/meta-wayland-keyboard.h
-index 99a0b5b..856c2cb 100644
+index 99a0b5b..0a399f1 100644
 --- a/src/wayland/meta-wayland-keyboard.h
 +++ b/src/wayland/meta-wayland-keyboard.h
-@@ -85,3 +85,25 @@ gboolean meta_wayland_keyboard_can_popup (MetaWaylandKeyboard *keyboard,
+@@ -85,3 +85,47 @@ gboolean meta_wayland_keyboard_can_popup (MetaWaylandKeyboard *keyboard,
  
  META_EXPORT_TEST
  MetaWaylandSurface * meta_wayland_keyboard_get_focus_surface (MetaWaylandKeyboard *keyboard);
@@ -604,9 +710,23 @@ index 99a0b5b..856c2cb 100644
 +void meta_wayland_keyboard_send_keymap_to_resource (MetaWaylandKeyboard *keyboard,
 +                                                    struct wl_resource  *resource);
 +
++gboolean meta_wayland_keyboard_has_client_resources (MetaWaylandKeyboard *keyboard,
++                                                     struct wl_client    *client);
++
 +gboolean meta_wayland_keyboard_find_keycode_for_keyval (MetaWaylandKeyboard *keyboard,
 +                                                        uint32_t             keyval,
-+                                                        uint32_t            *keycode_out);
++                                                        uint32_t            *keycode_out,
++                                                        gboolean            *needs_shift_out);
++
++gboolean meta_wayland_keyboard_ai_update_xkb_key (MetaWaylandKeyboard *keyboard,
++                                                  uint32_t             keycode,
++                                                  gboolean             pressed,
++                                                  uint32_t            *mods_depressed,
++                                                  uint32_t            *mods_latched,
++                                                  uint32_t            *mods_locked,
++                                                  uint32_t            *group);
++
++void meta_wayland_keyboard_ai_reset_xkb_state (MetaWaylandKeyboard *keyboard);
 +
 +void meta_wayland_keyboard_ai_send_enter (MetaWaylandKeyboard *keyboard,
 +                                          MetaWaylandSurface  *surface,
@@ -615,6 +735,14 @@ index 99a0b5b..856c2cb 100644
 +void meta_wayland_keyboard_ai_send_leave (MetaWaylandKeyboard *keyboard,
 +                                          MetaWaylandSurface  *surface,
 +                                          uint32_t             serial);
++
++void meta_wayland_keyboard_ai_send_modifiers (MetaWaylandKeyboard *keyboard,
++                                              MetaWaylandSurface  *surface,
++                                              uint32_t             serial,
++                                              uint32_t             mods_depressed,
++                                              uint32_t             mods_latched,
++                                              uint32_t             mods_locked,
++                                              uint32_t             group);
 +
 +gboolean meta_wayland_keyboard_ai_send_key (MetaWaylandKeyboard *keyboard,
 +                                            MetaWaylandSurface  *surface,
@@ -671,7 +799,7 @@ index fa6abe3..f4f4d3e 100644
        event_type == CLUTTER_TOUCH_BEGIN)
      {
 diff --git a/src/wayland/meta-wayland-text-input.c b/src/wayland/meta-wayland-text-input.c
-index aac1b88..fd2b98e 100644
+index aac1b88..7d172af 100644
 --- a/src/wayland/meta-wayland-text-input.c
 +++ b/src/wayland/meta-wayland-text-input.c
 @@ -20,6 +20,7 @@
@@ -682,7 +810,7 @@ index aac1b88..fd2b98e 100644
  
  #include <wayland-server.h>
  
-@@ -971,3 +972,68 @@ meta_wayland_text_input_handle_event (MetaWaylandTextInput *text_input,
+@@ -971,3 +972,63 @@ meta_wayland_text_input_handle_event (MetaWaylandTextInput *text_input,
  
    return retval;
  }
@@ -712,6 +840,17 @@ index aac1b88..fd2b98e 100644
 +      return FALSE;
 +    }
 +
++  /* Only commit via zwp_text_input_v3 when this text-input instance is actively
++   * focused and enabled on the target surface; otherwise clients ignore commit_string
++   * due to mismatched serials or disabled state.
++   */
++  if (text_input->surface != surface || !text_input->enabled)
++    {
++      g_set_error (error, META_AI_SEAT_ERROR, META_AI_SEAT_ERROR_UNSUPPORTED,
++                   "zwp_text_input_v3 is not actively enabled on target surface");
++      return FALSE;
++    }
++
 +  client = wl_resource_get_client (surface->resource);
 +
 +  wl_resource_for_each (resource, &text_input->focus_resource_list)
@@ -728,24 +867,8 @@ index aac1b88..fd2b98e 100644
 +
 +  if (!sent)
 +    {
-+      wl_resource_for_each (resource, &text_input->resource_list)
-+        {
-+          if (wl_resource_get_client (resource) == client)
-+            {
-+              uint32_t serial = GPOINTER_TO_UINT (g_hash_table_lookup (text_input->resource_serials, resource));
-+              zwp_text_input_v3_send_enter (resource, surface->resource);
-+              zwp_text_input_v3_send_preedit_string (resource, NULL, 0, 0);
-+              zwp_text_input_v3_send_commit_string (resource, utf8_text);
-+              zwp_text_input_v3_send_done (resource, serial);
-+              sent = TRUE;
-+            }
-+        }
-+    }
-+
-+  if (!sent)
-+    {
 +      g_set_error (error, META_AI_SEAT_ERROR, META_AI_SEAT_ERROR_UNSUPPORTED,
-+                   "Client has no bound zwp_text_input_v3 resource");
++                   "Client has no focused zwp_text_input_v3 resource");
 +      return FALSE;
 +    }
 +

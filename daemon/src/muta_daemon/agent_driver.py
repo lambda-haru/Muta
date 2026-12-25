@@ -128,13 +128,15 @@ class AgyCliDriver(AgentDriver):
 
         system_hint = (
             "You are controlling the Muta AI Desktop via the `muta-desktop` MCP server. "
-            "Use `desktop_get_a11y_tree`, `desktop_capture_window`, `desktop_pointer_action`, "
-            "`desktop_type_text`, `console_exec`, etc. to fulfill the user's request."
+            "Start with `desktop_list_windows` to inspect AI-visible windows (id, title, owner, geometry). "
+            "For GUI observation use `desktop_get_a11y_tree(window_id)` and/or `desktop_capture_window(window_id, overlay_som=True)`. "
+            "For GUI input on OWNER_AI or OWNER_SHARED windows use `desktop_click_ref`, `desktop_pointer_action`, "
+            "`desktop_type_text`, and `desktop_key_event`. Use `console_exec` for sandboxed shell commands."
         )
         ctx_line = (
             f"Currently visible/AI-managed window IDs: {attached_window_ids}"
             if attached_window_ids
-            else "No windows are currently handed to AI (use desktop://windows or console_exec as needed)."
+            else "No windows are currently handed to AI (call `desktop_list_windows` or `console_exec` as needed)."
         )
         prompt = f"{system_hint}\n{ctx_line}\n\nUser request:\n{text}"
 

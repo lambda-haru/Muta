@@ -21,6 +21,8 @@
 #include <linux/input-event-codes.h>
 #include <string.h>
 #include <wayland-server.h>
+#include <xkbcommon/xkbcommon-keysyms.h>
+#include <xkbcommon/xkbcommon.h>
 
 #include "wayland/meta-wayland-data-device.h"
 #include "wayland/meta-wayland-data-device-primary.h"
@@ -256,6 +258,23 @@ ensure_pointer_focus (MetaAiWaylandSeat  *ai_seat,
     }
 }
 
+/* Hybrid keyboard lookup: prefer client's seat1 wl_keyboard, else seat0 fallback. */
+static MetaWaylandKeyboard *
+resolve_keyboard_for_client (MetaAiWaylandSeat *ai_seat,
+                             struct wl_client  *client)
+{
+  if (ai_seat->base.keyboard &&
+      meta_wayland_keyboard_has_client_resources (ai_seat->base.keyboard, client))
+    return ai_seat->base.keyboard;
+
+  if (ai_seat->compositor && ai_seat->compositor->seat &&
+      ai_seat->compositor->seat->keyboard &&
+      meta_wayland_keyboard_has_client_resources (ai_seat->compositor->seat->keyboard, client))
+    return ai_seat->compositor->seat->keyboard;
+
+  return NULL;
+}
+
 static void
 ensure_keyboard_focus (MetaAiWaylandSeat  *ai_seat,
                        MetaWaylandSurface *surface)
@@ -267,13 +286,13 @@ ensure_keyboard_focus (MetaAiWaylandSeat  *ai_seat,
 
   if (ai_seat->keyboard_focus && ai_seat->keyboard_focus->resource)
     {
-      uint32_t serial = wl_display_next_serial (display);
-      if (ai_seat->base.keyboard)
-        meta_wayland_keyboard_ai_send_leave (ai_seat->base.keyboard,
-                                             ai_seat->keyboard_focus, serial);
-      if (ai_seat->compositor->seat && ai_seat->compositor->seat->keyboard)
-        meta_wayland_keyboard_ai_send_leave (ai_seat->compositor->seat->keyboard,
-                                             ai_seat->keyboard_focus, serial);
+      struct wl_client *old_client = wl_resource_get_client (ai_seat->keyboard_focus->resource);
+      MetaWaylandKeyboard *old_kb = resolve_keyboard_for_client (ai_seat, old_client);
+      if (old_kb)
+        {
+          uint32_t serial = wl_display_next_serial (display);
+          meta_wayland_keyboard_ai_send_leave (old_kb, ai_seat->keyboard_focus, serial);
+        }
 
       wl_list_remove (&ai_seat->keyboard_focus_destroy.link);
       wl_list_init (&ai_seat->keyboard_focus_destroy.link);
@@ -282,15 +301,22 @@ ensure_keyboard_focus (MetaAiWaylandSeat  *ai_seat,
 
   if (surface && surface->resource)
     {
+      struct wl_client *client = wl_resource_get_client (surface->resource);
+      MetaWaylandKeyboard *kb = resolve_keyboard_for_client (ai_seat, client);
       uint32_t serial = wl_display_next_serial (display);
 
       ai_seat->keyboard_focus = surface;
       wl_resource_add_destroy_listener (surface->resource, &ai_seat->keyboard_focus_destroy);
 
-      if (ai_seat->base.keyboard)
-        meta_wayland_keyboard_ai_send_enter (ai_seat->base.keyboard, surface, serial);
-      if (ai_seat->compositor->seat && ai_seat->compositor->seat->keyboard)
-        meta_wayland_keyboard_ai_send_enter (ai_seat->compositor->seat->keyboard, surface, serial);
+      if (kb)
+        meta_wayland_keyboard_ai_send_enter (kb, surface, serial);
+      if (ai_seat->base.text_input)
+        meta_wayland_text_input_set_focus (ai_seat->base.text_input, surface);
+    }
+  else
+    {
+      if (ai_seat->base.text_input)
+        meta_wayland_text_input_set_focus (ai_seat->base.text_input, NULL);
     }
 }
 
@@ -400,6 +426,7 @@ meta_ai_wayland_seat_pointer_move (MetaAiWaylandSeat  *ai_seat,
                               wl_fixed_from_double (rel_y));
     }
   send_pointer_frame_list (list);
+  wl_display_flush_clients (ai_seat->compositor->wayland_display);
   return TRUE;
 }
 
@@ -450,6 +477,7 @@ meta_ai_wayland_seat_pointer_button (MetaAiWaylandSeat  *ai_seat,
                                       : WL_POINTER_BUTTON_STATE_RELEASED);
     }
   send_pointer_frame_list (list);
+  wl_display_flush_clients (ai_seat->compositor->wayland_display);
   return TRUE;
 }
 
@@ -484,27 +512,27 @@ meta_ai_wayland_seat_pointer_scroll (MetaAiWaylandSeat  *ai_seat,
                               wl_fixed_from_double (dx));
     }
   send_pointer_frame_list (list);
+  wl_display_flush_clients (ai_seat->compositor->wayland_display);
   return TRUE;
 }
 
-gboolean
-meta_ai_wayland_seat_key_event (MetaAiWaylandSeat  *ai_seat,
-                                MetaWaylandSurface *surface,
-                                uint32_t            keyval,
-                                gboolean            pressed)
+static gboolean
+send_evdev_keycode (MetaAiWaylandSeat  *ai_seat,
+                    MetaWaylandSurface *surface,
+                    uint32_t            keycode,
+                    gboolean            pressed)
 {
-  uint32_t keycode = 0;
+  struct wl_client *client;
+  MetaWaylandKeyboard *target_kb;
   uint32_t serial;
   uint32_t t;
+  uint32_t mods_depressed = 0, mods_latched = 0, mods_locked = 0, group = 0;
+  gboolean mods_changed;
+  gboolean sent;
 
-  if (!ai_seat || !surface || !surface->resource)
-    return FALSE;
-
-  if (!ai_seat->base.keyboard)
-    return FALSE;
-
-  if (!meta_wayland_keyboard_find_keycode_for_keyval (ai_seat->base.keyboard,
-                                                      keyval, &keycode))
+  client = wl_resource_get_client (surface->resource);
+  target_kb = resolve_keyboard_for_client (ai_seat, client);
+  if (!target_kb)
     return FALSE;
 
   ensure_keyboard_focus (ai_seat, surface);
@@ -527,16 +555,101 @@ meta_ai_wayland_seat_key_event (MetaAiWaylandSeat  *ai_seat,
         }
     }
 
-  /* Prefer native seat1 wl_keyboard; fall back to seat0 per-client routing */
-  if (meta_wayland_keyboard_ai_send_key (ai_seat->base.keyboard,
-                                         surface, serial, t, keycode, pressed))
-    return TRUE;
+  sent = meta_wayland_keyboard_ai_send_key (target_kb, surface, serial, t, keycode, pressed);
 
-  if (ai_seat->compositor->seat && ai_seat->compositor->seat->keyboard)
-    return meta_wayland_keyboard_ai_send_key (ai_seat->compositor->seat->keyboard,
-                                              surface, serial, t, keycode, pressed);
+  mods_changed = meta_wayland_keyboard_ai_update_xkb_key (ai_seat->base.keyboard,
+                                                          keycode, pressed,
+                                                          &mods_depressed,
+                                                          &mods_latched,
+                                                          &mods_locked,
+                                                          &group);
+  if (mods_changed)
+    {
+      uint32_t mod_serial = wl_display_next_serial (ai_seat->compositor->wayland_display);
+      meta_wayland_keyboard_ai_send_modifiers (target_kb, surface, mod_serial,
+                                               mods_depressed, mods_latched, mods_locked, group);
+    }
 
-  return FALSE;
+  wl_display_flush_clients (ai_seat->compositor->wayland_display);
+  return sent;
+}
+
+gboolean
+meta_ai_wayland_seat_key_event (MetaAiWaylandSeat  *ai_seat,
+                                MetaWaylandSurface *surface,
+                                uint32_t            keyval,
+                                gboolean            pressed)
+{
+  uint32_t keycode = 0;
+  gboolean needs_shift = FALSE;
+
+  if (!ai_seat || !surface || !surface->resource || !ai_seat->base.keyboard)
+    return FALSE;
+
+  if (!meta_wayland_keyboard_find_keycode_for_keyval (ai_seat->base.keyboard,
+                                                      keyval, &keycode, &needs_shift))
+    return FALSE;
+
+  return send_evdev_keycode (ai_seat, surface, keycode, pressed);
+}
+
+gboolean
+meta_ai_wayland_seat_type_utf8_fallback (MetaAiWaylandSeat  *ai_seat,
+                                         MetaWaylandSurface *surface,
+                                         const char         *utf8_text)
+{
+  uint32_t shift_kc = 0;
+  gboolean have_shift = FALSE;
+  gboolean any_sent = FALSE;
+
+  if (!ai_seat || !surface || !surface->resource || !ai_seat->base.keyboard || !utf8_text)
+    return FALSE;
+
+  have_shift = meta_wayland_keyboard_find_keycode_for_keyval (ai_seat->base.keyboard,
+                                                              XKB_KEY_Shift_L,
+                                                              &shift_kc, NULL);
+
+  for (const char *p = utf8_text; *p; p = g_utf8_next_char (p))
+    {
+      gunichar ch = g_utf8_get_char (p);
+      uint32_t keyval;
+      uint32_t keycode = 0;
+      gboolean needs_shift = FALSE;
+
+      if (ch == '\n' || ch == '\r')
+        keyval = XKB_KEY_Return;
+      else if (ch == '\t')
+        keyval = XKB_KEY_Tab;
+      else
+        keyval = (uint32_t) xkb_utf32_to_keysym ((uint32_t) ch);
+
+      if (keyval == XKB_KEY_NoSymbol)
+        continue;
+
+      if (!meta_wayland_keyboard_find_keycode_for_keyval (ai_seat->base.keyboard,
+                                                          keyval, &keycode, &needs_shift))
+        continue;
+
+      if (needs_shift && have_shift)
+        send_evdev_keycode (ai_seat, surface, shift_kc, TRUE);
+
+      if (send_evdev_keycode (ai_seat, surface, keycode, TRUE))
+        {
+          send_evdev_keycode (ai_seat, surface, keycode, FALSE);
+          any_sent = TRUE;
+        }
+
+      if (needs_shift && have_shift)
+        send_evdev_keycode (ai_seat, surface, shift_kc, FALSE);
+    }
+
+  return any_sent;
+}
+
+MetaWaylandTextInput *
+meta_ai_wayland_seat_get_text_input (MetaAiWaylandSeat *ai_seat)
+{
+  return ai_seat ? ai_seat->base.text_input : NULL;
 }
 
 void
@@ -566,24 +679,28 @@ meta_ai_wayland_seat_release_all (MetaAiWaylandSeat *ai_seat)
 
   if (ai_seat->keyboard_focus && ai_seat->keyboard_focus->resource)
     {
-      for (guint i = 0; i < ai_seat->pressed_keys->len; i++)
+      struct wl_client *client = wl_resource_get_client (ai_seat->keyboard_focus->resource);
+      MetaWaylandKeyboard *kb = resolve_keyboard_for_client (ai_seat, client);
+      if (kb)
         {
-          uint32_t kc = g_array_index (ai_seat->pressed_keys, uint32_t, i);
-          uint32_t serial = wl_display_next_serial (ai_seat->compositor->wayland_display);
-          if (!ai_seat->base.keyboard ||
-              !meta_wayland_keyboard_ai_send_key (ai_seat->base.keyboard,
-                                                  ai_seat->keyboard_focus, serial,
-                                                  now_ms (), kc, FALSE))
+          for (guint i = 0; i < ai_seat->pressed_keys->len; i++)
             {
-              if (ai_seat->compositor->seat && ai_seat->compositor->seat->keyboard)
-                meta_wayland_keyboard_ai_send_key (ai_seat->compositor->seat->keyboard,
-                                                   ai_seat->keyboard_focus, serial,
-                                                   now_ms (), kc, FALSE);
+              uint32_t kc = g_array_index (ai_seat->pressed_keys, uint32_t, i);
+              uint32_t serial = wl_display_next_serial (ai_seat->compositor->wayland_display);
+              meta_wayland_keyboard_ai_send_key (kb, ai_seat->keyboard_focus, serial,
+                                                 now_ms (), kc, FALSE);
             }
+          meta_wayland_keyboard_ai_send_modifiers (kb, ai_seat->keyboard_focus,
+                                                   wl_display_next_serial (ai_seat->compositor->wayland_display),
+                                                   0, 0, 0, 0);
         }
     }
   g_array_set_size (ai_seat->pressed_keys, 0);
+  if (ai_seat->base.keyboard)
+    meta_wayland_keyboard_ai_reset_xkb_state (ai_seat->base.keyboard);
 
   ensure_pointer_focus (ai_seat, NULL, 0, 0);
   ensure_keyboard_focus (ai_seat, NULL);
+  if (ai_seat->compositor && ai_seat->compositor->wayland_display)
+    wl_display_flush_clients (ai_seat->compositor->wayland_display);
 }

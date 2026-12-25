@@ -79,6 +79,15 @@ def resource_console_sessions() -> str:
 # ---------------------------------------------------------------------------
 
 @mcp.tool()
+def desktop_list_windows() -> str:
+    """List all desktop windows currently visible to the AI (id, pid, title, app_id, owner, readable, paused, geometry)."""
+    try:
+        return _ok(_bridge.list_windows())
+    except MutaBridgeError as exc:
+        return _err(exc)
+
+
+@mcp.tool()
 def desktop_get_a11y_tree(
     window_id: int,
     diff_from: str | None = None,
@@ -140,17 +149,32 @@ def desktop_click_ref(
     ref: str,
     button: int = 1,
 ) -> str:
-    """Invoke an AT-SPI2 action on `ref`, falling back to seat1 pointer click if unsupported."""
+    """Invoke an AT-SPI2 action on `ref`, automatically falling back to seat1 pointer click at element center."""
     try:
         handled = _bridge.invoke_a11y_action(window_id, snapshot_id, ref, "click")
         if handled:
             return _ok({"handled": True, "method": "atspi", "ref": ref})
+        # Automatic fallback to seat1 pointer click at the center of ref's bounds
+        x, y, w, h = _bridge.get_a11y_ref_bounds(window_id, snapshot_id, ref)
+        if w > 0 and h > 0:
+            cx = x + w / 2.0
+            cy = y + h / 2.0
+            _bridge.inject_pointer_move(window_id, cx, cy)
+            _bridge.inject_pointer_button(window_id, button, True)
+            _bridge.inject_pointer_button(window_id, button, False)
+            return _ok({
+                "handled": True,
+                "method": "seat1_pointer_fallback",
+                "ref": ref,
+                "x": cx,
+                "y": cy,
+                "button": button,
+            })
         return _ok({
             "handled": False,
-            "method": "fallback_required",
+            "method": "no_bounds",
             "ref": ref,
-            "button": button,
-            "note": "AT-SPI2 direct action unsupported; use desktop_pointer_action with node bounds.",
+            "note": "AT-SPI2 direct action unsupported and node has zero bounds; use desktop_capture_window + desktop_pointer_action.",
         })
     except MutaBridgeError as exc:
         return _err(exc)
@@ -201,15 +225,69 @@ def desktop_type_text(window_id: int, text: str, ref: str | None = None) -> str:
         return _err(exc)
 
 
+_KEY_NAME_TO_KEYVAL: dict[str, int] = {
+    "return": 0xFF0D,
+    "enter": 0xFF0D,
+    "tab": 0xFF09,
+    "escape": 0xFF1B,
+    "esc": 0xFF1B,
+    "backspace": 0xFF08,
+    "delete": 0xFFFF,
+    "del": 0xFFFF,
+    "space": 0x0020,
+    "home": 0xFF50,
+    "left": 0xFF51,
+    "up": 0xFF52,
+    "right": 0xFF53,
+    "down": 0xFF54,
+    "page_up": 0xFF55,
+    "pageup": 0xFF55,
+    "page_down": 0xFF56,
+    "pagedown": 0xFF56,
+    "end": 0xFF57,
+    "shift": 0xFFE1,
+    "shift_l": 0xFFE1,
+    "shift_r": 0xFFE2,
+    "ctrl": 0xFFE3,
+    "control": 0xFFE3,
+    "control_l": 0xFFE3,
+    "control_r": 0xFFE4,
+    "alt": 0xFFE9,
+    "alt_l": 0xFFE9,
+    "alt_r": 0xFFEA,
+    "super": 0xFFEB,
+    "super_l": 0xFFEB,
+    "meta": 0xFFE7,
+    **{f"f{i}": 0xFFBD + i for i in range(1, 13)},
+}
+
+
+def _resolve_keyval(k: int | str) -> int:
+    if isinstance(k, int):
+        return k
+    s = str(k).strip()
+    if s.startswith("0x") or s.startswith("0X"):
+        return int(s, 16)
+    if s.isdigit():
+        return int(s)
+    low = s.lower()
+    if low in _KEY_NAME_TO_KEYVAL:
+        return _KEY_NAME_TO_KEYVAL[low]
+    if len(s) == 1:
+        return ord(s)
+    raise MutaBridgeError("ERR_INVALID_ARGUMENT", f"Unknown key name or keyval: {k!r}")
+
+
 @mcp.tool()
-def desktop_key_event(window_id: int, keys: list[int]) -> str:
-    """Inject a sequence of XKB keyvals (press + release) on seat1."""
+def desktop_key_event(window_id: int, keys: list[int | str]) -> str:
+    """Inject a sequence of XKB keyvals or key names (e.g. ['Control_L', 's'] or ['Return']) on seat1."""
     try:
-        for kv in keys:
+        keyvals = [_resolve_keyval(k) for k in keys]
+        for kv in keyvals:
             _bridge.inject_key_event(window_id, kv, True)
-        for kv in reversed(keys):
+        for kv in reversed(keyvals):
             _bridge.inject_key_event(window_id, kv, False)
-        return _ok({"ok": True, "window_id": window_id, "keys": keys})
+        return _ok({"ok": True, "window_id": window_id, "keys": keyvals})
     except MutaBridgeError as exc:
         return _err(exc)
 

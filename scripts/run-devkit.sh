@@ -56,6 +56,7 @@ picture-uri-dark=$PIC_URI_DARK
 color-scheme=$COLOR_SCHEME
 gtk-theme=$GTK_THEME
 icon-theme=$ICON_THEME
+toolkit-accessibility=true
 
 [org/gnome/shell]
 disable-user-extensions=false
@@ -68,6 +69,7 @@ EOF
       set -e
       ROOT_DIR="'"$ROOT_DIR"'"
       GIR_REDIRECT_SO="'"$GIR_REDIRECT_SO"'"
+      printf "export DBUS_SESSION_BUS_ADDRESS=%q\n" "$DBUS_SESSION_BUS_ADDRESS" > /tmp/muta-devkit-config/dbus.env
       # Run muta-daemon WITHOUT LD_PRELOAD so child processes / bwrap stay clean
       env -u LD_PRELOAD "$ROOT_DIR/.venv/bin/muta-daemon" --policy "$HOME/.config/muta/policy.toml" &
       DAEMON_PID=$!

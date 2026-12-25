@@ -16,7 +16,12 @@ from .audit import AuditLogger
 from .capture import CaptureService, FallbackMockCaptureBackend, RawFrame
 from .compositor_client import COMPOSITOR_BUS_NAME, COMPOSITOR_IFACE, COMPOSITOR_OBJ_PATH, CompositorClient
 from .console import ConsoleManager
-from .errors import MutaError
+from .errors import (
+    ERR_BACKEND_UNAVAILABLE,
+    ERR_PAUSED_BY_USER,
+    ERR_PERMISSION_DENIED,
+    MutaError,
+)
 from .policy import PolicyEngine
 from .power import PowerManager
 from .watchdog import AgentWatchdog
@@ -69,6 +74,15 @@ DAEMON_INTROSPECTION_XML = f"""
       <arg type='s' name='action' direction='in'/>
       <arg type='s' name='value' direction='in'/>
       <arg type='b' name='handled' direction='out'/>
+    </method>
+    <method name='GetA11yRefBounds'>
+      <arg type='t' name='window_id' direction='in'/>
+      <arg type='s' name='snapshot_id' direction='in'/>
+      <arg type='s' name='ref_id' direction='in'/>
+      <arg type='i' name='x' direction='out'/>
+      <arg type='i' name='y' direction='out'/>
+      <arg type='i' name='width' direction='out'/>
+      <arg type='i' name='height' direction='out'/>
     </method>
     <method name='ListA11yWindows'>
       <arg type='s' name='windows_json' direction='out'/>
@@ -192,8 +206,9 @@ class _AutoCaptureBackend:
         if comp.is_available():
             try:
                 return comp.capture_window_memfd(window_id, crop=crop)
-            except MutaError:
-                pass
+            except MutaError as exc:
+                if exc.code != ERR_BACKEND_UNAVAILABLE:
+                    raise
         return self._fallback.capture(window_id, crop=crop)
 
 
@@ -429,11 +444,27 @@ class MutaDaemonService:
         if method == "GetA11ySnapshot":
             window_id = int(args[0])
             opts = dict(args[1])
+            pid = int(opts["pid"]) if "pid" in opts else None
+            title = str(opts["title"]) if "title" in opts else None
+            app_id = str(opts["app_id"]) if "app_id" in opts else None
+            if self.compositor.is_available():
+                win_meta = self.compositor.get_window_by_id(window_id)
+                if win_meta is None:
+                    raise MutaError(
+                        ERR_PERMISSION_DENIED,
+                        f"Window {window_id} is not readable by AI (OWNER_USER and not flagged readable)",
+                    )
+                if pid is None and win_meta.get("pid"):
+                    pid = int(win_meta["pid"])
+                if title is None and win_meta.get("title"):
+                    title = str(win_meta["title"])
+                if app_id is None and win_meta.get("app_id"):
+                    app_id = str(win_meta["app_id"])
             snap_id, tree_json, truncated = self.a11y.get_snapshot(
                 window_id,
-                pid=int(opts["pid"]) if "pid" in opts else None,
-                title=str(opts["title"]) if "title" in opts else None,
-                app_id=str(opts["app_id"]) if "app_id" in opts else None,
+                pid=pid,
+                title=title,
+                app_id=app_id,
                 diff_from=str(opts["diff_from"]) if opts.get("diff_from") else None,
                 max_depth=int(opts.get("max_depth", 12)),
                 max_nodes=int(opts.get("max_nodes", 400)),
@@ -442,8 +473,28 @@ class MutaDaemonService:
 
         if method == "InvokeA11yAction":
             window_id, snap_id, ref_id, action, value = args
-            handled = self.a11y.invoke_action(int(window_id), str(snap_id), str(ref_id), str(action), str(value))
+            wid = int(window_id)
+            if self.compositor.is_available():
+                win_meta = self.compositor.get_window_by_id(wid)
+                owner = str(win_meta.get("owner", "OWNER_USER")) if win_meta else "OWNER_USER"
+                paused = bool(win_meta.get("paused", False)) if win_meta else False
+                if owner == "OWNER_USER":
+                    raise MutaError(
+                        ERR_PERMISSION_DENIED,
+                        "ERR_PERMISSION_DENIED: AT-SPI2 action blocked on OWNER_USER window",
+                    )
+                if owner == "OWNER_SHARED" and paused:
+                    raise MutaError(
+                        ERR_PAUSED_BY_USER,
+                        "ERR_PAUSED_BY_USER: OWNER_SHARED window is paused by user intervention",
+                    )
+            handled = self.a11y.invoke_action(wid, str(snap_id), str(ref_id), str(action), str(value))
             return GLib.Variant("(b)", (handled,))
+
+        if method == "GetA11yRefBounds":
+            window_id, snap_id, ref_id = args
+            bounds = self.a11y.get_ref_bounds(int(window_id), str(snap_id), str(ref_id))
+            return GLib.Variant("(iiii)", (int(bounds[0]), int(bounds[1]), int(bounds[2]), int(bounds[3])))
 
         if method == "ListA11yWindows":
             wins = self.a11y.list_atspi_windows()

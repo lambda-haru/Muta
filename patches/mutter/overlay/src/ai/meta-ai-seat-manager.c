@@ -465,11 +465,20 @@ meta_ai_seat_manager_inject_pointer_move (MetaAiSeatManager  *manager,
     return FALSE;
 
   ensure_ai_wayland_seat (manager);
+  meta_window_get_frame_rect (window, &rect);
   surface = meta_window_get_wayland_surface (window);
   if (surface && manager->ai_seat)
-    meta_ai_wayland_seat_pointer_move (manager->ai_seat, surface, rel_x, rel_y);
+    {
+      float sx = (float) rel_x;
+      float sy = (float) rel_y;
+      meta_wayland_surface_get_relative_coordinates (surface,
+                                                     (float) rect.x + (float) rel_x,
+                                                     (float) rect.y + (float) rel_y,
+                                                     &sx, &sy);
+      meta_ai_wayland_seat_pointer_move (manager->ai_seat, surface,
+                                         (double) sx, (double) sy);
+    }
 
-  meta_window_get_frame_rect (window, &rect);
   g_signal_emit (manager, signals[SIGNAL_AI_CURSOR_MOVED], 0,
                  window_id, (double) rect.x + rel_x, (double) rect.y + rel_y, TRUE);
   return TRUE;
@@ -595,6 +604,9 @@ meta_ai_seat_manager_commit_text (MetaAiSeatManager  *manager,
   MetaWindow *window;
   MetaWaylandSurface *surface;
   MetaWaylandCompositor *compositor;
+  MetaWaylandTextInput *ai_ti = NULL;
+  MetaWaylandTextInput *seat0_ti = NULL;
+  g_autoptr (GError) local_err = NULL;
 
   g_return_val_if_fail (META_IS_AI_SEAT_MANAGER (manager), FALSE);
   g_return_val_if_fail (utf8_text != NULL, FALSE);
@@ -603,19 +615,64 @@ meta_ai_seat_manager_commit_text (MetaAiSeatManager  *manager,
   if (!window)
     return FALSE;
 
+  ensure_ai_wayland_seat (manager);
   surface = meta_window_get_wayland_surface (window);
   compositor = get_wayland_compositor (manager);
-  if (!surface || !compositor || !compositor->seat || !compositor->seat->text_input)
+  if (!surface || !compositor)
     {
       g_set_error (error, META_AI_SEAT_ERROR, META_AI_SEAT_ERROR_UNSUPPORTED,
-                   "Window does not have an active Wayland text-input surface");
+                   "Window does not have an active Wayland surface");
       return FALSE;
     }
 
-  return meta_wayland_text_input_ai_commit_text (compositor->seat->text_input,
-                                                 surface,
-                                                 utf8_text,
-                                                 error);
+  if (manager->ai_seat)
+    ai_ti = meta_ai_wayland_seat_get_text_input (manager->ai_seat);
+  if (compositor->seat)
+    seat0_ti = compositor->seat->text_input;
+
+  /* 1. Try seat1 zwp_text_input_v3 first */
+  if (ai_ti)
+    {
+      if (meta_wayland_text_input_ai_commit_text (ai_ti, surface, utf8_text, &local_err))
+        {
+          wl_display_flush_clients (compositor->wayland_display);
+          return TRUE;
+        }
+      if (g_error_matches (local_err, META_AI_SEAT_ERROR, META_AI_SEAT_ERROR_PERMISSION_DENIED))
+        {
+          g_propagate_error (error, g_steal_pointer (&local_err));
+          return FALSE;
+        }
+      g_clear_error (&local_err);
+    }
+
+  /* 2. Fall back to seat0 zwp_text_input_v3 (also enforces SENSITIVE_DATA/PASSWORD block) */
+  if (seat0_ti)
+    {
+      if (meta_wayland_text_input_ai_commit_text (seat0_ti, surface, utf8_text, &local_err))
+        {
+          wl_display_flush_clients (compositor->wayland_display);
+          return TRUE;
+        }
+      if (g_error_matches (local_err, META_AI_SEAT_ERROR, META_AI_SEAT_ERROR_PERMISSION_DENIED))
+        {
+          g_propagate_error (error, g_steal_pointer (&local_err));
+          return FALSE;
+        }
+      g_clear_error (&local_err);
+    }
+
+  /* 3. Client does not bind/enable zwp_text_input_v3 (e.g. terminal/non-IM widget):
+   * fall back to seat1 keyval injection for printable characters (safe because
+   * sensitive/password check above already ran).
+   */
+  if (manager->ai_seat &&
+      meta_ai_wayland_seat_type_utf8_fallback (manager->ai_seat, surface, utf8_text))
+    return TRUE;
+
+  g_set_error (error, META_AI_SEAT_ERROR, META_AI_SEAT_ERROR_UNSUPPORTED,
+               "Client does not support text-input-v3 or key fallback");
+  return FALSE;
 }
 
 /**
@@ -725,7 +782,42 @@ meta_ai_seat_manager_capture_window_memfd (MetaAiSeatManager  *manager,
       return -1;
     }
 
-  cairo_surf = meta_window_actor_get_image (META_WINDOW_ACTOR (actor_obj), crop);
+  MtkRectangle frame_rect, buf_rect, clip_rect;
+  MtkRectangle *effective_clip = NULL;
+
+  meta_window_get_frame_rect (window, &frame_rect);
+  meta_window_get_buffer_rect (window, &buf_rect);
+
+  if (frame_rect.width > 0 && frame_rect.height > 0)
+    {
+      clip_rect.x = MAX (0, frame_rect.x - buf_rect.x);
+      clip_rect.y = MAX (0, frame_rect.y - buf_rect.y);
+      clip_rect.width = frame_rect.width;
+      clip_rect.height = frame_rect.height;
+
+      if (crop && crop->width > 0 && crop->height > 0)
+        {
+          int cx = CLAMP (crop->x, 0, MAX (0, frame_rect.width - 1));
+          int cy = CLAMP (crop->y, 0, MAX (0, frame_rect.height - 1));
+          clip_rect.x += cx;
+          clip_rect.y += cy;
+          clip_rect.width = MIN (crop->width, MAX (1, frame_rect.width - cx));
+          clip_rect.height = MIN (crop->height, MAX (1, frame_rect.height - cy));
+        }
+
+      if (buf_rect.width > 0 && buf_rect.height > 0)
+        {
+          clip_rect.width = MIN (clip_rect.width, MAX (1, buf_rect.width - clip_rect.x));
+          clip_rect.height = MIN (clip_rect.height, MAX (1, buf_rect.height - clip_rect.y));
+        }
+      effective_clip = &clip_rect;
+    }
+  else
+    {
+      effective_clip = crop;
+    }
+
+  cairo_surf = meta_window_actor_get_image (META_WINDOW_ACTOR (actor_obj), effective_clip);
   if (!cairo_surf)
     {
       g_set_error (error, META_AI_SEAT_ERROR, META_AI_SEAT_ERROR_UNSUPPORTED,

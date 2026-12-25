@@ -7,7 +7,24 @@ from typing import Any
 from gi.repository import Gio, GLib
 
 from .capture import RawFrame, decode_memfd_rgba
-from .errors import ERR_BACKEND_UNAVAILABLE, MutaError
+from .errors import (
+    ERR_BACKEND_UNAVAILABLE,
+    ERR_NOT_FOUND,
+    ERR_PAUSED_BY_USER,
+    ERR_PERMISSION_DENIED,
+    MutaError,
+)
+
+
+def _muta_error_from_glib(exc: GLib.Error, context: str) -> MutaError:
+    msg = exc.message or str(exc)
+    if "ERR_PERMISSION_DENIED" in msg:
+        return MutaError(ERR_PERMISSION_DENIED, msg)
+    if "ERR_PAUSED_BY_USER" in msg:
+        return MutaError(ERR_PAUSED_BY_USER, msg)
+    if "ERR_NOT_FOUND" in msg:
+        return MutaError(ERR_NOT_FOUND, msg)
+    return MutaError(ERR_BACKEND_UNAVAILABLE, f"{context}: {msg}")
 
 COMPOSITOR_BUS_NAME = "org.muta.AiDesktop.Compositor"
 COMPOSITOR_OBJ_PATH = "/org/muta/AiDesktop/Compositor"
@@ -64,13 +81,19 @@ class CompositorClient:
             )
             return result.unpack() if result is not None else ()
         except GLib.Error as exc:
-            raise MutaError(ERR_BACKEND_UNAVAILABLE, f"Compositor D-Bus call {method} failed: {exc.message}") from exc
+            raise _muta_error_from_glib(exc, f"Compositor D-Bus call {method} failed") from exc
 
     def list_windows(self) -> list[dict[str, Any]]:
         if not self.is_available():
             return []
         (windows,) = self._call("ListWindows")
         return list(windows)
+
+    def get_window_by_id(self, window_id: int) -> dict[str, Any] | None:
+        for w in self.list_windows():
+            if int(w.get("id", -1)) == window_id:
+                return w
+        return None
 
     def get_window_owner(self, window_id: int) -> tuple[str, bool]:
         owner, readable = self._call("GetWindowOwner", GLib.Variant("(t)", (window_id,)))
@@ -93,7 +116,7 @@ class CompositorClient:
                 None,
             )
         except GLib.Error as exc:
-            raise MutaError(ERR_BACKEND_UNAVAILABLE, f"Compositor CaptureWindow failed: {exc.message}") from exc
+            raise _muta_error_from_glib(exc, "Compositor CaptureWindow failed") from exc
 
         fd_idx, width, height, stride, _fmt = result.unpack()
         if fd_list is None:

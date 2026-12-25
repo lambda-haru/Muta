@@ -25,6 +25,11 @@ declare module 'gi://Meta' {
   export default Meta;
 }
 
+declare module 'gi://Mtk' {
+  const Mtk: any;
+  export default Mtk;
+}
+
 declare module 'gi://Shell' {
   const Shell: any;
   export default Shell;

@@ -153,6 +153,18 @@ class MutaDBusBridge:
         )
         return bool(handled)
 
+    def get_a11y_ref_bounds(
+        self, window_id: int, snapshot_id: str, ref_id: str
+    ) -> list[int]:
+        x, y, w, h = self._call(
+            DAEMON_BUS,
+            DAEMON_PATH,
+            DAEMON_IFACE,
+            "GetA11yRefBounds",
+            GLib.Variant("(tss)", (window_id, snapshot_id, ref_id)),
+        )
+        return [int(x), int(y), int(w), int(h)]
+
     def list_a11y_windows(self) -> list[dict[str, Any]]:
         (raw,) = self._call(DAEMON_BUS, DAEMON_PATH, DAEMON_IFACE, "ListA11yWindows")
         return json.loads(raw)

@@ -1,6 +1,7 @@
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import Meta from 'gi://Meta';
+import Mtk from 'gi://Mtk';
 
 import type { AiOwner, ApprovalRequest, WindowInfo } from './types.js';
 
@@ -404,6 +405,10 @@ export class CompositorDbusService {
     if (mgr) {
       const enumVal = owner === 'OWNER_AI' ? 1 : owner === 'OWNER_SHARED' ? 2 : 0;
       mgr.set_window_owner(windowId, enumVal);
+      const target = this.getManagedWindows().find((w) => w.id === windowId);
+      if (target) {
+        this._emitWindowStateChanged(target.id, target.owner, target.readable, target.paused);
+      }
       this._callbacks.onWindowsChanged();
       return;
     }
@@ -436,6 +441,10 @@ export class CompositorDbusService {
     const mgr = this._getAiSeatManager();
     if (mgr) {
       mgr.set_window_readable(windowId, readable);
+      const target = this.getManagedWindows().find((w) => w.id === windowId);
+      if (target) {
+        this._emitWindowStateChanged(target.id, target.owner, target.readable, target.paused);
+      }
       this._callbacks.onWindowsChanged();
       return;
     }
@@ -459,6 +468,10 @@ export class CompositorDbusService {
     const mgr = this._getAiSeatManager();
     if (mgr) {
       mgr.resume_shared_window(windowId);
+      const target = this.getManagedWindows().find((w) => w.id === windowId);
+      if (target) {
+        this._emitWindowStateChanged(target.id, target.owner, target.readable, target.paused);
+      }
       this._callbacks.onWindowsChanged();
       return;
     }
@@ -493,8 +506,10 @@ export class CompositorDbusService {
         w.owner !== 'OWNER_USER' || w.readable || this._readScopeAll;
       if (!visibleToAi) continue;
 
+      const pid = typeof w.metaWindow.get_pid === 'function' ? Number(w.metaWindow.get_pid()) : 0;
       result.push({
         id: new GLib.Variant('t', w.id),
+        pid: new GLib.Variant('i', pid),
         title: new GLib.Variant('s', w.title),
         app_id: new GLib.Variant('s', w.appId),
         owner: new GLib.Variant('s', w.owner),
@@ -518,7 +533,7 @@ export class CompositorDbusService {
   }
 
   CaptureWindowAsync(params: [number, Record<string, any>], invocation: any): void {
-    const [windowId] = params;
+    const [windowId, rawCrop] = params;
     const mgr = this._getAiSeatManager();
     if (!mgr || typeof mgr.capture_window_memfd !== 'function') {
       invocation.return_dbus_error(
@@ -528,14 +543,30 @@ export class CompositorDbusService {
       return;
     }
     try {
-      const [fd, width, height, stride] = mgr.capture_window_memfd(windowId, null);
+      let cropRect: any = null;
+      if (rawCrop && Object.keys(rawCrop).length > 0) {
+        const unpackNum = (v: any): number =>
+          typeof v?.deepUnpack === 'function' ? Number(v.deepUnpack()) : Number(v ?? 0);
+        const cx = unpackNum(rawCrop.x);
+        const cy = unpackNum(rawCrop.y);
+        const cw = unpackNum(rawCrop.width);
+        const ch = unpackNum(rawCrop.height);
+        if (cw > 0 && ch > 0) {
+          cropRect = new Mtk.Rectangle({ x: cx, y: cy, width: cw, height: ch });
+        }
+      }
+      const [fd, width, height, stride] = mgr.capture_window_memfd(windowId, cropRect);
       const fdList = Gio.UnixFDList.new_from_array([fd]);
       invocation.return_value_with_unix_fd_list(
         new GLib.Variant('(huuus)', [0, width, height, stride, 'RGBA']),
         fdList
       );
     } catch (err: any) {
-      invocation.return_dbus_error('org.muta.AiDesktop.Error.ERR_PERMISSION_DENIED', String(err));
+      const msg = String(err?.message ?? err);
+      const errName = msg.includes('not found')
+        ? 'org.muta.AiDesktop.Error.ERR_NOT_FOUND'
+        : 'org.muta.AiDesktop.Error.ERR_PERMISSION_DENIED';
+      invocation.return_dbus_error(errName, msg);
     }
   }
 
@@ -559,10 +590,18 @@ export class CompositorDbusService {
   }
 
   InjectPointerMove(windowId: number, relX: number, relY: number): void {
-    this._requireAiWritable(windowId);
+    const target = this._requireAiWritable(windowId);
     const mgr = this._getAiSeatManager();
-    mgr?.inject_pointer_move(windowId, relX, relY);
-    this._callbacks.onAiCursorMoved(windowId, relX, relY, true);
+    if (mgr) {
+      mgr.inject_pointer_move(windowId, relX, relY);
+    } else {
+      this._callbacks.onAiCursorMoved(
+        windowId,
+        target.geometry[0] + relX,
+        target.geometry[1] + relY,
+        true
+      );
+    }
   }
 
   InjectPointerButton(windowId: number, button: number, pressed: boolean): void {

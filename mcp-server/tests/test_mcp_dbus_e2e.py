@@ -72,6 +72,27 @@ def test_mcp_to_daemon_over_real_dbus(tmp_path: Path) -> None:
         a11y = json.loads(mcp_server.desktop_get_a11y_tree(1234))
         assert "snapshot_id" in a11y
         assert "fallback_to_vision" in a11y
+
+        # 7. Window listing tool and key name resolution
+        wins = json.loads(mcp_server.desktop_list_windows())
+        assert isinstance(wins, list)
+        assert mcp_server._resolve_keyval("Return") == 0xFF0D
+        assert mcp_server._resolve_keyval("Control_L") == 0xFFE3
+        assert mcp_server._resolve_keyval("a") == ord("a")
+        assert mcp_server._resolve_keyval(0xFF1B) == 0xFF1B
+
+        # 8. Synthetic A11y snapshot -> GetA11yRefBounds over D-Bus
+        from muta_daemon.a11y import A11yNode
+
+        root = A11yNode(
+            ref="e1",
+            role="frame",
+            name="Editor",
+            bounds=[0, 0, 600, 400],
+            children=[A11yNode(ref="e2", role="push button", name="Save", bounds=[20, 40, 80, 30])],
+        )
+        sid, _, _ = daemon.a11y.build_snapshot_from_nodes(999, root)
+        assert bridge.get_a11y_ref_bounds(999, sid, "e2") == [20, 40, 80, 30]
     finally:
         daemon.stop()
         GLib.idle_add(loop.quit)
