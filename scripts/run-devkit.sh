@@ -11,7 +11,8 @@ export PATH="$PREFIX/bin:$PATH"
 export LD_LIBRARY_PATH="$LIBDIR:$MUTTER_LIBDIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export GI_TYPELIB_PATH="$MUTTER_LIBDIR:$LIBDIR/girepository-1.0${GI_TYPELIB_PATH:+:$GI_TYPELIB_PATH}"
 export XDG_DATA_DIRS="$PREFIX/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
-export XDG_CURRENT_DESKTOP="Muta:GNOME"
+export XDG_CURRENT_DESKTOP="Muta:ubuntu:GNOME"
+export GNOME_SHELL_SESSION_MODE="ubuntu"
 export ACCESSIBILITY_ENABLED=1
 export GNOME_ACCESSIBILITY=1
 export MUTA_DEVKIT=1
@@ -37,15 +38,35 @@ case "$MODE" in
     fi
     DEVKIT_CFG="/tmp/muta-devkit-config"
     mkdir -p "$DEVKIT_CFG/glib-2.0/settings"
-    # Pre-seed isolated keyfile GSettings so muta@muta.local loads at boot without touching main dconf
-    cat > "$DEVKIT_CFG/glib-2.0/settings/keyfile" <<'EOF'
+    # Preserve XDG user-dirs (e.g. ~/Desktop or ~/デスクトップ) so ding@rastersoft.com finds desktop files
+    cp -f "$HOME/.config/user-dirs.dirs" "$DEVKIT_CFG/user-dirs.dirs" 2>/dev/null || true
+    cp -f "$HOME/.config/user-dirs.locale" "$DEVKIT_CFG/user-dirs.locale" 2>/dev/null || true
+
+    # Read host wallpaper & appearance so --devkit mirrors the user's real Ubuntu desktop
+    PIC_URI="$(gsettings get org.gnome.desktop.background picture-uri 2>/dev/null || echo "'file:///usr/share/backgrounds/warty-final-ubuntu.png'")"
+    PIC_URI_DARK="$(gsettings get org.gnome.desktop.background picture-uri-dark 2>/dev/null || echo "'file:///usr/share/backgrounds/ubuntu-wallpaper-d.png'")"
+    COLOR_SCHEME="$(gsettings get org.gnome.desktop.interface color-scheme 2>/dev/null || echo "'default'")"
+    GTK_THEME="$(gsettings get org.gnome.desktop.interface gtk-theme 2>/dev/null || echo "'Yaru'")"
+    ICON_THEME="$(gsettings get org.gnome.desktop.interface icon-theme 2>/dev/null || echo "'Yaru'")"
+
+    # Pre-seed isolated keyfile GSettings (Ubuntu desktop icons + dock + Muta extension)
+    cat > "$DEVKIT_CFG/glib-2.0/settings/keyfile" <<EOF
+[org/gnome/desktop/background]
+picture-uri=$PIC_URI
+picture-uri-dark=$PIC_URI_DARK
+
+[org/gnome/desktop/interface]
+color-scheme=$COLOR_SCHEME
+gtk-theme=$GTK_THEME
+icon-theme=$ICON_THEME
+
 [org/gnome/shell]
 disable-user-extensions=false
-enabled-extensions=['muta@muta.local']
+enabled-extensions=['ubuntu-dock@ubuntu.com', 'ding@rastersoft.com', 'ubuntu-appindicators@ubuntu.com', 'muta@muta.local']
 EOF
     export GSETTINGS_BACKEND="keyfile"
     export XDG_CONFIG_HOME="$DEVKIT_CFG"
-    echo "Starting Muta full devkit stack (muta-daemon + GNOME Shell with muta@muta.local)..."
+    echo "Starting Muta full devkit stack (muta-daemon + Ubuntu GNOME Shell with muta@muta.local)..."
     exec dbus-run-session -- bash -c '
       set -e
       ROOT_DIR="'"$ROOT_DIR"'"

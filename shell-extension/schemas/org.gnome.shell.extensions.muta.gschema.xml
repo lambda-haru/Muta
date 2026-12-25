@@ -13,6 +13,10 @@
       <default>true</default>
       <summary>Whether the Muta sidebar is visible</summary>
     </key>
+    <key name="overlay-pinned" type="b">
+      <default>false</default>
+      <summary>Keep Overlay mode sidebar open without auto-hiding</summary>
+    </key>
     <key name="toggle-sidebar" type="as">
       <default>['&lt;Super&gt;&lt;Shift&gt;m']</default>
       <summary>Toggle Muta sidebar visibility</summary>

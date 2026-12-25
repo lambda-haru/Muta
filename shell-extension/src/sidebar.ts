@@ -1,4 +1,5 @@
 import Clutter from 'gi://Clutter';
+import GLib from 'gi://GLib';
 import St from 'gi://St';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 
@@ -23,7 +24,9 @@ export class MutaSidebar {
   private _daemon: DaemonClient;
 
   private _root: any = null;
+  private _edgeTrigger: any = null;
   private _modeBtn: any = null;
+  private _pinBtn: any = null;
   private _scopeBtn: any = null;
   private _profileBtn: any = null;
   private _bodyScroll: any = null;
@@ -33,6 +36,7 @@ export class MutaSidebar {
 
   private _activeTab: SidebarTab = 'windows';
   private _pushMode = false;
+  private _pinned = false;
   private _visible = true;
   private _width = 380;
 
@@ -41,6 +45,8 @@ export class MutaSidebar {
   private _chatLog: ChatMessage[] = [];
   private _consoleLog = '';
   private _monitorsChangedId = 0;
+  private _stageCaptureId = 0;
+  private _autoHideTimeoutId = 0;
 
   constructor(settings: any, compositor: CompositorDbusService, daemon: DaemonClient) {
     this._settings = settings;
@@ -50,6 +56,7 @@ export class MutaSidebar {
 
   enable(): void {
     this._pushMode = this._settings.get_string('sidebar-mode') === 'push';
+    this._pinned = this._settings.get_boolean('overlay-pinned');
     this._width = this._settings.get_int('sidebar-width') || 380;
     this._visible = this._settings.get_boolean('sidebar-visible');
 
@@ -58,6 +65,15 @@ export class MutaSidebar {
       vertical: true,
       reactive: true,
       track_hover: true,
+    });
+
+    this._root.connect('enter-event', () => {
+      this._cancelAutoHide();
+      return Clutter.EVENT_PROPAGATE;
+    });
+    this._root.connect('leave-event', () => {
+      this._scheduleAutoHide();
+      return Clutter.EVENT_PROPAGATE;
     });
 
     this._buildHeader();
@@ -75,6 +91,25 @@ export class MutaSidebar {
     this._bodyScroll.set_child(this._bodyBox);
     this._root.add_child(this._bodyScroll);
 
+    // Thin right-edge hover handle to summon Overlay sidebar when retracted
+    this._edgeTrigger = new St.Widget({
+      style_class: 'muta-edge-trigger',
+      reactive: true,
+      track_hover: true,
+    });
+    this._edgeTrigger.connect('enter-event', () => {
+      this.showOverlay();
+      return Clutter.EVENT_PROPAGATE;
+    });
+    this._edgeTrigger.connect('button-press-event', () => {
+      this.showOverlay();
+      return Clutter.EVENT_STOP;
+    });
+    Main.layoutManager.addChrome(this._edgeTrigger, {
+      affectsStruts: false,
+      trackFullscreen: true,
+    });
+
     this._attachChrome();
     this._updateGeometry();
 
@@ -82,18 +117,44 @@ export class MutaSidebar {
       this._updateGeometry();
     });
 
-    if (!this._visible) {
-      this._root.hide();
-    }
+    // Click anywhere outside the unpinned Overlay sidebar -> immediately retract it
+    this._stageCaptureId = global.stage.connect('captured-event', (_stage: any, event: any) => {
+      if (!this._visible || this._pushMode || this._pinned || !this._root) {
+        return Clutter.EVENT_PROPAGATE;
+      }
+      if (event.type() !== Clutter.EventType.BUTTON_PRESS) {
+        return Clutter.EVENT_PROPAGATE;
+      }
+      const [ex, ey] = event.get_coords();
+      const [rx, ry] = this._root.get_transformed_position();
+      const [rw, rh] = this._root.get_transformed_size();
+      const inside = ex >= rx && ex <= rx + rw && ey >= ry && ey <= ry + rh;
+      if (!inside) {
+        this.hideOverlay();
+      }
+      return Clutter.EVENT_PROPAGATE;
+    });
+
+    this._applyVisibility();
 
     this._refreshPolicy();
     this.render();
   }
 
   disable(): void {
+    this._cancelAutoHide();
+    if (this._stageCaptureId) {
+      global.stage.disconnect(this._stageCaptureId);
+      this._stageCaptureId = 0;
+    }
     if (this._monitorsChangedId) {
       Main.layoutManager.disconnect(this._monitorsChangedId);
       this._monitorsChangedId = 0;
+    }
+    if (this._edgeTrigger) {
+      Main.layoutManager.removeChrome(this._edgeTrigger);
+      this._edgeTrigger.destroy();
+      this._edgeTrigger = null;
     }
     if (this._root) {
       Main.layoutManager.removeChrome(this._root);
@@ -104,15 +165,76 @@ export class MutaSidebar {
 
   toggleVisibility(): void {
     if (!this._root) return;
-    this._visible = !this._visible;
-    this._settings.set_boolean('sidebar-visible', this._visible);
+    if (this._visible) {
+      this.hideOverlay();
+    } else {
+      this.showOverlay();
+    }
+  }
+
+  showOverlay(): void {
+    this._cancelAutoHide();
+    if (this._visible) return;
+    this._visible = true;
+    this._settings.set_boolean('sidebar-visible', true);
+    this._applyVisibility();
+    this._reattachChrome();
+  }
+
+  hideOverlay(): void {
+    this._cancelAutoHide();
+    if (!this._visible) return;
+    this._visible = false;
+    this._settings.set_boolean('sidebar-visible', false);
+    this._applyVisibility();
+    this._reattachChrome();
+  }
+
+  private _applyVisibility(): void {
+    if (!this._root) return;
     if (this._visible) {
       this._root.show();
-      this._reattachChrome();
+      this._edgeTrigger?.hide();
     } else {
       this._root.hide();
-      this._reattachChrome();
+      // Show thin right-edge hover handle whenever sidebar is hidden in Overlay mode
+      if (!this._pushMode) {
+        this._edgeTrigger?.show();
+      } else {
+        this._edgeTrigger?.hide();
+      }
     }
+  }
+
+  private _hasFocusedTextInput(): boolean {
+    if (!this._root) return false;
+    const focus = global.stage.get_key_focus?.();
+    if (!focus) return false;
+    return this._root.contains(focus) && (focus instanceof Clutter.Text || focus instanceof St.Entry);
+  }
+
+  private _cancelAutoHide(): void {
+    if (this._autoHideTimeoutId) {
+      GLib.source_remove(this._autoHideTimeoutId);
+      this._autoHideTimeoutId = 0;
+    }
+  }
+
+  private _scheduleAutoHide(): void {
+    this._cancelAutoHide();
+    if (this._pushMode || this._pinned || !this._visible) return;
+    this._autoHideTimeoutId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 450, () => {
+      this._autoHideTimeoutId = 0;
+      if (this._pushMode || this._pinned || !this._visible || !this._root) {
+        return GLib.SOURCE_REMOVE;
+      }
+      // Keep open while pointer is inside sidebar or user is typing in an input box
+      if (this._root.hover || this._hasFocusedTextInput() || this._approvals.length > 0) {
+        return GLib.SOURCE_REMOVE;
+      }
+      this.hideOverlay();
+      return GLib.SOURCE_REMOVE;
+    });
   }
 
   setPolicy(policy: PolicyConfig): void {
@@ -127,6 +249,7 @@ export class MutaSidebar {
   addApprovalRequest(req: ApprovalRequest): void {
     this._approvals.push(req);
     this._renderApprovals();
+    this.showOverlay();
   }
 
   showDisconnectPrompt(reason: string, aiWindowIds: number[]): void {
@@ -186,6 +309,11 @@ export class MutaSidebar {
     const topBarHeight = Main.panel?.height ?? 32;
     this._root.set_position(monitor.x + monitor.width - this._width, monitor.y + topBarHeight);
     this._root.set_size(this._width, monitor.height - topBarHeight);
+    if (this._edgeTrigger) {
+      const triggerW = 6;
+      this._edgeTrigger.set_position(monitor.x + monitor.width - triggerW, monitor.y + topBarHeight);
+      this._edgeTrigger.set_size(triggerW, monitor.height - topBarHeight);
+    }
   }
 
   private _buildHeader(): void {
@@ -207,7 +335,17 @@ export class MutaSidebar {
     this._modeBtn.connect('clicked', () => {
       this._pushMode = !this._pushMode;
       this._settings.set_string('sidebar-mode', this._pushMode ? 'push' : 'overlay');
+      this._cancelAutoHide();
       this._reattachChrome();
+      this._applyVisibility();
+      this._updateHeaderLabels();
+    });
+
+    this._pinBtn = new St.Button({ style_class: 'muta-btn' });
+    this._pinBtn.connect('clicked', () => {
+      this._pinned = !this._pinned;
+      this._settings.set_boolean('overlay-pinned', this._pinned);
+      if (this._pinned) this._cancelAutoHide();
       this._updateHeaderLabels();
     });
 
@@ -230,6 +368,7 @@ export class MutaSidebar {
     });
 
     row2.add_child(this._modeBtn);
+    row2.add_child(this._pinBtn);
     row2.add_child(this._scopeBtn);
     row2.add_child(this._profileBtn);
 
@@ -240,14 +379,19 @@ export class MutaSidebar {
 
   private _updateHeaderLabels(): void {
     if (this._modeBtn) {
-      this._modeBtn.label = this._pushMode ? 'Mode: Push' : 'Mode: Overlay';
+      this._modeBtn.label = this._pushMode ? 'Push' : 'Overlay';
+    }
+    if (this._pinBtn) {
+      this._pinBtn.visible = !this._pushMode;
+      this._pinBtn.label = this._pinned ? 'Pin: ON' : 'Pin: OFF';
+      this._pinBtn.style_class = this._pinned ? 'muta-btn muta-btn-active' : 'muta-btn';
     }
     if (this._scopeBtn) {
       const scope = this._policy?.windows.ai_read_scope ?? 'flagged_only';
       this._scopeBtn.label = scope === 'all_windows' ? 'Read: All' : 'Read: Flagged';
     }
     if (this._profileBtn) {
-      this._profileBtn.label = `Policy: ${this._policy?.profile ?? 'offline'}`;
+      this._profileBtn.label = `${this._policy?.profile ?? 'offline'}`;
     }
   }
 
