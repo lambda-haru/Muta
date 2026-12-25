@@ -123,6 +123,70 @@ def test_extract_path_from_terminal_title(tmp_path: Path) -> None:
     assert _extract_path_from_title(f"haruhiro@ubuntu:{sub}") == str(sub.resolve())
 
 
+def test_nautilus_pictures_screenshots_detection(monkeypatch, tmp_path: Path) -> None:
+    from muta_daemon.sandbox_app import _reconstruct_nautilus_path_from_tree
+
+    fake_home = tmp_path / "home"
+    shots = fake_home / "Pictures" / "Screenshots"
+    nested = fake_home / "Desktop" / "課題" / "金2講義ノート" / "7.4-7.6"
+    shots.mkdir(parents=True)
+    nested.mkdir(parents=True)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+
+    # 1. Title fallback recognizes Screenshots & スクリーンショット under ~/Pictures
+    assert _extract_path_from_title("Screenshots") == str(shots.resolve())
+    assert _extract_path_from_title("スクリーンショット") == str(shots.resolve())
+
+    # 2. AT-SPI2 pathbar with sidebar "ホーム" first + duplicate button/label tokens + localized "ピクチャ"
+    tree_jp_root = {
+        "role": "frame",
+        "name": "Screenshots",
+        "children": [
+            {"role": "label", "name": "ホーム"},
+            {"role": "label", "name": "最近"},
+            {"role": "label", "name": "お気に入り"},
+            {
+                "role": "toggle button",
+                "name": "ピクチャ",
+                "children": [{"role": "label", "name": "ピクチャ"}],
+            },
+            {"role": "label", "name": "/"},
+            {
+                "role": "toggle button",
+                "name": "Screenshots",
+                "children": [{"role": "label", "name": "Screenshots"}],
+            },
+        ],
+    }
+    assert _reconstruct_nautilus_path_from_tree(tree_jp_root, "Screenshots") == str(shots.resolve())
+
+    # 3. AT-SPI2 pathbar starting with "ホーム" + duplicate button/label tokens + Pictures -> Screenshots
+    tree_home_root = {
+        "role": "frame",
+        "name": "Screenshots",
+        "children": [
+            {"role": "push button", "name": "ホーム", "children": [{"role": "label", "name": "ホーム"}]},
+            {"role": "push button", "name": "Pictures", "children": [{"role": "label", "name": "Pictures"}]},
+            {"role": "push button", "name": "Screenshots", "children": [{"role": "label", "name": "Screenshots"}]},
+        ],
+    }
+    assert _reconstruct_nautilus_path_from_tree(tree_home_root, "Screenshots") == str(shots.resolve())
+
+    # 4. Ellipsized intermediate breadcrumb segment ("金2...") still resolves full path
+    tree_ellipsized = {
+        "role": "frame",
+        "name": "7.4-7.6",
+        "children": [
+            {"role": "push button", "name": "ホーム"},
+            {"role": "push button", "name": "Desktop"},
+            {"role": "push button", "name": "課題"},
+            {"role": "push button", "name": "金2..."},
+            {"role": "push button", "name": "7.4-7.6"},
+        ],
+    }
+    assert _reconstruct_nautilus_path_from_tree(tree_ellipsized, "7.4-7.6") == str(nested.resolve())
+
+
 def test_console_bwrap_mounts_active_sandbox_dirs_with_masking(monkeypatch, tmp_path: Path) -> None:
     from muta_daemon.console import build_bwrap_argv
 

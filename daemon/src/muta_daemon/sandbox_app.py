@@ -170,12 +170,126 @@ def _read_proc_cwd(pid: int) -> str | None:
     return None
 
 
+def _load_xdg_user_dirs(home: Path) -> dict[str, Path]:
+    """Read XDG user directories from ~/.config/user-dirs.dirs with sensible defaults."""
+    dirs: dict[str, Path] = {
+        "DESKTOP": home / "Desktop",
+        "DOWNLOAD": home / "Downloads",
+        "DOCUMENTS": home / "Documents",
+        "MUSIC": home / "Music",
+        "PICTURES": home / "Pictures",
+        "VIDEOS": home / "Videos",
+    }
+    cfg = home / ".config" / "user-dirs.dirs"
+    try:
+        if cfg.is_file():
+            for line in cfg.read_text(encoding="utf-8", errors="ignore").splitlines():
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                k = k.strip()
+                if not (k.startswith("XDG_") and k.endswith("_DIR")):
+                    continue
+                key = k[4:-4]
+                val = v.strip().strip('"').strip("'")
+                val = val.replace("$HOME", str(home))
+                p = Path(os.path.expanduser(val))
+                if p.is_dir():
+                    dirs[key] = p
+    except OSError:
+        pass
+    return dirs
+
+
+def _localized_aliases(home: Path) -> dict[str, Path]:
+    """Map English/Japanese Nautilus display names to real local directories."""
+    xdg = _load_xdg_user_dirs(home)
+    pic_dir = xdg.get("PICTURES", home / "Pictures")
+    vid_dir = xdg.get("VIDEOS", home / "Videos")
+    mapping: dict[str, Path] = {
+        "ホーム": home,
+        "home": home,
+        home.name.lower(): home,
+        "デスクトップ": xdg.get("DESKTOP", home / "Desktop"),
+        "desktop": xdg.get("DESKTOP", home / "Desktop"),
+        "ダウンロード": xdg.get("DOWNLOAD", home / "Downloads"),
+        "downloads": xdg.get("DOWNLOAD", home / "Downloads"),
+        "ドキュメント": xdg.get("DOCUMENTS", home / "Documents"),
+        "documents": xdg.get("DOCUMENTS", home / "Documents"),
+        "ビデオ": vid_dir,
+        "videos": vid_dir,
+        "ピクチャ": pic_dir,
+        "画像": pic_dir,
+        "pictures": pic_dir,
+        "ミュージック": xdg.get("MUSIC", home / "Music"),
+        "音楽": xdg.get("MUSIC", home / "Music"),
+        "music": xdg.get("MUSIC", home / "Music"),
+        "screencasts": vid_dir / "Screencasts",
+        "スクリーンキャスト": vid_dir / "Screencasts",
+        "screenshots": pic_dir / "Screenshots",
+        "スクリーンショット": pic_dir / "Screenshots",
+    }
+    return mapping
+
+
+def _resolve_child_segment(cur: Path, seg: str, aliases: dict[str, Path]) -> Path | None:
+    """Resolve one Nautilus path-bar segment under `cur`, handling localized & ellipsized names."""
+    if not seg or seg in ("/", "…", "...", "›", ">"):
+        return None
+
+    # 1. Exact child directory
+    direct = cur / seg
+    if direct.is_dir():
+        return direct
+
+    # 2. Localized alias that sits directly under `cur` (e.g. "ピクチャ" -> ~/Pictures, "スクリーンショット" -> ~/Pictures/Screenshots)
+    alias_path = aliases.get(seg.lower())
+    if alias_path is not None and alias_path.is_dir():
+        try:
+            if alias_path.resolve().parent == cur.resolve():
+                return alias_path
+        except OSError:
+            pass
+
+    # 3. Ellipsized breadcrumb segment (e.g. "金2... —" or "long…name") or case-insensitive match
+    try:
+        entries = [e for e in cur.iterdir() if e.is_dir()]
+    except OSError:
+        return None
+
+    low = seg.lower()
+    for e in entries:
+        if e.name.lower() == low:
+            return e
+
+    if "…" in seg or "..." in seg:
+        # Split on ellipsis and match prefix/suffix against real subdirectories
+        parts = re.split(r"…|\.\.\.", seg)
+        prefix = parts[0].strip()
+        suffix = parts[-1].strip(" —–-") if len(parts) > 1 else ""
+        matches = [
+            e
+            for e in entries
+            if (not prefix or e.name.startswith(prefix))
+            and (not suffix or e.name.endswith(suffix))
+        ]
+        if len(matches) == 1:
+            return matches[0]
+        if prefix:
+            p_matches = [e for e in entries if e.name.startswith(prefix)]
+            if len(p_matches) == 1:
+                return p_matches[0]
+
+    return None
+
+
 def _extract_path_from_title(title: str) -> str | None:
     """Extract an existing directory path from a terminal or file-manager window title."""
     t = (title or "").strip()
     if not t:
         return None
-    home = str(Path.home())
+    home = Path.home()
 
     # Pattern 1: user@host:~/path or user@host:/abs/path
     m = re.search(r"[:\s](~(?:/[^\s—–|]+)*|/(?:[^\s—–|]+(?:/[^\s—–|]+)*))", t)
@@ -190,41 +304,123 @@ def _extract_path_from_title(title: str) -> str | None:
         if Path(cand).is_dir():
             return str(Path(cand).resolve())
 
-    # Pattern 3: Japanese/English well-known folder titles in Nautilus
-    special: dict[str, Path] = {
-        "ホーム": Path(home),
-        "home": Path(home),
-        "デスクトップ": Path(home) / "Desktop",
-        "desktop": Path(home) / "Desktop",
-        "ダウンロード": Path(home) / "Downloads",
-        "downloads": Path(home) / "Downloads",
-        "ドキュメント": Path(home) / "Documents",
-        "documents": Path(home) / "Documents",
-        "ビデオ": Path(home) / "Videos",
-        "videos": Path(home) / "Videos",
-        "ピクチャ": Path(home) / "Pictures",
-        "pictures": Path(home) / "Pictures",
-        "ミュージック": Path(home) / "Music",
-        "music": Path(home) / "Music",
-        "screencasts": Path(home) / "Videos" / "Screencasts",
-    }
+    # Pattern 3: Japanese/English well-known folder titles in Nautilus (XDG-aware)
+    aliases = _localized_aliases(home)
     low = t.lower()
-    if low in special and special[low].is_dir():
-        return str(special[low].resolve())
+    if low in aliases and aliases[low].is_dir():
+        return str(aliases[low].resolve())
 
-    # Pattern 4: direct child of $HOME or common top-level dirs matching window title
+    # Pattern 4: direct child of $HOME or common/XDG top-level dirs matching window title
+    xdg = _load_xdg_user_dirs(home)
+    search_bases: list[Path] = []
     for base in (
-        Path(home),
-        Path(home) / "Desktop",
-        Path(home) / "Videos",
-        Path(home) / "Documents",
-        Path(home) / "Downloads",
-        Path(home) / "repos",
+        home,
+        xdg.get("PICTURES", home / "Pictures"),
+        xdg.get("DESKTOP", home / "Desktop"),
+        xdg.get("VIDEOS", home / "Videos"),
+        xdg.get("DOCUMENTS", home / "Documents"),
+        xdg.get("DOWNLOAD", home / "Downloads"),
+        xdg.get("MUSIC", home / "Music"),
+        home / "Pictures",
+        home / "Desktop",
+        home / "Videos",
+        home / "Documents",
+        home / "Downloads",
+        home / "Music",
+        home / "repos",
     ):
+        if base not in search_bases:
+            search_bases.append(base)
+
+    for base in search_bases:
         cand_path = base / t
         if cand_path.is_dir():
             return str(cand_path.resolve())
 
+    return None
+
+
+def _reconstruct_nautilus_path_from_tree(tree: dict[str, Any], title: str) -> str | None:
+    """Reconstruct Nautilus's open directory path from a serialized AT-SPI2 tree."""
+    # Collect button/label texts in document order, collapsing consecutive duplicates
+    # (GTK4 pathbar buttons contain a child label with identical text).
+    segments: list[str] = []
+
+    def _walk(node: dict[str, Any]) -> None:
+        role = (node.get("role") or "").lower()
+        name = (node.get("name") or "").strip()
+        if role in ("push button", "toggle button", "label", "menu button") and name:
+            if not segments or segments[-1] != name:
+                segments.append(name)
+        for ch in node.get("children") or []:
+            _walk(ch)
+
+    _walk(tree)
+    if not segments:
+        return None
+
+    home = Path.home()
+    aliases = _localized_aliases(home)
+    root_triggers: dict[str, Path] = {
+        **aliases,
+        "/": Path("/"),
+        "コンピュータ": Path("/"),
+        "computer": Path("/"),
+    }
+
+    title_clean = (title or "").strip()
+    title_low = title_clean.lower()
+    title_alias = aliases.get(title_low)
+
+    def _matches_title(p: Path) -> bool:
+        if not title_clean:
+            return False
+        if p.name == title_clean or p.name.lower() == title_low:
+            return True
+        if title_alias is not None:
+            try:
+                if p.resolve() == title_alias.resolve():
+                    return True
+            except OSError:
+                pass
+        return False
+
+    best_path: Path | None = None
+    best_score = (-1, -1, -1)  # (matches_title, steps_matched, depth)
+
+    for idx, seg in enumerate(segments):
+        start_dir = root_triggers.get(seg.lower())
+        if start_dir is None or not start_dir.is_dir():
+            continue
+
+        cur = start_dir
+        steps = 0
+        # Walk subsequent pathbar segments; skip '/' separators and stop cleanly on non-path UI labels
+        for nxt in segments[idx + 1 : idx + 18]:
+            if nxt in ("/", "›", ">"):
+                continue
+            if nxt == cur.name or nxt.lower() == cur.name.lower():
+                continue
+            resolved = _resolve_child_segment(cur, nxt, aliases)
+            if resolved is not None:
+                cur = resolved
+                steps += 1
+            elif steps > 0:
+                break
+            else:
+                # Allow skipping at most non-matching noise only if we haven't started matching;
+                # actually in a real pathbar the very next non-separator token is the child dir!
+                break
+
+        # Accept if we stepped into at least one child OR the root itself matches the window title
+        if steps > 0 or _matches_title(cur):
+            score = (1 if _matches_title(cur) else 0, steps, len(cur.resolve().parts))
+            if score > best_score:
+                best_score = score
+                best_path = cur
+
+    if best_path is not None:
+        return str(best_path.resolve())
     return None
 
 
@@ -240,44 +436,14 @@ def _reconstruct_nautilus_path_from_a11y(a11y_service: Any, window_id: int, pid:
             pid=pid or None,
             title=title or None,
             app_id=app_id or None,
-            max_depth=8,
-            max_nodes=180,
+            max_depth=16,
+            max_nodes=350,
         )
         data = json.loads(tree_json)
         tree = data.get("tree")
         if not tree:
             return None
-
-        # Collect path bar button labels in order
-        segments: list[str] = []
-
-        def _walk(node: dict[str, Any]) -> None:
-            role = (node.get("role") or "").lower()
-            name = (node.get("name") or "").strip()
-            if role in ("push button", "toggle button", "label") and name:
-                segments.append(name)
-            for ch in node.get("children") or []:
-                _walk(ch)
-
-        _walk(tree)
-
-        home = Path.home()
-        # Look for a breadcrumb sequence starting with "ホーム" or "Home" or "/"
-        for idx, seg in enumerate(segments):
-            if seg in ("ホーム", "Home", home.name):
-                cur = home
-                matched_any = False
-                for nxt in segments[idx + 1 : idx + 10]:
-                    if not nxt or "/" in nxt:
-                        continue
-                    candidate = cur / nxt
-                    if candidate.is_dir():
-                        cur = candidate
-                        matched_any = True
-                    elif matched_any:
-                        break
-                if matched_any or (title in ("ホーム", "Home")):
-                    return str(cur.resolve())
+        return _reconstruct_nautilus_path_from_tree(tree, title)
     except Exception:
         pass
     return None
