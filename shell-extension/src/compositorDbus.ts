@@ -118,15 +118,23 @@ export interface CompositorCallbacks {
   onAiCursorMoved: (windowId: number, x: number, y: number, visible: boolean) => void;
 }
 
+interface TrackedSignal {
+  obj: any;
+  id: number;
+}
+
 export class CompositorDbusService {
   private _dbusImpl: any = null;
   private _ownerId = 0;
   private _localState = new Map<number, LocalWindowState>();
+  private _closingIds = new Set<number>();
+  private _trackedWindows = new Map<number, TrackedSignal[]>();
   private _xwaylandOwner: AiOwner = 'OWNER_USER';
   private _readScopeAll = false;
   private _clipboard = new Map<string, Uint8Array>();
   private _callbacks: CompositorCallbacks;
-  private _displaySignals: number[] = [];
+  private _globalSignals: TrackedSignal[] = [];
+  private _refreshTimeoutId = 0;
 
   constructor(callbacks: CompositorCallbacks) {
     this._callbacks = callbacks;
@@ -138,6 +146,80 @@ export class CompositorDbusService {
       return disp.get_ai_seat_manager();
     }
     return null;
+  }
+
+  private _scheduleWindowsChanged(): void {
+    if (this._refreshTimeoutId) return;
+    this._refreshTimeoutId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 40, () => {
+      this._refreshTimeoutId = 0;
+      this._callbacks.onWindowsChanged();
+      return GLib.SOURCE_REMOVE;
+    });
+  }
+
+  private _trackWindow(win: any): void {
+    if (!win) return;
+    const id = this._windowId(win);
+    if (!id || this._trackedWindows.has(id) || this._closingIds.has(id)) return;
+
+    const sigs: TrackedSignal[] = [];
+    const onChange = () => this._scheduleWindowsChanged();
+    const onClose = () => {
+      this._closingIds.add(id);
+      this._untrackWindow(id);
+      this._localState.delete(id);
+      this._scheduleWindowsChanged();
+    };
+
+    for (const sigName of [
+      'notify::title',
+      'notify::wm-class',
+      'notify::gtk-application-id',
+      'notify::minimized',
+      'size-changed',
+    ]) {
+      try {
+        sigs.push({ obj: win, id: win.connect(sigName, onChange) });
+      } catch {
+        // Ignore unsupported property/signal
+      }
+    }
+    try {
+      sigs.push({ obj: win, id: win.connect('ai-state-changed', onChange) });
+    } catch {
+      // Layer 1 signal may not exist on stock mutter
+    }
+    for (const closeSig of ['unmanaging', 'unmanaged']) {
+      try {
+        sigs.push({ obj: win, id: win.connect(closeSig, onClose) });
+      } catch {
+        // Ignore
+      }
+    }
+
+    const actor = win.get_compositor_private?.();
+    if (actor) {
+      try {
+        sigs.push({ obj: actor, id: actor.connect('destroy', onClose) });
+      } catch {
+        // Ignore
+      }
+    }
+
+    this._trackedWindows.set(id, sigs);
+  }
+
+  private _untrackWindow(id: number): void {
+    const sigs = this._trackedWindows.get(id);
+    if (!sigs) return;
+    for (const s of sigs) {
+      try {
+        s.obj.disconnect(s.id);
+      } catch {
+        // Already finalized
+      }
+    }
+    this._trackedWindows.delete(id);
   }
 
   enable(): void {
@@ -153,42 +235,80 @@ export class CompositorDbusService {
     );
 
     const disp = global.display;
-    this._displaySignals.push(
-      disp.connect('window-created', () => this._callbacks.onWindowsChanged())
-    );
-    this._displaySignals.push(
-      global.window_manager.connect('destroy', () => this._callbacks.onWindowsChanged())
-    );
+    const wm = global.window_manager;
+
+    this._globalSignals.push({
+      obj: disp,
+      id: disp.connect('window-created', (_d: any, win: any) => {
+        this._trackWindow(win);
+        this._scheduleWindowsChanged();
+      }),
+    });
+    this._globalSignals.push({
+      obj: wm,
+      id: wm.connect('map', (_wm: any, actor: any) => {
+        const win = actor?.get_meta_window?.();
+        if (win) this._trackWindow(win);
+        this._scheduleWindowsChanged();
+      }),
+    });
+    this._globalSignals.push({
+      obj: wm,
+      id: wm.connect('destroy', (_wm: any, actor: any) => {
+        const win = actor?.get_meta_window?.();
+        if (win) {
+          const id = this._windowId(win);
+          this._closingIds.add(id);
+          this._untrackWindow(id);
+          this._localState.delete(id);
+        }
+        this._scheduleWindowsChanged();
+      }),
+    });
+
+    // Track all windows already open when extension is enabled
+    for (const actor of global.get_window_actors()) {
+      const win = actor?.get_meta_window?.();
+      if (win) this._trackWindow(win);
+    }
 
     const mgr = this._getAiSeatManager();
     if (mgr) {
-      this._displaySignals.push(
-        mgr.connect('user-intervened', (_m: any, windowId: number) => {
+      this._globalSignals.push({
+        obj: mgr,
+        id: mgr.connect('user-intervened', (_m: any, windowId: number) => {
           this.emitUserIntervened(windowId);
-          this._callbacks.onWindowsChanged();
-        })
-      );
-      this._displaySignals.push(
-        mgr.connect('ai-cursor-moved', (_m: any, wid: number, x: number, y: number, visible: boolean) => {
+          this._scheduleWindowsChanged();
+        }),
+      });
+      this._globalSignals.push({
+        obj: mgr,
+        id: mgr.connect('ai-cursor-moved', (_m: any, wid: number, x: number, y: number, visible: boolean) => {
           this._callbacks.onAiCursorMoved(wid, x, y, visible);
-        })
-      );
+        }),
+      });
     }
   }
 
   disable(): void {
-    for (const id of this._displaySignals) {
+    if (this._refreshTimeoutId) {
+      GLib.source_remove(this._refreshTimeoutId);
+      this._refreshTimeoutId = 0;
+    }
+
+    for (const id of Array.from(this._trackedWindows.keys())) {
+      this._untrackWindow(id);
+    }
+    this._closingIds.clear();
+
+    for (const s of this._globalSignals) {
       try {
-        global.display.disconnect(id);
+        s.obj.disconnect(s.id);
       } catch {
-        try {
-          global.window_manager.disconnect(id);
-        } catch {
-          // Ignore already disconnected signal
-        }
+        // Ignore already disconnected signal
       }
     }
-    this._displaySignals = [];
+    this._globalSignals = [];
 
     if (this._dbusImpl) {
       this._dbusImpl.unexport();
@@ -240,18 +360,34 @@ export class CompositorDbusService {
 
   getManagedWindows(): WindowInfo[] {
     const out: WindowInfo[] = [];
+    const seen = new Set<number>();
+
     for (const actor of global.get_window_actors()) {
-      const win = actor.get_meta_window();
-      if (!win || win.is_override_redirect?.() || win.get_window_type() !== Meta.WindowType.NORMAL) {
+      if (!actor || actor.is_destroyed?.()) continue;
+      const win = actor.get_meta_window?.();
+      if (
+        !win ||
+        win.is_override_redirect?.() ||
+        win.is_skip_taskbar?.() ||
+        win.get_window_type() !== Meta.WindowType.NORMAL
+      ) {
         continue;
       }
       const id = this._windowId(win);
+      if (!id || this._closingIds.has(id) || seen.has(id)) {
+        continue;
+      }
+      seen.add(id);
+      this._trackWindow(win);
+
       const st = this._stateForWindow(win);
       const rect = win.get_frame_rect();
+      const rawTitle = (win.get_title?.() || '').trim();
+      const appId = win.get_gtk_application_id?.() || win.get_wm_class?.() || '';
       out.push({
         id,
-        title: win.get_title() || '(untitled)',
-        appId: win.get_gtk_application_id() || win.get_wm_class() || '',
+        title: rawTitle || appId || '(untitled)',
+        appId,
         owner: st.owner,
         readable: st.readable,
         paused: st.paused,

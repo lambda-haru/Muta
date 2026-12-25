@@ -545,15 +545,33 @@ export class MutaSidebar {
     // ClutterClone live preview for OWNER_AI / OWNER_SHARED windows (§3.1)
     if (w.owner !== 'OWNER_USER' && w.metaWindow) {
       const actor = w.metaWindow.get_compositor_private?.();
-      if (actor) {
-        const previewBox = new St.Bin({ style_class: 'muta-preview-box' });
-        const clone = new Clutter.Clone({ source: actor });
+      if (actor && !actor.is_destroyed?.()) {
         const [, , gw, gh] = w.geometry;
-        const targetW = 320;
-        const targetH = gw > 0 ? Math.min(180, Math.max(80, Math.round((gh / gw) * targetW))) : 120;
-        clone.set_size(targetW, targetH);
-        previewBox.set_child(clone);
-        card.add_child(previewBox);
+        const [actorW, actorH] = actor.get_size?.() ?? [actor.width, actor.height];
+        const srcW = actorW > 0 ? actorW : gw;
+        const srcH = actorH > 0 ? actorH : gh;
+        if (srcW > 0 && srcH > 0) {
+          const maxW = Math.max(200, this._width - 44);
+          const maxH = 220;
+          const scale = Math.min(maxW / srcW, maxH / srcH, 1.0);
+          const drawW = Math.max(1, Math.round(srcW * scale));
+          const drawH = Math.max(1, Math.round(srcH * scale));
+
+          const previewBox = new St.Bin({
+            style_class: 'muta-preview-box',
+            x_expand: true,
+            x_align: Clutter.ActorAlign.CENTER,
+            y_align: Clutter.ActorAlign.CENTER,
+          });
+          const clone = new Clutter.Clone({
+            source: actor,
+            x_expand: false,
+            y_expand: false,
+          });
+          clone.set_size(drawW, drawH);
+          previewBox.set_child(clone);
+          card.add_child(previewBox);
+        }
       }
     }
 
