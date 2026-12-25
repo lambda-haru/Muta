@@ -12,17 +12,57 @@ interface BorderEntry {
 export class WindowOverlayManager {
   private _borders = new Map<number, BorderEntry>();
   private _aiCursor: any = null;
+  private _overviewShowingId = 0;
+  private _overviewHiddenId = 0;
+  private _workspaceChangedId = 0;
+  private _restackedId = 0;
+  private _inOverview = false;
 
   enable(): void {
+    this._inOverview = Boolean(Main.overview?.visible);
+
     this._aiCursor = new St.Widget({
       style_class: 'muta-ai-cursor',
       visible: false,
       reactive: false,
     });
     Main.layoutManager.uiGroup.add_child(this._aiCursor);
+
+    this._overviewShowingId = Main.overview.connect('showing', () => {
+      this._inOverview = true;
+      this._refreshAllBorders();
+      this._aiCursor?.hide();
+    });
+    this._overviewHiddenId = Main.overview.connect('hidden', () => {
+      this._inOverview = false;
+      this._refreshAllBorders();
+    });
+    this._workspaceChangedId = global.workspace_manager.connect('active-workspace-changed', () => {
+      this._refreshAllBorders();
+    });
+    this._restackedId = global.display.connect('restacked', () => {
+      this._refreshAllBorders();
+    });
   }
 
   disable(): void {
+    if (this._overviewShowingId) {
+      Main.overview.disconnect(this._overviewShowingId);
+      this._overviewShowingId = 0;
+    }
+    if (this._overviewHiddenId) {
+      Main.overview.disconnect(this._overviewHiddenId);
+      this._overviewHiddenId = 0;
+    }
+    if (this._workspaceChangedId) {
+      global.workspace_manager.disconnect(this._workspaceChangedId);
+      this._workspaceChangedId = 0;
+    }
+    if (this._restackedId) {
+      global.display.disconnect(this._restackedId);
+      this._restackedId = 0;
+    }
+
     for (const entry of this._borders.values()) {
       this._destroyEntry(entry);
     }
@@ -44,12 +84,45 @@ export class WindowOverlayManager {
     entry.actor.destroy();
   }
 
+  private _refreshAllBorders(): void {
+    for (const entry of this._borders.values()) {
+      this._syncRect(entry);
+    }
+  }
+
+  private _isWindowVisibleOnActiveView(win: any): boolean {
+    if (!win || this._inOverview || win.minimized) return false;
+    const winActor = win.get_compositor_private?.();
+    if (!winActor || winActor.is_destroyed?.() || !winActor.visible) return false;
+    const activeWs = global.workspace_manager.get_active_workspace?.();
+    if (activeWs && typeof win.located_on_workspace === 'function' && !win.located_on_workspace(activeWs)) {
+      return false;
+    }
+    if (typeof win.showing_on_its_workspace === 'function' && !win.showing_on_its_workspace()) {
+      return false;
+    }
+    return true;
+  }
+
   private _syncRect(entry: BorderEntry): void {
     const win = entry.metaWindow;
-    if (!win || win.minimized) {
+    if (!this._isWindowVisibleOnActiveView(win)) {
       entry.actor.hide();
       return;
     }
+    const winActor = win.get_compositor_private?.();
+    if (winActor && winActor.get_parent?.() === global.window_group) {
+      if (entry.actor.get_parent?.() !== global.window_group) {
+        entry.actor.get_parent?.()?.remove_child?.(entry.actor);
+        global.window_group.add_child(entry.actor);
+      }
+      try {
+        global.window_group.set_child_above_sibling(entry.actor, winActor);
+      } catch {
+        // Ignore if sibling changed concurrently
+      }
+    }
+
     const rect = win.get_frame_rect();
     entry.actor.set_position(rect.x, rect.y);
     entry.actor.set_size(rect.width, rect.height);
@@ -69,7 +142,7 @@ export class WindowOverlayManager {
         styleClass = 'muta-win-border-readable';
       }
 
-      if (!styleClass || !w.metaWindow || w.metaWindow.minimized) {
+      if (!styleClass || !w.metaWindow) {
         const existing = this._borders.get(w.id);
         if (existing) {
           this._destroyEntry(existing);
@@ -82,7 +155,7 @@ export class WindowOverlayManager {
       let entry = this._borders.get(w.id);
       if (!entry) {
         const border = new St.Widget({ reactive: false });
-        Main.layoutManager.uiGroup.add_child(border);
+        global.window_group.add_child(border);
         const win = w.metaWindow;
         entry = {
           actor: border,
@@ -92,6 +165,8 @@ export class WindowOverlayManager {
         const curEntry = entry;
         entry.signalIds.push(win.connect('position-changed', () => this._syncRect(curEntry)));
         entry.signalIds.push(win.connect('size-changed', () => this._syncRect(curEntry)));
+        entry.signalIds.push(win.connect('workspace-changed', () => this._syncRect(curEntry)));
+        entry.signalIds.push(win.connect('notify::minimized', () => this._syncRect(curEntry)));
         entry.signalIds.push(
           win.connect('unmanaged', () => {
             const e = this._borders.get(w.id);
@@ -118,7 +193,7 @@ export class WindowOverlayManager {
 
   updateAiCursor(window: WindowInfo | undefined, relX: number, relY: number, visible: boolean): void {
     if (!this._aiCursor) return;
-    if (!visible || !window) {
+    if (!visible || !window || this._inOverview || !this._isWindowVisibleOnActiveView(window.metaWindow)) {
       this._aiCursor.hide();
       return;
     }
