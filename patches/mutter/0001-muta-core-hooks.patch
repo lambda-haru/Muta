@@ -923,7 +923,7 @@ index 458614c..cead656 100644
 +                                                 const char            *utf8_text,
 +                                                 GError               **error);
 diff --git a/src/wayland/meta-wayland-xdg-shell.c b/src/wayland/meta-wayland-xdg-shell.c
-index d91b08a..b4f5e90 100644
+index d91b08a..264159d 100644
 --- a/src/wayland/meta-wayland-xdg-shell.c
 +++ b/src/wayland/meta-wayland-xdg-shell.c
 @@ -21,6 +21,7 @@
@@ -953,3 +953,51 @@ index d91b08a..b4f5e90 100644
      {
        MetaWaylandPopupSurface *popup_surface;
        MetaWaylandPopup *popup;
+@@ -1394,6 +1400,12 @@ finish_popup_setup (MetaWaylandXdgPopup *xdg_popup)
+ 
+       xdg_popup->popup = popup;
+     }
++  else if (parent_window &&
++           meta_window_get_ai_owner (parent_window) == META_AI_OWNER_AI)
++    {
++      /* Keep input enabled for seat1 on OWNER_AI popup menus without grabbing seat0 */
++      window->input = TRUE;
++    }
+   else
+     {
+       /* The keyboard focus semantics for non-grabbing xdg_wm_base popups
+@@ -1817,6 +1829,23 @@ meta_wayland_xdg_surface_get_window_geometry (MetaWaylandXdgSurface *xdg_surface
+   return priv->geometry;
+ }
+ 
++gboolean
++meta_wayland_xdg_popup_ai_dismiss (MetaWaylandSurface *surface)
++{
++  MetaWaylandXdgPopup *xdg_popup;
++
++  if (!surface || !surface->role || !META_IS_WAYLAND_XDG_POPUP (surface->role))
++    return FALSE;
++
++  xdg_popup = META_WAYLAND_XDG_POPUP (surface->role);
++  if (xdg_popup->resource)
++    {
++      xdg_popup_send_popup_done (xdg_popup->resource);
++      return TRUE;
++    }
++  return FALSE;
++}
++
+ static gboolean
+ meta_wayland_xdg_surface_is_assigned (MetaWaylandXdgSurface *xdg_surface)
+ {
+diff --git a/src/wayland/meta-wayland-xdg-shell.h b/src/wayland/meta-wayland-xdg-shell.h
+index b06bbb2..a37cca2 100644
+--- a/src/wayland/meta-wayland-xdg-shell.h
++++ b/src/wayland/meta-wayland-xdg-shell.h
+@@ -53,3 +53,6 @@ void meta_wayland_xdg_toplevel_set_hint_restored (MetaWaylandXdgToplevel *xdg_to
+ 
+ MtkRectangle
+ meta_wayland_xdg_surface_get_window_geometry (MetaWaylandXdgSurface *xdg_surface);
++
++gboolean
++meta_wayland_xdg_popup_ai_dismiss (MetaWaylandSurface *surface);

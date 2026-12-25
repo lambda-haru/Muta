@@ -15,8 +15,11 @@ mcp = MCPServer(
     "muta-desktop",
     instructions=(
         "Muta AI Desktop MCP server. Prefer AT-SPI2 structured snapshots (`desktop_get_a11y_tree`) "
-        "and `desktop_click_ref` before falling back to vision/coordinate actions. All coordinates "
-        "are window-relative with (0, 0) at the target window's top-left corner."
+        "and `desktop_click_ref` (which also accepts named AT-SPI2 actions via `action='<name>'`, "
+        "such as 'view.current-directory-xdg-terminal') before falling back to vision/coordinate actions. "
+        "All coordinates are window-relative with (0, 0) at the target window's top-left corner. "
+        "Right-click context menus opened by `desktop_pointer_action(..., button=3)` are automatically "
+        "composited into `desktop_capture_window(window_id)` and clickable via `desktop_pointer_action(window_id, 'click', x, y)`."
     ),
 )
 

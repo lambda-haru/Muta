@@ -24,6 +24,7 @@
 #include "wayland/meta-wayland-seat.h"
 #include "wayland/meta-wayland-surface-private.h"
 #include "wayland/meta-wayland-text-input.h"
+#include "wayland/meta-wayland-xdg-shell.h"
 
 struct _MetaAiSeatManager
 {
@@ -37,6 +38,8 @@ struct _MetaAiSeatManager
   gboolean seat_locked;
 
   MetaWindow *ai_focus_window;
+  double last_abs_x;
+  double last_abs_y;
   GHashTable *clipboard; /* char *mime -> GBytes * */
 };
 
@@ -206,6 +209,89 @@ set_ai_focus_window (MetaAiSeatManager *self,
     meta_window_set_ai_focus_internal (self->ai_focus_window, TRUE);
 }
 
+static gboolean
+is_transient_descendant_of (MetaWindow *candidate,
+                            MetaWindow *ancestor)
+{
+  MetaWindow *cur = candidate;
+  int depth = 0;
+
+  while (cur && depth++ < 8)
+    {
+      MetaWindow *parent = meta_window_get_transient_for (cur);
+      if (parent == ancestor)
+        return TRUE;
+      cur = parent;
+    }
+  return FALSE;
+}
+
+static void
+dismiss_ai_popups_for_window (MetaAiSeatManager *self,
+                              MetaWindow        *window)
+{
+  MetaWaylandCompositor *compositor;
+  g_autoptr (GList) all = NULL;
+  gboolean dismissed = FALSE;
+
+  if (!self->display || !window)
+    return;
+
+  all = meta_display_list_all_windows (self->display);
+  for (GList *l = all; l; l = l->next)
+    {
+      MetaWindow *w = l->data;
+      if (w == window || !is_transient_descendant_of (w, window))
+        continue;
+      MetaWaylandSurface *child_surf = meta_window_get_wayland_surface (w);
+      if (child_surf)
+        {
+          if (self->ai_seat)
+            meta_ai_wayland_seat_unfocus_surface (self->ai_seat, child_surf);
+          if (meta_wayland_xdg_popup_ai_dismiss (child_surf))
+            dismissed = TRUE;
+        }
+    }
+
+  compositor = get_wayland_compositor (self);
+  if (dismissed && compositor && compositor->wayland_display)
+    wl_display_flush_clients (compositor->wayland_display);
+}
+
+static MetaWindow *
+find_popup_hit_for_window (MetaAiSeatManager *self,
+                           MetaWindow        *parent_window,
+                           double             abs_x,
+                           double             abs_y)
+{
+  g_autoptr (GList) all = NULL;
+  MetaWindow *hit = NULL;
+
+  if (!self->display || !parent_window)
+    return NULL;
+
+  all = meta_display_list_all_windows (self->display);
+  for (GList *l = all; l; l = l->next)
+    {
+      MetaWindow *w = l->data;
+      MtkRectangle r;
+
+      if (w == parent_window || !is_transient_descendant_of (w, parent_window))
+        continue;
+      if (!meta_window_get_wayland_surface (w))
+        continue;
+      meta_window_get_frame_rect (w, &r);
+      if (r.width <= 0 || r.height <= 0)
+        continue;
+      if (abs_x >= r.x && abs_x < r.x + r.width &&
+          abs_y >= r.y && abs_y < r.y + r.height)
+        {
+          hit = w;
+        }
+    }
+  return hit;
+}
+
 static void
 apply_owner_to_window (MetaAiSeatManager *self,
                        MetaWindow        *window,
@@ -216,8 +302,36 @@ apply_owner_to_window (MetaAiSeatManager *self,
 
   meta_window_set_ai_state_internal (window, owner, readable, FALSE, mode);
 
-  if (owner == META_AI_OWNER_USER && self->ai_focus_window == window)
-    set_ai_focus_window (self, NULL);
+  if (owner == META_AI_OWNER_USER)
+    {
+      MetaWaylandSurface *surf = meta_window_get_wayland_surface (window);
+      if (surf && self->ai_seat)
+        meta_ai_wayland_seat_unfocus_surface (self->ai_seat, surf);
+
+      /* Dismiss open AI popup menus and return all transient children to USER */
+      dismiss_ai_popups_for_window (self, window);
+      if (self->display)
+        {
+          g_autoptr (GList) all = meta_display_list_all_windows (self->display);
+          for (GList *l = all; l; l = l->next)
+            {
+              MetaWindow *w = l->data;
+              if (w != window && is_transient_descendant_of (w, window))
+                {
+                  meta_window_set_ai_state_internal (w,
+                                                     META_AI_OWNER_USER,
+                                                     meta_window_get_ai_readable (w),
+                                                     FALSE,
+                                                     meta_window_get_ai_shared_mode (w));
+                  if (self->ai_focus_window == w)
+                    set_ai_focus_window (self, NULL);
+                }
+            }
+        }
+
+      if (self->ai_focus_window == window)
+        set_ai_focus_window (self, NULL);
+    }
 }
 
 /**
@@ -239,6 +353,7 @@ meta_ai_seat_manager_set_window_owner (MetaAiSeatManager  *manager,
                                        GError            **error)
 {
   MetaWindow *target;
+  MetaAiOwner prev_owner;
 
   g_return_val_if_fail (META_IS_AI_SEAT_MANAGER (manager), FALSE);
 
@@ -249,6 +364,8 @@ meta_ai_seat_manager_set_window_owner (MetaAiSeatManager  *manager,
                    "Window %" G_GUINT64_FORMAT " not found", window_id);
       return FALSE;
     }
+
+  prev_owner = meta_window_get_ai_owner (target);
 
   /* Clear emergency lock when user explicitly hands a window back to AI */
   if (owner != META_AI_OWNER_USER)
@@ -273,7 +390,14 @@ meta_ai_seat_manager_set_window_owner (MetaAiSeatManager  *manager,
     }
 
   if (owner != META_AI_OWNER_USER)
-    set_ai_focus_window (manager, target);
+    {
+      set_ai_focus_window (manager, target);
+    }
+  else if (prev_owner != META_AI_OWNER_USER && manager->display)
+    {
+      /* Immediately restore clean seat0 focus/activation when reclaiming a window */
+      meta_window_activate (target, meta_display_get_current_time (manager->display));
+    }
 
   return TRUE;
 }
@@ -466,21 +590,31 @@ meta_ai_seat_manager_inject_pointer_move (MetaAiSeatManager  *manager,
 
   ensure_ai_wayland_seat (manager);
   meta_window_get_frame_rect (window, &rect);
-  surface = meta_window_get_wayland_surface (window);
-  if (surface && manager->ai_seat)
-    {
-      float sx = (float) rel_x;
-      float sy = (float) rel_y;
-      meta_wayland_surface_get_relative_coordinates (surface,
-                                                     (float) rect.x + (float) rel_x,
-                                                     (float) rect.y + (float) rel_y,
-                                                     &sx, &sy);
-      meta_ai_wayland_seat_pointer_move (manager->ai_seat, surface,
-                                         (double) sx, (double) sy);
-    }
+  {
+    double abs_x = (double) rect.x + rel_x;
+    double abs_y = (double) rect.y + rel_y;
+    MetaWindow *popup_hit = find_popup_hit_for_window (manager, window, abs_x, abs_y);
+    MetaWindow *target_win = popup_hit ? popup_hit : window;
 
-  g_signal_emit (manager, signals[SIGNAL_AI_CURSOR_MOVED], 0,
-                 window_id, (double) rect.x + rel_x, (double) rect.y + rel_y, TRUE);
+    manager->last_abs_x = abs_x;
+    manager->last_abs_y = abs_y;
+
+    surface = meta_window_get_wayland_surface (target_win);
+    if (surface && manager->ai_seat)
+      {
+        float sx = (float) rel_x;
+        float sy = (float) rel_y;
+        meta_wayland_surface_get_relative_coordinates (surface,
+                                                       (float) abs_x,
+                                                       (float) abs_y,
+                                                       &sx, &sy);
+        meta_ai_wayland_seat_pointer_move (manager->ai_seat, surface,
+                                           (double) sx, (double) sy);
+      }
+
+    g_signal_emit (manager, signals[SIGNAL_AI_CURSOR_MOVED], 0,
+                   window_id, abs_x, abs_y, TRUE);
+  }
   return TRUE;
 }
 
@@ -502,6 +636,8 @@ meta_ai_seat_manager_inject_pointer_button (MetaAiSeatManager  *manager,
                                             GError            **error)
 {
   MetaWindow *window;
+  MetaWindow *popup_hit;
+  MetaWindow *target_win;
   MetaWaylandSurface *surface;
 
   g_return_val_if_fail (META_IS_AI_SEAT_MANAGER (manager), FALSE);
@@ -511,7 +647,17 @@ meta_ai_seat_manager_inject_pointer_button (MetaAiSeatManager  *manager,
     return FALSE;
 
   ensure_ai_wayland_seat (manager);
-  surface = meta_window_get_wayland_surface (window);
+  popup_hit = find_popup_hit_for_window (manager, window,
+                                         manager->last_abs_x,
+                                         manager->last_abs_y);
+  if (!popup_hit && pressed)
+    {
+      /* Clicking outside any open popup dismisses it before hitting main window */
+      dismiss_ai_popups_for_window (manager, window);
+    }
+
+  target_win = popup_hit ? popup_hit : window;
+  surface = meta_window_get_wayland_surface (target_win);
   if (surface && manager->ai_seat)
     meta_ai_wayland_seat_pointer_button (manager->ai_seat, surface, button, pressed);
 
@@ -536,6 +682,8 @@ meta_ai_seat_manager_inject_pointer_scroll (MetaAiSeatManager  *manager,
                                             GError            **error)
 {
   MetaWindow *window;
+  MetaWindow *popup_hit;
+  MetaWindow *target_win;
   MetaWaylandSurface *surface;
 
   g_return_val_if_fail (META_IS_AI_SEAT_MANAGER (manager), FALSE);
@@ -545,7 +693,11 @@ meta_ai_seat_manager_inject_pointer_scroll (MetaAiSeatManager  *manager,
     return FALSE;
 
   ensure_ai_wayland_seat (manager);
-  surface = meta_window_get_wayland_surface (window);
+  popup_hit = find_popup_hit_for_window (manager, window,
+                                         manager->last_abs_x,
+                                         manager->last_abs_y);
+  target_win = popup_hit ? popup_hit : window;
+  surface = meta_window_get_wayland_surface (target_win);
   if (surface && manager->ai_seat)
     meta_ai_wayland_seat_pointer_scroll (manager->ai_seat, surface, dx, dy);
 
@@ -884,6 +1036,108 @@ meta_ai_seat_manager_capture_window_memfd (MetaAiSeatManager  *manager,
           drow[x * 4 + 1] = srow[x * 4 + 1]; /* G */
           drow[x * 4 + 2] = srow[x * 4 + 0]; /* B */
           drow[x * 4 + 3] = srow[x * 4 + 3]; /* A */
+        }
+    }
+
+  /* Composite mapped transient/popup children (e.g. GTK4 right-click context menus)
+   * onto the captured frame so desktop_capture_window shows open menus directly.
+   */
+  if (manager->display && frame_rect.width > 0 && frame_rect.height > 0)
+    {
+      int crop_ox = (crop && crop->width > 0 && crop->height > 0)
+        ? CLAMP (crop->x, 0, MAX (0, frame_rect.width - 1))
+        : 0;
+      int crop_oy = (crop && crop->width > 0 && crop->height > 0)
+        ? CLAMP (crop->y, 0, MAX (0, frame_rect.height - 1))
+        : 0;
+      g_autoptr (GList) all = meta_display_list_all_windows (manager->display);
+
+      for (GList *l = all; l; l = l->next)
+        {
+          MetaWindow *child = l->data;
+          GObject *child_actor_obj;
+          MtkRectangle child_frame, child_buf, child_clip;
+          cairo_surface_t *child_surf;
+          int cw, ch, cstride;
+          const uint8_t *csrc;
+          int off_x, off_y;
+
+          if (child == window || !is_transient_descendant_of (child, window))
+            continue;
+          child_actor_obj = meta_window_get_compositor_private (child);
+          if (!child_actor_obj || !META_IS_WINDOW_ACTOR (child_actor_obj))
+            continue;
+
+          meta_window_get_frame_rect (child, &child_frame);
+          meta_window_get_buffer_rect (child, &child_buf);
+          if (child_frame.width <= 0 || child_frame.height <= 0)
+            continue;
+
+          child_clip.x = MAX (0, child_frame.x - child_buf.x);
+          child_clip.y = MAX (0, child_frame.y - child_buf.y);
+          child_clip.width = child_frame.width;
+          child_clip.height = child_frame.height;
+          if (child_buf.width > 0 && child_buf.height > 0)
+            {
+              child_clip.width = MIN (child_clip.width, MAX (1, child_buf.width - child_clip.x));
+              child_clip.height = MIN (child_clip.height, MAX (1, child_buf.height - child_clip.y));
+            }
+
+          child_surf = meta_window_actor_get_image (META_WINDOW_ACTOR (child_actor_obj),
+                                                    &child_clip);
+          if (!child_surf)
+            continue;
+
+          cairo_surface_flush (child_surf);
+          cw = cairo_image_surface_get_width (child_surf);
+          ch = cairo_image_surface_get_height (child_surf);
+          cstride = cairo_image_surface_get_stride (child_surf);
+          csrc = cairo_image_surface_get_data (child_surf);
+
+          off_x = (child_frame.x - frame_rect.x) - crop_ox;
+          off_y = (child_frame.y - frame_rect.y) - crop_oy;
+
+          if (csrc && cw > 0 && ch > 0)
+            {
+              for (int cy = 0; cy < ch; cy++)
+                {
+                  int dy = off_y + cy;
+                  if (dy < 0 || dy >= h)
+                    continue;
+                  const uint8_t *crow = csrc + (size_t) cy * (size_t) cstride;
+                  uint8_t *drow = dst + (size_t) dy * (size_t) dst_stride;
+                  for (int cx = 0; cx < cw; cx++)
+                    {
+                      int dx = off_x + cx;
+                      if (dx < 0 || dx >= w)
+                        continue;
+                      /* Cairo ARGB32 is premultiplied BGRA on little-endian */
+                      uint8_t sb = crow[cx * 4 + 0];
+                      uint8_t sg = crow[cx * 4 + 1];
+                      uint8_t sr = crow[cx * 4 + 2];
+                      uint8_t sa = crow[cx * 4 + 3];
+                      if (sa == 0)
+                        continue;
+                      if (sa == 255)
+                        {
+                          drow[dx * 4 + 0] = sr;
+                          drow[dx * 4 + 1] = sg;
+                          drow[dx * 4 + 2] = sb;
+                          drow[dx * 4 + 3] = 255;
+                        }
+                      else
+                        {
+                          uint32_t inv_a = 255 - sa;
+                          drow[dx * 4 + 0] = (uint8_t) MIN (255, sr + (drow[dx * 4 + 0] * inv_a) / 255);
+                          drow[dx * 4 + 1] = (uint8_t) MIN (255, sg + (drow[dx * 4 + 1] * inv_a) / 255);
+                          drow[dx * 4 + 2] = (uint8_t) MIN (255, sb + (drow[dx * 4 + 2] * inv_a) / 255);
+                          drow[dx * 4 + 3] = (uint8_t) MIN (255, sa + (drow[dx * 4 + 3] * inv_a) / 255);
+                        }
+                    }
+                }
+            }
+
+          cairo_surface_destroy (child_surf);
         }
     }
 

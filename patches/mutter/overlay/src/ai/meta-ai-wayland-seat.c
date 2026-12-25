@@ -659,6 +659,67 @@ meta_ai_wayland_seat_get_text_input (MetaAiWaylandSeat *ai_seat)
 }
 
 void
+meta_ai_wayland_seat_unfocus_surface (MetaAiWaylandSeat  *ai_seat,
+                                      MetaWaylandSurface *surface)
+{
+  if (!ai_seat || !surface)
+    return;
+
+  if (ai_seat->pointer_focus == surface)
+    {
+      if (surface->resource)
+        {
+          struct wl_client *client = wl_resource_get_client (surface->resource);
+          struct wl_list *list = resolve_pointer_resources (ai_seat, client);
+          if (list)
+            {
+              for (guint i = 0; i < ai_seat->pressed_buttons->len; i++)
+                {
+                  uint32_t btn = g_array_index (ai_seat->pressed_buttons, uint32_t, i);
+                  uint32_t serial = wl_display_next_serial (ai_seat->compositor->wayland_display);
+                  struct wl_resource *res;
+                  wl_resource_for_each (res, list)
+                    wl_pointer_send_button (res, serial, now_ms (), btn,
+                                            WL_POINTER_BUTTON_STATE_RELEASED);
+                }
+              send_pointer_frame_list (list);
+            }
+        }
+      g_array_set_size (ai_seat->pressed_buttons, 0);
+      ensure_pointer_focus (ai_seat, NULL, 0, 0);
+    }
+
+  if (ai_seat->keyboard_focus == surface)
+    {
+      if (surface->resource)
+        {
+          struct wl_client *client = wl_resource_get_client (surface->resource);
+          MetaWaylandKeyboard *kb = resolve_keyboard_for_client (ai_seat, client);
+          if (kb)
+            {
+              for (guint i = 0; i < ai_seat->pressed_keys->len; i++)
+                {
+                  uint32_t kc = g_array_index (ai_seat->pressed_keys, uint32_t, i);
+                  uint32_t serial = wl_display_next_serial (ai_seat->compositor->wayland_display);
+                  meta_wayland_keyboard_ai_send_key (kb, surface, serial, now_ms (), kc, FALSE);
+                }
+              meta_wayland_keyboard_ai_send_modifiers (
+                kb, surface,
+                wl_display_next_serial (ai_seat->compositor->wayland_display),
+                0, 0, 0, 0);
+            }
+        }
+      g_array_set_size (ai_seat->pressed_keys, 0);
+      if (ai_seat->base.keyboard)
+        meta_wayland_keyboard_ai_reset_xkb_state (ai_seat->base.keyboard);
+      ensure_keyboard_focus (ai_seat, NULL);
+    }
+
+  if (ai_seat->compositor && ai_seat->compositor->wayland_display)
+    wl_display_flush_clients (ai_seat->compositor->wayland_display);
+}
+
+void
 meta_ai_wayland_seat_release_all (MetaAiWaylandSeat *ai_seat)
 {
   if (!ai_seat)

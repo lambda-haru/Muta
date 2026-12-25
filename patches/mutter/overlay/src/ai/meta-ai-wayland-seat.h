@@ -46,4 +46,7 @@ gboolean meta_ai_wayland_seat_type_utf8_fallback (MetaAiWaylandSeat  *ai_seat,
 
 MetaWaylandTextInput * meta_ai_wayland_seat_get_text_input (MetaAiWaylandSeat *ai_seat);
 
+void meta_ai_wayland_seat_unfocus_surface (MetaAiWaylandSeat  *ai_seat,
+                                           MetaWaylandSurface *surface);
+
 void meta_ai_wayland_seat_release_all (MetaAiWaylandSeat *ai_seat);
