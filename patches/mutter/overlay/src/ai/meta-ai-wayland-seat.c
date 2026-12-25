@@ -457,6 +457,12 @@ meta_ai_wayland_seat_pointer_button (MetaAiWaylandSeat  *ai_seat,
   if (pressed)
     {
       g_array_append_val (ai_seat->pressed_buttons, linux_btn);
+      /* Record popup grab serial on the seat pointer so xdg_popup context menus succeed */
+      if (ai_seat->base.pointer)
+        meta_wayland_pointer_set_ai_grab_serial (ai_seat->base.pointer, serial);
+      if (ai_seat->compositor && ai_seat->compositor->seat &&
+          ai_seat->compositor->seat->pointer)
+        meta_wayland_pointer_set_ai_grab_serial (ai_seat->compositor->seat->pointer, serial);
     }
   else
     {

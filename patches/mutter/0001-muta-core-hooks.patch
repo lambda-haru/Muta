@@ -750,6 +750,50 @@ index 99a0b5b..0a399f1 100644
 +                                            uint32_t             time_ms,
 +                                            uint32_t             keycode,
 +                                            gboolean             pressed);
+diff --git a/src/wayland/meta-wayland-pointer.c b/src/wayland/meta-wayland-pointer.c
+index 8f7b916..93a1b91 100644
+--- a/src/wayland/meta-wayland-pointer.c
++++ b/src/wayland/meta-wayland-pointer.c
+@@ -115,6 +115,7 @@ struct _MetaWaylandPointer
+ 
+   guint32 grab_button;
+   guint32 grab_serial;
++  guint32 ai_grab_serial;
+   guint32 grab_time;
+   float grab_x, grab_y;
+   float last_rel_x, last_rel_y;
+@@ -1497,7 +1498,16 @@ meta_wayland_pointer_can_warp (MetaWaylandPointer *pointer,
+ gboolean
+ meta_wayland_pointer_can_popup (MetaWaylandPointer *pointer, uint32_t serial)
+ {
+-  return pointer->grab_serial == serial;
++  return pointer->grab_serial == serial ||
++         (pointer->ai_grab_serial != 0 && pointer->ai_grab_serial == serial);
++}
++
++void
++meta_wayland_pointer_set_ai_grab_serial (MetaWaylandPointer *pointer,
++                                         uint32_t            serial)
++{
++  if (pointer)
++    pointer->ai_grab_serial = serial;
+ }
+ 
+ static void
+diff --git a/src/wayland/meta-wayland-pointer.h b/src/wayland/meta-wayland-pointer.h
+index 4cf9b6c..b369f96 100644
+--- a/src/wayland/meta-wayland-pointer.h
++++ b/src/wayland/meta-wayland-pointer.h
+@@ -86,6 +86,9 @@ gboolean meta_wayland_pointer_can_warp (MetaWaylandPointer *pointer,
+ gboolean meta_wayland_pointer_can_popup (MetaWaylandPointer *pointer,
+                                          uint32_t            serial);
+ 
++void meta_wayland_pointer_set_ai_grab_serial (MetaWaylandPointer *pointer,
++                                              uint32_t            serial);
++
+ MetaWaylandPointerClient * meta_wayland_pointer_get_pointer_client (MetaWaylandPointer *pointer,
+                                                                     struct wl_client   *client);
+ void meta_wayland_pointer_unbind_pointer_client_resource (struct wl_resource *resource);
 diff --git a/src/wayland/meta-wayland-seat.c b/src/wayland/meta-wayland-seat.c
 index fa6abe3..f4f4d3e 100644
 --- a/src/wayland/meta-wayland-seat.c
@@ -887,3 +931,34 @@ index 458614c..cead656 100644
 +                                                 MetaWaylandSurface    *surface,
 +                                                 const char            *utf8_text,
 +                                                 GError               **error);
+diff --git a/src/wayland/meta-wayland-xdg-shell.c b/src/wayland/meta-wayland-xdg-shell.c
+index d91b08a..b4f5e90 100644
+--- a/src/wayland/meta-wayland-xdg-shell.c
++++ b/src/wayland/meta-wayland-xdg-shell.c
+@@ -21,6 +21,7 @@
+ 
+ #include "config.h"
+ 
++#include "ai/meta-ai-seat-manager-private.h"
+ #include "wayland/meta-wayland-xdg-shell.h"
+ 
+ #include "backends/meta-logical-monitor-private.h"
+@@ -1361,12 +1362,17 @@ finish_popup_setup (MetaWaylandXdgPopup *xdg_popup)
+   meta_wayland_shell_surface_set_window (shell_surface, window);
+ 
+   parent_window = meta_wayland_surface_get_window (parent_surface);
++  if (parent_window && display->ai_seat_manager)
++    meta_ai_seat_manager_inherit_transient_owner (display->ai_seat_manager,
++                                                  window, parent_window);
++
+   placement_rule =
+     meta_wayland_xdg_positioner_to_placement (&xdg_popup->setup.xdg_positioner,
+                                               parent_window);
+   meta_wayland_xdg_popup_place (xdg_popup, &placement_rule);
+ 
+-  if (seat)
++  if (seat &&
++      (!parent_window || meta_window_get_ai_owner (parent_window) != META_AI_OWNER_AI))
+     {
+       MetaWaylandPopupSurface *popup_surface;
+       MetaWaylandPopup *popup;

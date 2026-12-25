@@ -359,19 +359,27 @@ export class CompositorDbusService {
     return st;
   }
 
-  getManagedWindows(): WindowInfo[] {
+  getManagedWindows(includeAiPopups = false): WindowInfo[] {
     const out: WindowInfo[] = [];
     const seen = new Set<number>();
 
     for (const actor of global.get_window_actors()) {
       if (!actor || actor.is_destroyed?.()) continue;
       const win = actor.get_meta_window?.();
-      if (
-        !win ||
-        win.is_override_redirect?.() ||
-        win.is_skip_taskbar?.() ||
-        win.get_window_type() !== Meta.WindowType.NORMAL
-      ) {
+      if (!win || win.is_override_redirect?.()) {
+        continue;
+      }
+      const wtype = win.get_window_type();
+      const isNormal = wtype === Meta.WindowType.NORMAL && !win.is_skip_taskbar?.();
+      const isAiPopupOrDialog =
+        includeAiPopups &&
+        (wtype === Meta.WindowType.POPUP_MENU ||
+          wtype === Meta.WindowType.DROPDOWN_MENU ||
+          wtype === Meta.WindowType.DIALOG ||
+          wtype === Meta.WindowType.MODAL_DIALOG) &&
+        this._stateForWindow(win).owner !== 'OWNER_USER';
+
+      if (!isNormal && !isAiPopupOrDialog) {
         continue;
       }
       const id = this._windowId(win);
@@ -501,7 +509,7 @@ export class CompositorDbusService {
 
   ListWindows(): any[] {
     const result: any[] = [];
-    for (const w of this.getManagedWindows()) {
+    for (const w of this.getManagedWindows(true)) {
       const visibleToAi =
         w.owner !== 'OWNER_USER' || w.readable || this._readScopeAll;
       if (!visibleToAi) continue;
@@ -571,7 +579,7 @@ export class CompositorDbusService {
   }
 
   private _requireAiWritable(windowId: number): WindowInfo {
-    const target = this.getManagedWindows().find((w) => w.id === windowId);
+    const target = this.getManagedWindows(true).find((w) => w.id === windowId);
     if (!target || target.owner === 'OWNER_USER') {
       throw new GLib.Error(
         Gio.DBusError,

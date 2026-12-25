@@ -298,33 +298,39 @@ class MutaDaemonService:
             wid = int(args["window_id"])
             sid = str(args["snapshot_id"])
             ref = str(args["ref"])
+            act = str(args.get("action") or "click")
+            btn = int(args.get("button", 1))
             if self.compositor.is_available():
                 win_meta = self.compositor.get_window_by_id(wid)
                 if not win_meta or win_meta.get("owner") == "OWNER_USER":
                     return {"error": "ERR_PERMISSION_DENIED"}
                 if win_meta.get("owner") == "OWNER_SHARED" and win_meta.get("paused"):
                     return {"error": "ERR_PAUSED_BY_USER"}
-            handled = self.a11y.invoke_action(wid, sid, ref, "click", "")
-            if handled:
-                return {"handled": True, "method": "atspi"}
+            if btn == 1 or act != "click":
+                handled = self.a11y.invoke_action(wid, sid, ref, act, "")
+                if handled:
+                    return {"handled": True, "method": "atspi", "action": act}
+                if act != "click":
+                    return {"handled": False, "method": "atspi_action_failed", "action": act}
             x, y, w, h = self.a11y.get_ref_bounds(wid, sid, ref)
             cx, cy = x + w / 2.0, y + h / 2.0
             self.compositor._call("InjectPointerMove", GLib.Variant("(tdd)", (wid, cx, cy)))
-            self.compositor._call("InjectPointerButton", GLib.Variant("(tub)", (wid, 1, True)))
-            self.compositor._call("InjectPointerButton", GLib.Variant("(tub)", (wid, 1, False)))
-            return {"handled": True, "method": "seat1_pointer_fallback", "x": cx, "y": cy}
+            self.compositor._call("InjectPointerButton", GLib.Variant("(tub)", (wid, btn, True)))
+            self.compositor._call("InjectPointerButton", GLib.Variant("(tub)", (wid, btn, False)))
+            return {"handled": True, "method": "seat1_pointer_fallback", "x": cx, "y": cy, "button": btn}
         if name == "desktop_pointer_action":
             wid = int(args["window_id"])
             act = str(args.get("action", "click"))
             x, y = float(args["x"]), float(args["y"])
+            btn = int(args.get("button", 1))
             self.compositor._call("InjectPointerMove", GLib.Variant("(tdd)", (wid, x, y)))
             if act == "click":
-                self.compositor._call("InjectPointerButton", GLib.Variant("(tub)", (wid, 1, True)))
-                self.compositor._call("InjectPointerButton", GLib.Variant("(tub)", (wid, 1, False)))
+                self.compositor._call("InjectPointerButton", GLib.Variant("(tub)", (wid, btn, True)))
+                self.compositor._call("InjectPointerButton", GLib.Variant("(tub)", (wid, btn, False)))
             elif act == "double_click":
                 for _ in range(2):
-                    self.compositor._call("InjectPointerButton", GLib.Variant("(tub)", (wid, 1, True)))
-                    self.compositor._call("InjectPointerButton", GLib.Variant("(tub)", (wid, 1, False)))
+                    self.compositor._call("InjectPointerButton", GLib.Variant("(tub)", (wid, btn, True)))
+                    self.compositor._call("InjectPointerButton", GLib.Variant("(tub)", (wid, btn, False)))
             return {"ok": True}
         if name == "desktop_type_text":
             wid = int(args["window_id"])

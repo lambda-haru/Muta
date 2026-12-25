@@ -98,6 +98,11 @@ def test_mcp_to_daemon_over_real_dbus(tmp_path: Path) -> None:
         )
         sid, _, _ = daemon.a11y.build_snapshot_from_nodes(999, root)
         assert bridge.get_a11y_ref_bounds(999, sid, "e2") == [20, 40, 80, 30]
+        # Named AT-SPI2 action on synthetic node cleanly reports atspi_action_failed (does not crash)
+        named_res = json.loads(
+            mcp_server.desktop_click_ref(999, sid, "e2", action="view.current-directory-xdg-terminal")
+        )
+        assert named_res["method"] == "atspi_action_failed"
 
         # 9. Agent driver & model listing/selection over D-Bus
         from muta_daemon.agent_driver import AgyCliDriver

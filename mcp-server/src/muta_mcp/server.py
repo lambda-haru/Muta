@@ -148,13 +148,23 @@ def desktop_click_ref(
     snapshot_id: str,
     ref: str,
     button: int = 1,
+    action: str = "click",
 ) -> str:
-    """Invoke an AT-SPI2 action on `ref`, automatically falling back to seat1 pointer click at element center."""
+    """Invoke a named AT-SPI2 action on `ref` (default 'click'; also supports any action listed in the A11y tree such as 'view.current-directory-xdg-terminal'), or click via seat1 pointer (button: 1=left, 2=middle, 3=right)."""
     try:
-        handled = _bridge.invoke_a11y_action(window_id, snapshot_id, ref, "click")
-        if handled:
-            return _ok({"handled": True, "method": "atspi", "ref": ref})
-        # Automatic fallback to seat1 pointer click at the center of ref's bounds
+        if button == 1 or action != "click":
+            handled = _bridge.invoke_a11y_action(window_id, snapshot_id, ref, action)
+            if handled:
+                return _ok({"handled": True, "method": "atspi", "ref": ref, "action": action, "button": button})
+            if action != "click":
+                return _ok({
+                    "handled": False,
+                    "method": "atspi_action_failed",
+                    "ref": ref,
+                    "action": action,
+                    "note": f"AT-SPI2 action '{action}' did not execute on {ref}.",
+                })
+        # Use seat1 pointer click at the center of ref's bounds (for button != 1 or AT-SPI2 fallback)
         x, y, w, h = _bridge.get_a11y_ref_bounds(window_id, snapshot_id, ref)
         if w > 0 and h > 0:
             cx = x + w / 2.0
@@ -164,7 +174,7 @@ def desktop_click_ref(
             _bridge.inject_pointer_button(window_id, button, False)
             return _ok({
                 "handled": True,
-                "method": "seat1_pointer_fallback",
+                "method": "seat1_pointer" if button != 1 else "seat1_pointer_fallback",
                 "ref": ref,
                 "x": cx,
                 "y": cy,
@@ -192,7 +202,7 @@ def desktop_pointer_action(
     dy: float = 0.0,
     button: int = 1,
 ) -> str:
-    """Inject a seat1 pointer action using window-relative coordinates."""
+    """Inject a seat1 pointer action using window-relative coordinates (button: 1=left, 2=middle, 3=right)."""
     try:
         _bridge.inject_pointer_move(window_id, x, y)
         if action == "click":

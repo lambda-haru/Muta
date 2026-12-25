@@ -658,20 +658,22 @@ class GeminiApiDriver(AgentDriver):
                     },
                     {
                         "name": "desktop_click_ref",
-                        "description": "Click an A11y element by ref ID from snapshot_id.",
+                        "description": "Invoke a named AT-SPI2 action on ref (default 'click') or click with button (1=left, 2=middle, 3=right).",
                         "parameters": {
                             "type": "OBJECT",
                             "properties": {
                                 "window_id": {"type": "INTEGER"},
                                 "snapshot_id": {"type": "STRING"},
                                 "ref": {"type": "STRING"},
+                                "action": {"type": "STRING"},
+                                "button": {"type": "INTEGER"},
                             },
                             "required": ["window_id", "snapshot_id", "ref"],
                         },
                     },
                     {
                         "name": "desktop_pointer_action",
-                        "description": "Inject seat1 pointer action (click, move, double_click, scroll) at window-relative (x, y).",
+                        "description": "Inject seat1 pointer action (click, move, double_click, scroll) at window-relative (x, y). button: 1=left, 2=middle, 3=right.",
                         "parameters": {
                             "type": "OBJECT",
                             "properties": {
@@ -679,6 +681,7 @@ class GeminiApiDriver(AgentDriver):
                                 "action": {"type": "STRING"},
                                 "x": {"type": "NUMBER"},
                                 "y": {"type": "NUMBER"},
+                                "button": {"type": "INTEGER"},
                             },
                             "required": ["window_id", "action", "x", "y"],
                         },
