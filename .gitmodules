@@ -1,0 +1,3 @@
+[submodule "mutter"]
+	path = mutter
+	url = https://gitlab.gnome.org/GNOME/mutter.git

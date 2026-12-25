@@ -12,25 +12,41 @@ if [[ ! -f "$MUTTER_DIR/meson.build" ]]; then
   exit 1
 fi
 
+ACTION="${1:-all}"
+
 if [[ ! -d "$BUILD_DIR" ]]; then
   echo "=== Meson setup (prefix=$PREFIX) ==="
   meson setup "$BUILD_DIR" "$MUTTER_DIR" \
     --prefix="$PREFIX" \
     --buildtype=debugoptimized \
+    -Ddevkit=enabled \
+    -Dudev_dir="$PREFIX/lib/udev" \
+    -Dbash_completion=false \
     -Dtests=disabled \
     -Dprofiler=false \
     -Ddocs=false \
     -Dinstalled_tests=false
 else
   echo "=== Reconfiguring existing builddir ==="
-  meson configure "$BUILD_DIR" --prefix="$PREFIX"
+  meson configure "$BUILD_DIR" \
+    --prefix="$PREFIX" \
+    -Ddevkit=enabled \
+    -Dudev_dir="$PREFIX/lib/udev" \
+    -Dbash_completion=false
 fi
 
-echo "=== Compiling Mutter ==="
-meson compile -C "$BUILD_DIR"
+if [[ "$ACTION" == "setup" ]]; then
+  exit 0
+fi
 
-echo "=== Installing Mutter to $PREFIX ==="
-meson install -C "$BUILD_DIR"
+if [[ "$ACTION" == "all" || "$ACTION" == "compile" ]]; then
+  echo "=== Compiling Mutter ==="
+  meson compile -C "$BUILD_DIR"
+fi
 
-echo "=== Done ==="
-ls -la "$PREFIX/lib/x86_64-linux-gnu/mutter-18/" 2>/dev/null || ls -la "$PREFIX/lib/"
+if [[ "$ACTION" == "all" || "$ACTION" == "install" ]]; then
+  echo "=== Installing Mutter to $PREFIX ==="
+  meson install -C "$BUILD_DIR"
+  echo "=== Done ==="
+  ls -la "$PREFIX/lib/x86_64-linux-gnu/mutter-18/" 2>/dev/null || ls -la "$PREFIX/lib/"
+fi
