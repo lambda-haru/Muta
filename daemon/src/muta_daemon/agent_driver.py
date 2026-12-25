@@ -141,7 +141,14 @@ class AgyCliDriver(AgentDriver):
         with self._lock:
             continue_flag = self._has_turn
 
-        argv = [exe, "-p", prompt, "--mode", self.mode, "--project", self.project_dir]
+        argv = [
+            exe,
+            "--no-server",
+            "--dangerously-skip-permissions",
+            "--mode", self.mode,
+            "--print-timeout", "120s",
+            "-p", prompt,
+        ]
         if continue_flag:
             argv.append("-c")
         if self.model:
@@ -162,13 +169,14 @@ class AgyCliDriver(AgentDriver):
                     argv,
                     cwd=self.project_dir,
                     env=env,
+                    stdin=subprocess.DEVNULL,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     text=True,
                 )
                 with self._lock:
                     self._proc = proc
-                stdout, stderr = proc.communicate()
+                stdout, stderr = proc.communicate(timeout=135)
                 if proc.returncode == 0:
                     with self._lock:
                         self._has_turn = True
@@ -178,9 +186,12 @@ class AgyCliDriver(AgentDriver):
                         stdout.strip(),
                         {"driver": self.name, "exit_code": str(proc.returncode)},
                     )
-                elif proc.returncode != 0:
-                    err_msg = stderr.strip() or f"agy exited with code {proc.returncode}"
+                else:
+                    err_msg = stderr.strip() or f"agy exited with code {proc.returncode} (no output)"
                     on_message("system", f"[agy error] {err_msg}", {"driver": self.name, "exit_code": str(proc.returncode)})
+            except subprocess.TimeoutExpired:
+                self.stop()
+                on_message("system", "[agy timeout] Response timed out after 135s", {"driver": self.name})
             except Exception as exc:
                 on_message("system", f"agy execution failed: {exc}", {"driver": self.name})
             finally:
