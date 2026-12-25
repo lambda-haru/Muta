@@ -90,17 +90,21 @@ class AgyCliDriver(AgentDriver):
         return self._resolve_binary() is not None
 
     def _resolve_binary(self) -> str | None:
-        exe = shutil.which(self.binary)
-        if exe:
-            return exe
+        # Prefer native standalone ~/.local/bin/agy over Snap (/snap/bin/agy),
+        # since Snap strict confinement cannot run inside dbus-run-session or launch host .venv MCP.
+        if self.binary != "agy":
+            return shutil.which(self.binary)
         for candidate in (
-            "/snap/bin/agy",
             str(Path.home() / ".local" / "bin" / "agy"),
             "/usr/local/bin/agy",
+            "/usr/bin/agy",
         ):
             if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
                 return candidate
-        return None
+        exe = shutil.which("agy")
+        if exe and not exe.startswith("/snap/"):
+            return exe
+        return exe
 
     def reset_session(self) -> None:
         self.stop()
