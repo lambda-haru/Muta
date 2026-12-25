@@ -121,3 +121,33 @@ def test_extract_path_from_terminal_title(tmp_path: Path) -> None:
     sub = tmp_path / "work"
     sub.mkdir()
     assert _extract_path_from_title(f"haruhiro@ubuntu:{sub}") == str(sub.resolve())
+
+
+def test_console_bwrap_mounts_active_sandbox_dirs_with_masking(monkeypatch, tmp_path: Path) -> None:
+    from muta_daemon.console import build_bwrap_argv
+
+    fake_home = tmp_path / "home"
+    ssh_dir = fake_home / ".ssh"
+    photos = fake_home / "Photos"
+    priv = photos / "private"
+    ssh_dir.mkdir(parents=True)
+    priv.mkdir(parents=True)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+
+    cfg = PolicyConfig.for_profile("balanced")
+    cfg.directories = [DirectoryRule(str(priv), "deny")]
+    cfg.windows.mask_sensitive_home_dirs = True
+    cfg.windows.sensitive_home_dirs = [".ssh"]
+
+    # 1. Mounting a sandboxed subfolder mounts it RW while preserving deeper deny masks
+    argv = build_bwrap_argv(cfg, extra_dirs=[(str(photos), "rw")])
+    assert "--bind" in argv
+    p_idx = argv.index(str(photos.resolve()))
+    assert "--tmpfs" in argv[p_idx:]
+    assert str(priv.resolve()) in argv[p_idx:]
+
+    # 2. Mounting $HOME via sandboxed GUI still auto-masks ~/.ssh
+    argv_home = build_bwrap_argv(cfg, extra_dirs=[(str(fake_home), "rw")])
+    h_idx = argv_home.index(str(fake_home.resolve()))
+    assert "--tmpfs" in argv_home[h_idx:]
+    assert str(ssh_dir.resolve()) in argv_home[h_idx:]

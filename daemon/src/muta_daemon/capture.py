@@ -13,7 +13,7 @@ import io
 import mmap
 import os
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Literal, Protocol
 
 from PIL import Image, ImageDraw
 
@@ -124,20 +124,39 @@ class CaptureService:
         crop: dict | None = None,
         overlay_som: bool = False,
         snapshot: SnapshotRecord | None = None,
+        image_format: Literal["jpeg", "png"] | None = None,
+        jpeg_quality: int = 80,
     ) -> dict:
-        frame = self.backend.capture(window_id, crop=crop)
+        crop_rect: dict | None = None
+        fmt_override: str | None = None
+        if crop:
+            raw_fmt = str(crop.get("format", "")).strip().lower()
+            if raw_fmt in ("jpeg", "jpg", "png"):
+                fmt_override = "jpeg" if raw_fmt == "jpg" else raw_fmt
+            if any(k in crop for k in ("x", "y", "width", "height")):
+                crop_rect = {k: crop[k] for k in ("x", "y", "width", "height") if k in crop}
+
+        frame = self.backend.capture(window_id, crop=crop_rect)
         img = frame.image
-        if overlay_som and crop is None:
+        if overlay_som and crop_rect is None:
             img = apply_som_overlay(img, snapshot)
 
+        chosen_fmt = image_format or fmt_override or ("png" if crop_rect is not None else "jpeg")
         buf = io.BytesIO()
-        img.save(buf, format="PNG")
+        if chosen_fmt == "jpeg":
+            rgb = img.convert("RGB") if img.mode != "RGB" else img
+            rgb.save(buf, format="JPEG", quality=jpeg_quality, optimize=False)
+            mime = "image/jpeg"
+        else:
+            img.save(buf, format="PNG", compress_level=1)
+            mime = "image/png"
+
         b64 = base64.b64encode(buf.getvalue()).decode("ascii")
         return {
             "window_id": window_id,
             "width": img.width,
             "height": img.height,
             "source": frame.source,
-            "mime_type": "image/png",
+            "mime_type": mime,
             "data_base64": b64,
         }

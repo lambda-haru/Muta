@@ -534,12 +534,40 @@ class SandboxInstance:
 class SandboxAppManager:
     """Tracks and manages bwrap-sandboxed GUI app instances."""
 
-    def __init__(self, policy: PolicyEngine, audit: AuditLogger, a11y: Any = None) -> None:
+    def __init__(
+        self,
+        policy: PolicyEngine,
+        audit: AuditLogger,
+        a11y: Any = None,
+        on_mounts_changed: Any = None,
+    ) -> None:
         self._policy = policy
         self._audit = audit
         self._a11y = a11y
+        self._on_mounts_changed = on_mounts_changed
         self._lock = threading.RLock()
         self._instances: dict[str, SandboxInstance] = {}
+
+    def _notify_mounts_changed(self) -> None:
+        if self._on_mounts_changed is not None:
+            try:
+                self._on_mounts_changed()
+            except Exception:
+                pass
+
+    def active_mounts(self) -> list[tuple[str, str]]:
+        """Return (target_dir, dir_mode) for all currently alive sandboxed GUI instances."""
+        with self._lock:
+            dead = [k for k, v in self._instances.items() if not v.is_alive()]
+            for k in dead:
+                self._instances.pop(k, None)
+            # If the same path is mounted both rw and ro, prefer rw (already authorized)
+            by_dir: dict[str, str] = {}
+            for inst in self._instances.values():
+                cur = by_dir.get(inst.target_dir)
+                if cur != "rw":
+                    by_dir[inst.target_dir] = inst.dir_mode
+            return list(by_dir.items())
 
     def detect_directory(
         self,
@@ -609,6 +637,7 @@ class SandboxAppManager:
         with self._lock:
             self._instances[sandbox_id] = inst
 
+        self._notify_mounts_changed()
         self._audit.log(
             "sandbox_app",
             "launch",
@@ -647,6 +676,7 @@ class SandboxAppManager:
                     inst.proc.terminate()
                 except OSError:
                     pass
+        self._notify_mounts_changed()
         self._audit.log(
             "sandbox_app",
             "close",
@@ -687,7 +717,10 @@ class SandboxAppManager:
 
     def list_instances(self) -> list[dict[str, Any]]:
         with self._lock:
-            return [inst.to_dict() for inst in self._instances.values() if inst.is_alive()]
+            dead = [k for k, v in self._instances.items() if not v.is_alive()]
+            for k in dead:
+                self._instances.pop(k, None)
+            return [inst.to_dict() for inst in self._instances.values()]
 
     def close_all(self) -> None:
         with self._lock:

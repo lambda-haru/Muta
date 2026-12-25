@@ -82,10 +82,14 @@ def _clean_agent_env() -> dict[str, str]:
 def _build_desktop_prompt(text: str, attached_window_ids: list[int]) -> str:
     system_hint = (
         "You are controlling the Muta AI Desktop via the `muta-desktop` MCP server. "
-        "Start with `desktop_list_windows` to inspect AI-visible windows (id, title, owner, geometry). "
+        "Start with `desktop_list_windows` to inspect AI-visible windows (id, title, owner, geometry, sandbox_dir). "
+        "FAST PATH: If a sandboxed Nautilus/Terminal window reports `sandbox_dir` with `console_mounted: true`, "
+        "that exact folder is already mounted in `console_exec` — use `console_exec` for bulk file sorting, renaming, "
+        "moving, or searching (milliseconds; Nautilus updates live) instead of slow GUI loops. "
+        "For multi-step GUI sequences (shortcuts, typing, clicks), prefer `desktop_batch_actions` in a single call. "
         "For GUI observation use `desktop_get_a11y_tree(window_id)` and/or `desktop_capture_window(window_id, overlay_som=True)`. "
         "For GUI input on OWNER_AI or OWNER_SHARED windows use `desktop_click_ref`, `desktop_pointer_action`, "
-        "`desktop_type_text`, and `desktop_key_event`. Use `console_exec` for sandboxed shell commands."
+        "`desktop_type_text`, `desktop_key_event`, and `desktop_batch_actions`."
     )
     ctx_line = (
         f"Currently visible/AI-managed window IDs: {attached_window_ids}"

@@ -115,7 +115,7 @@ class MutaDBusBridge:
         *,
         diff_from: str | None = None,
         max_depth: int = 12,
-        max_nodes: int = 400,
+        max_nodes: int = 250,
         meta_hint: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         opts: dict[str, GLib.Variant] = {
@@ -170,9 +170,16 @@ class MutaDBusBridge:
         return json.loads(raw)
 
     def capture_window_png(
-        self, window_id: int, *, overlay_som: bool = False, crop: dict[str, int] | None = None
+        self,
+        window_id: int,
+        *,
+        overlay_som: bool = False,
+        crop: dict[str, int] | None = None,
+        image_format: str | None = None,
     ) -> dict[str, Any]:
-        vcrop = {k: GLib.Variant("i", int(v)) for k, v in (crop or {}).items()}
+        vcrop: dict[str, GLib.Variant] = {k: GLib.Variant("i", int(v)) for k, v in (crop or {}).items()}
+        if image_format:
+            vcrop["format"] = GLib.Variant("s", str(image_format))
         (raw,) = self._call(
             DAEMON_BUS,
             DAEMON_PATH,
@@ -181,6 +188,27 @@ class MutaDBusBridge:
             GLib.Variant("(tba{sv})", (window_id, overlay_som, vcrop)),
         )
         return json.loads(raw)
+
+    def list_sandboxes(self) -> list[dict[str, Any]]:
+        try:
+            (raw,) = self._call(DAEMON_BUS, DAEMON_PATH, DAEMON_IFACE, "ListSandboxes", timeout_ms=5000)
+            return json.loads(raw)
+        except MutaBridgeError:
+            return []
+
+    def match_window_pid(self, pid: int, ai_window_pids: list[int] | None = None) -> dict[str, Any]:
+        try:
+            (raw,) = self._call(
+                DAEMON_BUS,
+                DAEMON_PATH,
+                DAEMON_IFACE,
+                "MatchWindowPid",
+                GLib.Variant("(iai)", (int(pid), [int(p) for p in (ai_window_pids or [])])),
+                timeout_ms=5000,
+            )
+            return json.loads(raw)
+        except MutaBridgeError:
+            return {"matched": False, "source": "none"}
 
     def console_exec(self, session_id: str, command: str, timeout_ms: int = 30000) -> dict[str, Any]:
         exit_code, stdout, stderr, cwd, timed_out = self._call(
@@ -243,9 +271,25 @@ class MutaDBusBridge:
     def list_windows(self) -> list[dict[str, Any]]:
         if self.compositor_available():
             (wins,) = self._call(COMPOSITOR_BUS, COMPOSITOR_PATH, COMPOSITOR_IFACE, "ListWindows")
-            return list(wins)
-        # Fallback to AT-SPI2 enumeration when Layer 2 shell extension is not yet active
-        return self.list_a11y_windows()
+            result = [dict(w) for w in wins]
+        else:
+            # Fallback to AT-SPI2 enumeration when Layer 2 shell extension is not yet active
+            result = list(self.list_a11y_windows())
+
+        sandboxes = self.list_sandboxes()
+        if sandboxes:
+            for w in result:
+                wpid = int(w.get("pid") or 0)
+                if wpid <= 0:
+                    continue
+                matched = self.match_window_pid(wpid)
+                if matched.get("matched") and matched.get("source") == "sandbox":
+                    sbx = matched.get("sandbox") or {}
+                    w["sandbox_dir"] = sbx.get("target_dir", "")
+                    w["sandbox_mode"] = sbx.get("dir_mode", "")
+                    w["sandbox_id"] = sbx.get("sandbox_id", "")
+                    w["console_mounted"] = True
+        return result
 
     def inject_pointer_move(self, window_id: int, rel_x: float, rel_y: float) -> None:
         self._call(

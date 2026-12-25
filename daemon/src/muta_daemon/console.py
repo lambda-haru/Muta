@@ -28,6 +28,7 @@ import threading
 import time
 import uuid
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -71,20 +72,25 @@ class ExecResult:
         }
 
 
+_MODE_SORT_ORDER = {"rw": 0, "ro": 1, "deny": 2}
+
+
 def build_bwrap_argv(
     policy: PolicyConfig,
     *,
     session_id: str = "default",
     initial_cwd: str | None = None,
     shell_cmd: list[str] | None = None,
+    extra_dirs: list[tuple[str, str]] | None = None,
 ) -> list[str]:
-    """Construct deterministic bwrap arguments enforcing PolicyConfig."""
+    """Construct deterministic bwrap arguments enforcing PolicyConfig + active sandbox mounts."""
     bwrap = shutil.which("bwrap")
     if not bwrap:
         raise MutaError(ERR_BACKEND_UNAVAILABLE, "bubblewrap (bwrap) binary not found in PATH")
 
     user = os.environ.get("USER", "user")
-    home_dir = str(Path.home())
+    home_path = Path.home().resolve()
+    home_dir = str(home_path)
 
     args: list[str] = [
         bwrap,
@@ -127,22 +133,49 @@ def build_bwrap_argv(
     else:
         args.append("--share-net")
 
-    # Sort directory rules shallowest-first so subpath overrides (ro/deny) mask parents cleanly
+    # Merge policy directory rules with active sandboxed GUI app directories.
+    # Sort shallowest-first, then rw -> ro -> deny so stricter rules override on equal paths.
+    combined_rules: list[DirectoryRule] = list(policy.directories)
+    for ep, em in extra_dirs or []:
+        mode_val = "ro" if em == "ro" else "rw"
+        combined_rules.append(DirectoryRule(path=ep, mode=mode_val))
+
     sorted_rules: list[DirectoryRule] = sorted(
-        policy.directories, key=lambda r: len(r.normalized_path().parts)
+        combined_rules,
+        key=lambda r: (len(r.normalized_path().parts), _MODE_SORT_ORDER.get(r.mode, 9)),
     )
     first_allowed_dir: str | None = None
+    home_covered = False
     for rule in sorted_rules:
         resolved = rule.normalized_path()
         target = str(resolved)
         if rule.mode == "deny":
             # Mask excluded subdirectory with an empty read-only/tmpfs mount
-            args.extend(["--tmpfs", target])
+            if resolved.is_file():
+                args.extend(["--ro-bind", "/dev/null", target])
+            else:
+                args.extend(["--tmpfs", target])
         elif resolved.exists():
             if first_allowed_dir is None:
                 first_allowed_dir = target
             flag = "--bind" if rule.mode == "rw" else "--ro-bind"
             args.extend([flag, target, target])
+            try:
+                home_path.relative_to(resolved)
+                home_covered = True
+            except ValueError:
+                pass
+
+    # Auto-mask sensitive $HOME credential directories whenever $HOME (or an ancestor) is mounted
+    if home_covered and policy.windows.mask_sensitive_home_dirs:
+        for rel in policy.windows.sensitive_home_dirs:
+            sp = (home_path / rel).resolve(strict=False)
+            if not sp.exists():
+                continue
+            if sp.is_file():
+                args.extend(["--ro-bind", "/dev/null", str(sp)])
+            elif sp.is_dir():
+                args.extend(["--tmpfs", str(sp)])
 
     # Choose working directory inside the container
     cwd = initial_cwd
@@ -192,11 +225,13 @@ class BwrapPtySession:
         *,
         initial_cwd: str | None = None,
         use_bwrap: bool = True,
+        extra_dirs: list[tuple[str, str]] | None = None,
     ) -> None:
         self.session_id = session_id
         self.created_at = time.time()
         self.cwd = initial_cwd or str(Path.home())
         self.use_bwrap = use_bwrap
+        self.extra_dirs: tuple[tuple[str, str], ...] = tuple(sorted(extra_dirs or []))
         self._closed = False
 
         self._master_fd: int = -1
@@ -213,7 +248,7 @@ class BwrapPtySession:
         self._sock_path = runtime_dir() / f"pty-{session_id}.sock"
         self._server_sock: socket.socket | None = None
 
-        self._start_process(policy, initial_cwd=initial_cwd)
+        self._start_process(policy, initial_cwd=initial_cwd, extra_dirs=list(self.extra_dirs))
         self._start_reader_thread()
         self._start_socket_server()
 
@@ -224,9 +259,20 @@ class BwrapPtySession:
     def is_alive(self) -> bool:
         return self._proc is not None and self._proc.poll() is None and not self._closed
 
-    def _start_process(self, policy: PolicyConfig, *, initial_cwd: str | None) -> None:
+    def _start_process(
+        self,
+        policy: PolicyConfig,
+        *,
+        initial_cwd: str | None,
+        extra_dirs: list[tuple[str, str]] | None = None,
+    ) -> None:
         if self.use_bwrap:
-            argv = build_bwrap_argv(policy, session_id=self.session_id, initial_cwd=initial_cwd)
+            argv = build_bwrap_argv(
+                policy,
+                session_id=self.session_id,
+                initial_cwd=initial_cwd,
+                extra_dirs=extra_dirs,
+            )
         else:
             argv = ["/bin/bash", "--norc", "--noprofile", "-i"]
 
@@ -537,32 +583,75 @@ class ConsoleManager:
         audit: AuditLogger,
         *,
         use_bwrap: bool = True,
+        extra_dirs_provider: Callable[[], list[tuple[str, str]]] | None = None,
     ) -> None:
         self.policy = policy
         self.audit = audit
         self.use_bwrap = use_bwrap
+        self._extra_dirs_provider = extra_dirs_provider
         self._lock = threading.RLock()
         self._sessions: dict[str, BwrapPtySession] = {}
         self.policy.add_listener(self._on_policy_changed)
 
-    def _on_policy_changed(self, _cfg: PolicyConfig) -> None:
-        # Reconfigure live sessions so mount namespace / network changes take effect immediately
+    def set_extra_dirs_provider(self, provider: Callable[[], list[tuple[str, str]]] | None) -> None:
+        self._extra_dirs_provider = provider
+
+    def _current_extra_dirs(self) -> tuple[tuple[str, str], ...]:
+        if self._extra_dirs_provider is None:
+            return ()
+        try:
+            return tuple(sorted((str(p), str(m)) for p, m in self._extra_dirs_provider()))
+        except Exception:
+            return ()
+
+    def _reconfigure_sessions(self) -> None:
+        extra = list(self._current_extra_dirs())
         with self._lock:
             for sid, sess in list(self._sessions.items()):
                 prev_cwd = sess.cwd
                 sess.close()
                 self._sessions[sid] = BwrapPtySession(
-                    sid, self.policy.config, initial_cwd=prev_cwd, use_bwrap=self.use_bwrap
+                    sid,
+                    self.policy.config,
+                    initial_cwd=prev_cwd,
+                    use_bwrap=self.use_bwrap,
+                    extra_dirs=extra,
                 )
 
+    def _on_policy_changed(self, _cfg: PolicyConfig) -> None:
+        # Reconfigure live sessions so mount namespace / network changes take effect immediately
+        self._reconfigure_sessions()
+
+    def refresh_sandbox_mounts(self) -> None:
+        """Rebuild live console sessions when active sandboxed GUI app directories change."""
+        extra_tuple = self._current_extra_dirs()
+        with self._lock:
+            for sid, sess in list(self._sessions.items()):
+                if sess.extra_dirs != extra_tuple:
+                    prev_cwd = sess.cwd
+                    sess.close()
+                    self._sessions[sid] = BwrapPtySession(
+                        sid,
+                        self.policy.config,
+                        initial_cwd=prev_cwd,
+                        use_bwrap=self.use_bwrap,
+                        extra_dirs=list(extra_tuple),
+                    )
+
     def get_or_create(self, session_id: str = "default") -> BwrapPtySession:
+        extra_tuple = self._current_extra_dirs()
         with self._lock:
             sess = self._sessions.get(session_id)
-            if sess is None or not sess.is_alive():
+            if sess is None or not sess.is_alive() or sess.extra_dirs != extra_tuple:
+                prev_cwd = sess.cwd if sess is not None else None
                 if sess is not None:
                     sess.close()
                 sess = BwrapPtySession(
-                    session_id, self.policy.config, use_bwrap=self.use_bwrap
+                    session_id,
+                    self.policy.config,
+                    initial_cwd=prev_cwd,
+                    use_bwrap=self.use_bwrap,
+                    extra_dirs=list(extra_tuple),
                 )
                 self._sessions[session_id] = sess
             return sess

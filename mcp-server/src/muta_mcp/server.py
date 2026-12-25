@@ -15,9 +15,16 @@ from .dbus_bridge import MutaBridgeError, MutaDBusBridge
 mcp = MCPServer(
     "muta-desktop",
     instructions=(
-        "Muta AI Desktop MCP server. Prefer AT-SPI2 structured snapshots (`desktop_get_a11y_tree`) "
-        "and `desktop_click_ref` (which also accepts named AT-SPI2 actions via `action='<name>'`, "
-        "such as 'view.current-directory-xdg-terminal') before falling back to vision/coordinate actions. "
+        "Muta AI Desktop MCP server. "
+        "1. Always check `desktop_list_windows` first. If a sandboxed Nautilus or Terminal window shows "
+        "`sandbox_dir` and `console_mounted: true`, that directory is automatically mounted (with the same rw/ro "
+        "permissions) inside `console_exec` — prefer `console_exec` for bulk file sorting, renaming, moving, "
+        "or searching (milliseconds instead of slow GUI loops; Nautilus refreshes live!). "
+        "2. For multi-step GUI sequences (shortcuts + typing + clicks), use `desktop_batch_actions` to execute "
+        "all steps in one tool call instead of many roundtrips. "
+        "3. Prefer AT-SPI2 structured snapshots (`desktop_get_a11y_tree`) and `desktop_click_ref` (which also "
+        "accepts named AT-SPI2 actions via `action='<name>'`, such as 'view.current-directory-xdg-terminal') "
+        "before falling back to vision/coordinate actions. "
         "All coordinates are window-relative with (0, 0) at the target window's top-left corner. "
         "Right-click context menus opened by `desktop_pointer_action(..., button=3)` are automatically "
         "composited into `desktop_capture_window(window_id)` and clickable via `desktop_pointer_action(window_id, 'click', x, y)`."
@@ -78,13 +85,19 @@ def resource_console_sessions() -> str:
     return _ok(_bridge.console_list_sessions())
 
 
+@mcp.resource("desktop://sandboxes")
+def resource_sandboxes() -> str:
+    """Currently active sandboxed GUI app directories (also mounted in console_exec)."""
+    return _ok(_bridge.list_sandboxes())
+
+
 # ---------------------------------------------------------------------------
 # MCP Tools — 1. GUI Observation (§7.3.B.1)
 # ---------------------------------------------------------------------------
 
 @mcp.tool()
 def desktop_list_windows() -> str:
-    """List all desktop windows currently visible to the AI (id, pid, title, app_id, owner, readable, paused, geometry)."""
+    """List all desktop windows currently visible to the AI (id, pid, title, app_id, owner, readable, paused, geometry, plus sandbox_dir/sandbox_mode/console_mounted when running in a Muta sandbox)."""
     try:
         return _ok(_bridge.list_windows())
     except MutaBridgeError as exc:
@@ -96,7 +109,7 @@ def desktop_get_a11y_tree(
     window_id: int,
     diff_from: str | None = None,
     max_depth: int = 12,
-    max_nodes: int = 400,
+    max_nodes: int = 250,
     title: str | None = None,
     app_id: str | None = None,
     pid: int | None = None,
@@ -117,11 +130,19 @@ def desktop_get_a11y_tree(
 
 
 @mcp.tool()
-def desktop_capture_window(window_id: int, overlay_som: bool = False) -> ImageContent | str:
-    """Capture a window screenshot as PNG, optionally overlaying Set-of-Mark (SoM) `ref` labels."""
+def desktop_capture_window(
+    window_id: int,
+    overlay_som: bool = False,
+    format: Literal["jpeg", "png"] = "jpeg",
+) -> ImageContent | str:
+    """Capture a window screenshot (fast JPEG by default, or lossless PNG), optionally overlaying Set-of-Mark (SoM) `ref` labels."""
     try:
-        res = _bridge.capture_window_png(window_id, overlay_som=overlay_som)
-        return ImageContent(type="image", data=res["data_base64"], mime_type="image/png")
+        res = _bridge.capture_window_png(
+            window_id,
+            overlay_som=overlay_som,
+            image_format=format,
+        )
+        return ImageContent(type="image", data=res["data_base64"], mime_type=res.get("mime_type", "image/jpeg"))
     except MutaBridgeError as exc:
         return _err(exc)
 
@@ -130,14 +151,15 @@ def desktop_capture_window(window_id: int, overlay_som: bool = False) -> ImageCo
 def desktop_zoom_region(
     window_id: int, x: int, y: int, width: int, height: int
 ) -> ImageContent | str:
-    """Capture a high-resolution cropped PNG of a window-relative rectangle."""
+    """Capture a high-resolution lossless cropped PNG of a window-relative rectangle."""
     try:
         res = _bridge.capture_window_png(
             window_id,
             overlay_som=False,
             crop={"x": x, "y": y, "width": width, "height": height},
+            image_format="png",
         )
-        return ImageContent(type="image", data=res["data_base64"], mime_type="image/png")
+        return ImageContent(type="image", data=res["data_base64"], mime_type=res.get("mime_type", "image/png"))
     except MutaBridgeError as exc:
         return _err(exc)
 
@@ -305,6 +327,107 @@ def desktop_key_event(window_id: int, keys: list[int | str]) -> str:
         for kv in reversed(keyvals):
             _bridge.inject_key_event(window_id, kv, False)
         return _ok({"ok": True, "window_id": window_id, "keys": keyvals})
+    except MutaBridgeError as exc:
+        return _err(exc)
+
+
+@mcp.tool()
+def desktop_batch_actions(window_id: int, actions: list[dict[str, Any]]) -> str:
+    """Execute up to 30 GUI actions sequentially on `window_id` in a single tool call to avoid LLM roundtrips.
+
+    Each item in `actions` is a dict with `type`:
+    - `click`: {type, x, y, button=1}
+    - `double_click`: {type, x, y, button=1}
+    - `move`: {type, x, y}
+    - `drag`: {type, x, y, to_x, to_y, button=1}
+    - `scroll`: {type, x, y, dx=0.0, dy=0.0}
+    - `type`: {type, text}
+    - `key`: {type, keys: list[int|str]}
+    - `click_ref`: {type, snapshot_id, ref, button=1, action='click'}
+    - `sleep_ms`: {type, ms: int (0..2000)}
+    """
+    try:
+        if not isinstance(actions, list) or len(actions) > 30:
+            raise MutaBridgeError("ERR_INVALID_ARGUMENT", "actions must be a list of at most 30 steps")
+
+        results: list[dict[str, Any]] = []
+        for idx, step in enumerate(actions):
+            if not isinstance(step, dict):
+                raise MutaBridgeError("ERR_INVALID_ARGUMENT", f"action[{idx}] must be an object")
+            kind = str(step.get("type") or "").strip().lower()
+            if kind == "sleep_ms":
+                ms = max(0, min(int(step.get("ms", 100)), 2000))
+                time.sleep(ms / 1000.0)
+                results.append({"index": idx, "type": kind, "ms": ms})
+            elif kind == "move":
+                _bridge.inject_pointer_move(window_id, float(step["x"]), float(step["y"]))
+                results.append({"index": idx, "type": kind})
+            elif kind == "click":
+                btn = int(step.get("button", 1))
+                _bridge.inject_pointer_move(window_id, float(step["x"]), float(step["y"]))
+                _bridge.inject_pointer_button(window_id, btn, True)
+                time.sleep(0.03)
+                _bridge.inject_pointer_button(window_id, btn, False)
+                results.append({"index": idx, "type": kind, "button": btn})
+            elif kind == "double_click":
+                btn = int(step.get("button", 1))
+                _bridge.inject_pointer_move(window_id, float(step["x"]), float(step["y"]))
+                for _ in range(2):
+                    _bridge.inject_pointer_button(window_id, btn, True)
+                    time.sleep(0.02)
+                    _bridge.inject_pointer_button(window_id, btn, False)
+                    time.sleep(0.04)
+                results.append({"index": idx, "type": kind, "button": btn})
+            elif kind == "drag":
+                btn = int(step.get("button", 1))
+                _bridge.inject_pointer_move(window_id, float(step["x"]), float(step["y"]))
+                _bridge.inject_pointer_button(window_id, btn, True)
+                _bridge.inject_pointer_move(window_id, float(step["to_x"]), float(step["to_y"]))
+                _bridge.inject_pointer_button(window_id, btn, False)
+                results.append({"index": idx, "type": kind, "button": btn})
+            elif kind == "scroll":
+                _bridge.inject_pointer_move(window_id, float(step["x"]), float(step["y"]))
+                _bridge.inject_pointer_scroll(window_id, float(step.get("dx", 0.0)), float(step.get("dy", 0.0)))
+                results.append({"index": idx, "type": kind})
+            elif kind == "type":
+                txt = str(step.get("text", ""))
+                _bridge.commit_text(window_id, txt)
+                results.append({"index": idx, "type": kind, "length": len(txt)})
+            elif kind == "key":
+                keys = step.get("keys")
+                if not isinstance(keys, list) or not keys:
+                    raise MutaBridgeError("ERR_INVALID_ARGUMENT", f"action[{idx}] key requires non-empty keys list")
+                keyvals = [_resolve_keyval(k) for k in keys]
+                for kv in keyvals:
+                    _bridge.inject_key_event(window_id, kv, True)
+                for kv in reversed(keyvals):
+                    _bridge.inject_key_event(window_id, kv, False)
+                results.append({"index": idx, "type": kind, "keys": keyvals})
+            elif kind == "click_ref":
+                sid = str(step["snapshot_id"])
+                ref = str(step["ref"])
+                btn = int(step.get("button", 1))
+                act = str(step.get("action", "click"))
+                handled = False
+                method = "atspi"
+                if btn == 1 or act != "click":
+                    handled = _bridge.invoke_a11y_action(window_id, sid, ref, act)
+                if not handled and act == "click":
+                    bx, by, bw, bh = _bridge.get_a11y_ref_bounds(window_id, sid, ref)
+                    if bw > 0 and bh > 0:
+                        _bridge.inject_pointer_move(window_id, bx + bw / 2.0, by + bh / 2.0)
+                        _bridge.inject_pointer_button(window_id, btn, True)
+                        time.sleep(0.03)
+                        _bridge.inject_pointer_button(window_id, btn, False)
+                        handled = True
+                        method = "seat1_pointer_fallback"
+                results.append({"index": idx, "type": kind, "ref": ref, "handled": handled, "method": method})
+            else:
+                raise MutaBridgeError("ERR_INVALID_ARGUMENT", f"Unknown batch action type: {kind!r}")
+
+        return _ok({"ok": True, "window_id": window_id, "executed": len(results), "results": results})
+    except KeyError as exc:
+        return _err(MutaBridgeError("ERR_INVALID_ARGUMENT", f"Missing required field in batch action: {exc}"))
     except MutaBridgeError as exc:
         return _err(exc)
 

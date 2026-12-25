@@ -159,6 +159,9 @@ DAEMON_INTROSPECTION_XML = f"""
       <arg type='ai' name='ai_window_pids' direction='in'/>
       <arg type='s' name='match_json' direction='out'/>
     </method>
+    <method name='ListSandboxes'>
+      <arg type='s' name='sandboxes_json' direction='out'/>
+    </method>
 
     <!-- Agent / Chat / Approval / Audit -->
     <method name='SubmitChat'>
@@ -289,7 +292,13 @@ class MutaDaemonService:
         self.chats = ChatStore(path=chat_store_path)
         self.console = ConsoleManager(self.policy, self.audit, use_bwrap=use_bwrap)
         self.a11y = A11yService()
-        self.sandbox_apps = SandboxAppManager(self.policy, self.audit, a11y=self.a11y)
+        self.sandbox_apps = SandboxAppManager(
+            self.policy,
+            self.audit,
+            a11y=self.a11y,
+            on_mounts_changed=self.console.refresh_sandbox_mounts,
+        )
+        self.console.set_extra_dirs_provider(self.sandbox_apps.active_mounts)
         self.agents = AgentDriverRegistry()
         self.compositor = CompositorClient()
         self.capture = CaptureService(
@@ -314,7 +323,19 @@ class MutaDaemonService:
     def _execute_agent_tool(self, name: str, args: dict[str, Any]) -> Any:
         """Direct in-process tool execution for API-based drivers (e.g. GeminiApiDriver)."""
         if name == "desktop_list_windows":
-            return self.compositor.list_windows() if self.compositor.is_available() else self.a11y.list_atspi_windows()
+            wins = self.compositor.list_windows() if self.compositor.is_available() else self.a11y.list_atspi_windows()
+            if self.sandbox_apps.list_instances():
+                for w in wins:
+                    wpid = int(w.get("pid") or 0)
+                    if wpid > 0:
+                        m = self.sandbox_apps.match_pid(wpid)
+                        if m.get("matched") and m.get("source") == "sandbox":
+                            sbx = m["sandbox"]
+                            w["sandbox_dir"] = sbx["target_dir"]
+                            w["sandbox_mode"] = sbx["dir_mode"]
+                            w["sandbox_id"] = sbx["sandbox_id"]
+                            w["console_mounted"] = True
+            return wins
         if name == "desktop_get_a11y_tree":
             wid = int(args["window_id"])
             win_meta = self.compositor.get_window_by_id(wid) if self.compositor.is_available() else None
@@ -616,7 +637,7 @@ class MutaDaemonService:
                 app_id=app_id,
                 diff_from=str(opts["diff_from"]) if opts.get("diff_from") else None,
                 max_depth=int(opts.get("max_depth", 12)),
-                max_nodes=int(opts.get("max_nodes", 400)),
+                max_nodes=int(opts.get("max_nodes", 250)),
             )
             return GLib.Variant("(ssb)", (snap_id, tree_json, truncated))
 
@@ -720,6 +741,9 @@ class MutaDaemonService:
             ai_pids = [int(p) for p in args[1]]
             res = self.sandbox_apps.match_pid(pid, ai_window_pids=ai_pids)
             return GLib.Variant("(s)", (json.dumps(res, ensure_ascii=False),))
+
+        if method == "ListSandboxes":
+            return GLib.Variant("(s)", (json.dumps(self.sandbox_apps.list_instances(), ensure_ascii=False),))
 
         if method == "SubmitChat":
             text, attached = str(args[0]), [int(x) for x in args[1]]

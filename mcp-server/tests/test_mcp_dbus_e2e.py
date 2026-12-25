@@ -65,13 +65,27 @@ def test_mcp_to_daemon_over_real_dbus(tmp_path: Path) -> None:
         sessions = json.loads(mcp_server.resource_console_sessions())
         assert any(s["session_id"] == "e2e" and s["alive"] for s in sessions)
 
-        # 5. Vision capture & zoom tools return ImageContent PNG
+        # 5. Vision capture (fast JPEG default, optional PNG) & zoom (lossless PNG)
         img_full = mcp_server.desktop_capture_window(1234, overlay_som=False)
-        assert img_full.mime_type == "image/png"
+        assert img_full.mime_type == "image/jpeg"
         assert len(img_full.data) > 100
+
+        img_full_png = mcp_server.desktop_capture_window(1234, overlay_som=False, format="png")
+        assert img_full_png.mime_type == "image/png"
 
         img_zoom = mcp_server.desktop_zoom_region(1234, 10, 10, 100, 80)
         assert img_zoom.mime_type == "image/png"
+
+        # 5b. Batch actions & sandboxes resource over D-Bus
+        batch_ok = json.loads(mcp_server.desktop_batch_actions(1234, [{"type": "sleep_ms", "ms": 10}]))
+        assert batch_ok["ok"] is True
+        assert batch_ok["executed"] == 1
+
+        batch_err = json.loads(mcp_server.desktop_batch_actions(1234, [{"type": "unknown_op"}]))
+        assert batch_err["error_code"] == "ERR_INVALID_ARGUMENT"
+
+        sbxs = json.loads(mcp_server.resource_sandboxes())
+        assert isinstance(sbxs, list)
 
         # 6. AT-SPI2 tree tool returns structured JSON (with vision fallback if no live window)
         a11y = json.loads(mcp_server.desktop_get_a11y_tree(1234))

@@ -84,12 +84,93 @@ def test_capture_zoom_and_som_overlay() -> None:
 
     cap = CaptureService(FallbackMockCaptureBackend(800, 600))
     plain = cap.capture_png_b64(303, overlay_som=False)
+    plain_png = cap.capture_png_b64(303, overlay_som=False, image_format="png")
     som = cap.capture_png_b64(303, overlay_som=True, snapshot=svc.get_latest_snapshot(303))
     zoom = cap.capture_png_b64(303, crop={"x": 90, "y": 110, "width": 120, "height": 60})
 
     assert plain["width"] == 800 and plain["height"] == 600
+    assert plain["mime_type"] == "image/jpeg"
+    assert plain_png["mime_type"] == "image/png"
+    assert som["mime_type"] == "image/jpeg"
     assert som["data_base64"] != plain["data_base64"]  # SoM overlay drew bounding box & label
     assert zoom["width"] == 120 and zoom["height"] == 60
+    assert zoom["mime_type"] == "image/png"
 
     img = Image.open(io.BytesIO(base64.b64decode(zoom["data_base64"])))
     assert img.size == (120, 60)
+
+
+def test_structural_container_pruning_skips_ipc_and_redacts_passwords() -> None:
+    """Nameless layout containers skip expensive AT-SPI2 IPCs and splice children directly."""
+
+    class _Rect:
+        def __init__(self, x: int, y: int, w: int, h: int) -> None:
+            self.x, self.y, self.width, self.height = x, y, w, h
+
+    class _Comp:
+        def __init__(self, rect: _Rect) -> None:
+            self._r = rect
+
+        def get_extents(self, _coord: int) -> _Rect:
+            return self._r
+
+    class _FakeAcc:
+        def __init__(self, role: str, name: str, rect: tuple[int, int, int, int], children: list[_FakeAcc] | None = None):
+            self._role = role
+            self._name = name
+            self._rect = _Rect(*rect)
+            self._children = children or []
+            self.ipc_calls = 0
+
+        def get_role(self) -> int:
+            return 0
+
+        def get_role_name(self) -> str:
+            return self._role
+
+        def get_name(self) -> str:
+            return self._name
+
+        def get_child_count(self) -> int:
+            return len(self._children)
+
+        def get_child_at_index(self, idx: int) -> _FakeAcc:
+            return self._children[idx]
+
+        def get_component_iface(self) -> _Comp:
+            self.ipc_calls += 1
+            return _Comp(self._rect)
+
+        def get_state_set(self):
+            self.ipc_calls += 1
+            return None
+
+        def get_action_iface(self):
+            self.ipc_calls += 1
+            return None
+
+        def get_text_iface(self):
+            self.ipc_calls += 1
+            return None
+
+    btn = _FakeAcc("push button", "Sort", (110, 120, 80, 30))
+    pw = _FakeAcc("password text", "Secret", (110, 160, 80, 30))
+    filler = _FakeAcc("filler", "", (100, 100, 300, 200), [btn, pw])
+    panel = _FakeAcc("panel", "", (100, 100, 300, 200), [filler])
+    frame = _FakeAcc("frame", "Files", (100, 100, 800, 600), [panel])
+
+    svc = A11yService()
+    _, raw, truncated = svc.snapshot_from_accessible(404, frame)
+    assert truncated is False
+    data = json.loads(raw)
+
+    # filler & panel skipped all 4 IPC getters and were spliced out
+    assert filler.ipc_calls == 0
+    assert panel.ipc_calls == 0
+    # Password node was redacted even inside spliced containers
+    assert "Secret" not in raw
+    assert "password text" not in raw
+    # Only frame (e1) and spliced button (e2) remain
+    assert data["node_count"] == 2
+    assert data["tree"]["children"][0]["name"] == "Sort"
+    assert data["tree"]["children"][0]["bounds"] == [10, 20, 80, 30]
