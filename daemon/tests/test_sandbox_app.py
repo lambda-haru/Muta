@@ -241,3 +241,39 @@ def test_console_bwrap_mounts_active_sandbox_dirs_with_masking(monkeypatch, tmp_
     h_idx = argv_home.index(str(fake_home.resolve()))
     assert "--tmpfs" in argv_home[h_idx:]
     assert str(ssh_dir.resolve()) in argv_home[h_idx:]
+
+
+def test_find_busy_commands_ignores_background_daemons_and_catches_tty_jobs() -> None:
+    from muta_daemon.sandbox_app import _find_busy_commands
+
+    # 1. Sandboxed Nautilus with many D-Bus/GVFS/thumbnailer/portal background daemons (tty_nr == 0)
+    nautilus_tree = {
+        100: (1, "S", "bwrap", 0, "bwrap"),
+        101: (100, "S", "dbus-run-sessio", 0, "dbus-run-session"),
+        102: (101, "S", "dbus-daemon", 0, "dbus-daemon"),
+        103: (101, "S", "nautilus", 0, "nautilus"),
+        104: (102, "S", "at-spi-bus-laun", 0, "at-spi-bus-launcher"),
+        105: (102, "S", "gvfs-udisks2-vo", 0, "gvfs-udisks2-volume-monitor"),
+        106: (102, "S", "goa-daemon", 0, "goa-daemon"),
+        107: (103, "S", "glycin-image-rs", 0, "glycin-image-rs"),
+        108: (102, "S", "localsearch-3", 0, "localsearch-3"),
+        109: (102, "S", "xdg-desktop-por", 0, "xdg-desktop-portal"),
+    }
+    assert _find_busy_commands(100, nautilus_tree) == []
+
+    # 2. Idle sandboxed terminal (shell attached to PTY, no child commands)
+    idle_term_tree = {
+        200: (1, "S", "bwrap", 0, "bwrap"),
+        201: (200, "S", "ptyxis", 0, "ptyxis"),
+        202: (201, "S", "bash", 34816, "bash"),
+    }
+    assert _find_busy_commands(200, idle_term_tree) == []
+
+    # 3. Sandboxed terminal running foreground (TTY) & detached child commands
+    busy_term_tree = {
+        **idle_term_tree,
+        203: (202, "R", "ffmpeg", 34816, "ffmpeg"),
+        204: (202, "S", "python3", 0, "python3"),  # background job spawned by shell
+        205: (202, "Z", "defunct", 34816, "defunct"),  # zombie ignored
+    }
+    assert _find_busy_commands(200, busy_term_tree) == ["ffmpeg", "python3"]

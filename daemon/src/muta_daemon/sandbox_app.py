@@ -41,33 +41,7 @@ from .audit import AuditLogger
 from .errors import ERR_BACKEND_UNAVAILABLE, ERR_INVALID_ARGUMENT, MutaError
 from .policy import DirectoryRule, PolicyConfig, PolicyEngine, SandboxDirMode
 
-_SHELL_NAMES = {"bash", "zsh", "fish", "sh", "dash", "nu"}
-_IGNORED_BUSY_PROCS = {
-    "bwrap",
-    "dbus-run-session",
-    "dbus-daemon",
-    "ptyxis",
-    "ptyxis-agent",
-    "gnome-terminal",
-    "gnome-terminal-server",
-    "nautilus",
-    "bash",
-    "zsh",
-    "fish",
-    "sh",
-    "dash",
-    "at-spi-bus-launcher",
-    "at-spi2-registryd",
-    "gvfsd",
-    "gvfsd-metadata",
-    "gvfsd-trash",
-    "gvfsd-localtest",
-    "xdg-desktop-portal",
-    "xdg-document-portal",
-    "xdg-permission-store",
-    "fusermount3",
-    "dconf-service",
-}
+_SHELL_NAMES = {"bash", "zsh", "fish", "sh", "dash", "nu", "tcsh", "csh", "ksh", "ash"}
 
 _NAUTILUS_PATTERNS = ("*nautilus*", "org.gnome.nautilus*")
 _TERMINAL_PATTERNS = (
@@ -96,6 +70,96 @@ def classify_high_privilege_app(app_id: str, policy: PolicyConfig) -> tuple[bool
     if any(fnmatch.fnmatch(low, p) for p in _TERMINAL_PATTERNS):
         return True, "terminal"
     return True, "other"
+
+
+def _read_proc_stat_map() -> dict[int, tuple[int, str, str, int, str]]:
+    """Return {pid: (ppid, state, comm, tty_nr, exe_name)} from /proc/<pid>/{stat,cmdline}."""
+    out: dict[int, tuple[int, str, str, int, str]] = {}
+    proc = Path("/proc")
+    try:
+        for entry in proc.iterdir():
+            if not entry.name.isdigit():
+                continue
+            pid = int(entry.name)
+            try:
+                stat_raw = (entry / "stat").read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            rparen = stat_raw.rfind(")")
+            lparen = stat_raw.find("(")
+            if lparen < 0 or rparen <= lparen:
+                continue
+            comm = stat_raw[lparen + 1 : rparen]
+            rest = stat_raw[rparen + 2 :].split()
+            if len(rest) < 5:
+                continue
+            state = rest[0]
+            try:
+                ppid = int(rest[1])
+                tty_nr = int(rest[4])
+            except ValueError:
+                continue
+
+            exe_name = comm
+            try:
+                cmd_raw = (entry / "cmdline").read_bytes()
+                if cmd_raw:
+                    argv0 = cmd_raw.split(b"\x00", 1)[0].decode("utf-8", errors="ignore")
+                    if argv0:
+                        base = Path(argv0).name.lstrip("-")
+                        if base:
+                            exe_name = base
+            except OSError:
+                pass
+
+            out[pid] = (ppid, state, comm, tty_nr, exe_name)
+    except OSError:
+        pass
+    return out
+
+
+def _find_busy_commands(
+    root_pid: int,
+    stat_map: dict[int, tuple[int, str, str, int, str]] | None = None,
+) -> list[str]:
+    """Return active user/AI command names running in PTYs or spawned by interactive shells under root_pid.
+
+    Uses POSIX controlling-TTY (tty_nr != 0) and interactive-shell ancestry so background
+    session daemons (D-Bus, GVFS, AT-SPI, portals, thumbnailers, indexers) are never falsely flagged.
+    """
+    if root_pid <= 0:
+        return []
+    smap = stat_map if stat_map is not None else _read_proc_stat_map()
+    children_by_parent: dict[int, list[int]] = {}
+    for pid, (ppid, *_rest) in smap.items():
+        children_by_parent.setdefault(ppid, []).append(pid)
+
+    desc_pids: list[int] = []
+    stack = [root_pid]
+    seen = {root_pid}
+    while stack:
+        cur = stack.pop()
+        for cpid in children_by_parent.get(cur, []):
+            if cpid not in seen:
+                seen.add(cpid)
+                desc_pids.append(cpid)
+                stack.append(cpid)
+
+    interactive_shell_pids: set[int] = set()
+    for pid in desc_pids:
+        ppid, state, _comm, tty_nr, exe_name = smap[pid]
+        if state != "Z" and tty_nr != 0 and exe_name in _SHELL_NAMES:
+            interactive_shell_pids.add(pid)
+
+    active: set[str] = set()
+    for pid in desc_pids:
+        ppid, state, _comm, tty_nr, exe_name = smap[pid]
+        if state == "Z" or not exe_name or exe_name in _SHELL_NAMES:
+            continue
+        if tty_nr != 0 or ppid in interactive_shell_pids:
+            active.add(exe_name)
+
+    return sorted(active)
 
 
 def _read_proc_ppid_map() -> dict[int, tuple[int, str]]:
@@ -933,8 +997,7 @@ class SandboxAppManager:
         if inst is None or not inst.is_alive():
             return {"busy": False, "processes": []}
 
-        descs = _descendants_of(inst.bwrap_pid)
-        active = sorted({comm for _, comm in descs if comm and comm not in _IGNORED_BUSY_PROCS})
+        active = _find_busy_commands(inst.bwrap_pid)
         return {"busy": bool(active), "processes": active}
 
     def close_sandbox(self, sandbox_id: str) -> bool:
