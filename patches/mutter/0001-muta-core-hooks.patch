@@ -1,0 +1,676 @@
+diff --git a/src/core/display-private.h b/src/core/display-private.h
+index 003bbfc..d55f4e7 100644
+--- a/src/core/display-private.h
++++ b/src/core/display-private.h
+@@ -156,6 +156,8 @@ struct _MetaDisplay
+   gchar *saved_clipboard_mimetype;
+   MetaSelection *selection;
+   GCancellable *saved_clipboard_cancellable;
++
++  MetaAiSeatManager *ai_seat_manager;
+ };
+ 
+ struct _MetaDisplayClass
+diff --git a/src/core/display.c b/src/core/display.c
+index 273a583..d4e782e 100644
+--- a/src/core/display.c
++++ b/src/core/display.c
+@@ -48,6 +48,7 @@
+ #include "core/bell.h"
+ #include "core/boxes-private.h"
+ #include "core/display-private.h"
++#include "ai/meta-ai-seat-manager-private.h"
+ #include "core/events.h"
+ #include "core/keybindings-private.h"
+ #include "core/meta-clipboard-manager.h"
+@@ -856,6 +857,8 @@ meta_display_new (MetaContext  *context,
+   display->selection = meta_selection_new (display);
+   meta_clipboard_manager_init (display);
+ 
++  display->ai_seat_manager = meta_ai_seat_manager_new (display);
++
+ 
+ #ifdef HAVE_XWAYLAND
+   MetaWaylandCompositor *wayland_compositor =
+@@ -1071,6 +1074,8 @@ meta_display_close (MetaDisplay *display,
+ 
+   g_signal_handlers_disconnect_by_func (stage, on_is_grabbed_changed, display);
+ 
++  g_clear_object (&display->ai_seat_manager);
++
+   g_clear_object (&display->bell);
+   g_clear_object (&display->startup_notification);
+   g_clear_object (&display->workspace_manager);
+@@ -2318,6 +2323,19 @@ meta_display_get_focus_window (MetaDisplay *display)
+   return display->focus_window;
+ }
+ 
++/**
++ * meta_display_get_ai_seat_manager:
++ * @display: a #MetaDisplay
++ *
++ * Returns: (transfer none): The #MetaAiSeatManager for this display.
++ */
++MetaAiSeatManager *
++meta_display_get_ai_seat_manager (MetaDisplay *display)
++{
++  g_return_val_if_fail (META_IS_DISPLAY (display), NULL);
++  return display->ai_seat_manager;
++}
++
+ /**
+  * meta_display_clear_mouse_mode:
+  * @display: a #MetaDisplay
+diff --git a/src/core/window-private.h b/src/core/window-private.h
+index 75b8807..2a7e12c 100644
+--- a/src/core/window-private.h
++++ b/src/core/window-private.h
+@@ -518,6 +518,14 @@ struct _MetaWindow
+   /* EWHH demands attention flag */
+   guint wm_state_demands_attention : 1;
+ 
++  /* Muta AI desktop ownership & focus state */
++  MetaAiOwner ai_owner;
++  MetaAiSharedMode ai_shared_mode;
++  guint ai_readable : 1;
++  guint ai_paused_by_user : 1;
++  guint ai_suspend_inhibited : 1;
++  guint ai_has_focus : 1;
++
+   /* TRUE iff window == window->display->focus_window */
+   guint has_focus : 1;
+ 
+diff --git a/src/core/window.c b/src/core/window.c
+index 545b874..2978de5 100644
+--- a/src/core/window.c
++++ b/src/core/window.c
+@@ -60,6 +60,7 @@
+ #include "config.h"
+ 
+ #include "core/window-private.h"
++#include "ai/meta-ai-seat-manager-private.h"
+ 
+ #include <math.h>
+ #include <stdlib.h>
+@@ -248,6 +249,7 @@ enum
+   SHOWN,
+   HIGHEST_SCALE_MONITOR_CHANGED,
+   CONFIGURE,
++  AI_STATE_CHANGED,
+ 
+   LAST_SIGNAL
+ };
+@@ -844,6 +846,20 @@ meta_window_class_init (MetaWindowClass *klass)
+                   NULL, NULL, NULL,
+                   G_TYPE_NONE, 1,
+                   META_TYPE_WINDOW_CONFIG);
++
++  /**
++   * MetaWindow::ai-state-changed:
++   * @window: a #MetaWindow
++   *
++   * Emitted whenever the Muta AI ownership, readability, pause, or shared mode changes.
++   */
++  window_signals[AI_STATE_CHANGED] =
++    g_signal_new ("ai-state-changed",
++                  G_TYPE_FROM_CLASS (object_class),
++                  G_SIGNAL_RUN_LAST,
++                  0,
++                  NULL, NULL, NULL,
++                  G_TYPE_NONE, 0);
+ }
+ 
+ static void
+@@ -5542,12 +5558,13 @@ meta_window_update_appears_focused (MetaWindow *window)
+   if (workspace && workspace != workspace_manager->active_workspace)
+     {
+       appears_focused =
+-        window == meta_workspace_get_default_focus_window (workspace, NULL) &&
+-        meta_prefs_get_focus_mode () == G_DESKTOP_FOCUS_MODE_CLICK;
++        window->ai_has_focus ||
++        (window == meta_workspace_get_default_focus_window (workspace, NULL) &&
++         meta_prefs_get_focus_mode () == G_DESKTOP_FOCUS_MODE_CLICK);
+     }
+   else
+     {
+-      appears_focused = window->has_focus || window->attached_focus_window;
++      appears_focused = window->has_focus || window->attached_focus_window || window->ai_has_focus;
+     }
+ 
+   if (window->appears_focused == appears_focused)
+@@ -7597,6 +7614,10 @@ meta_window_set_transient_for (MetaWindow *window,
+ 
+   if (parent && parent->on_all_workspaces)
+     meta_window_stick (window);
++
++  if (parent && window->display && window->display->ai_seat_manager)
++    meta_ai_seat_manager_inherit_transient_owner (window->display->ai_seat_manager,
++                                                  window, parent);
+ }
+ 
+ void
+@@ -7983,6 +8004,112 @@ meta_window_get_client_type (MetaWindow *window)
+   return window->client_type;
+ }
+ 
++/**
++ * meta_window_get_ai_owner:
++ * @window: a #MetaWindow
++ *
++ * Returns: the current #MetaAiOwner of @window.
++ */
++MetaAiOwner
++meta_window_get_ai_owner (MetaWindow *window)
++{
++  g_return_val_if_fail (META_IS_WINDOW (window), META_AI_OWNER_USER);
++  return window->ai_owner;
++}
++
++/**
++ * meta_window_get_ai_readable:
++ * @window: a #MetaWindow
++ *
++ * Returns: %TRUE if @window is flagged readable by AI.
++ */
++gboolean
++meta_window_get_ai_readable (MetaWindow *window)
++{
++  g_return_val_if_fail (META_IS_WINDOW (window), FALSE);
++  return window->ai_readable;
++}
++
++/**
++ * meta_window_is_ai_paused_by_user:
++ * @window: a #MetaWindow
++ *
++ * Returns: %TRUE if AI input on this OWNER_SHARED window is paused by user intervention.
++ */
++gboolean
++meta_window_is_ai_paused_by_user (MetaWindow *window)
++{
++  g_return_val_if_fail (META_IS_WINDOW (window), FALSE);
++  return window->ai_paused_by_user;
++}
++
++/**
++ * meta_window_get_ai_shared_mode:
++ * @window: a #MetaWindow
++ *
++ * Returns: the #MetaAiSharedMode of @window.
++ */
++MetaAiSharedMode
++meta_window_get_ai_shared_mode (MetaWindow *window)
++{
++  g_return_val_if_fail (META_IS_WINDOW (window), META_AI_SHARED_MODE_MEDIATED);
++  return window->ai_shared_mode;
++}
++
++void
++meta_window_set_ai_state_internal (MetaWindow       *window,
++                                   MetaAiOwner       owner,
++                                   gboolean          readable,
++                                   gboolean          paused_by_user,
++                                   MetaAiSharedMode  shared_mode)
++{
++  gboolean changed;
++  gboolean should_inhibit;
++
++  g_return_if_fail (META_IS_WINDOW (window));
++
++  changed = (window->ai_owner != owner ||
++             window->ai_readable != !!readable ||
++             window->ai_paused_by_user != !!paused_by_user ||
++             window->ai_shared_mode != shared_mode);
++
++  window->ai_owner = owner;
++  window->ai_readable = !!readable;
++  window->ai_paused_by_user = !!paused_by_user;
++  window->ai_shared_mode = shared_mode;
++
++  /* Prevent XDG_TOPLEVEL_STATE_SUSPENDED & keep offscreen rendering active for AI windows */
++  should_inhibit = (owner == META_AI_OWNER_AI || owner == META_AI_OWNER_SHARED);
++  if (should_inhibit && !window->ai_suspend_inhibited)
++    {
++      window->ai_suspend_inhibited = TRUE;
++      meta_window_inhibit_suspend_state (window);
++      meta_window_inhibit_mapped (window);
++    }
++  else if (!should_inhibit && window->ai_suspend_inhibited)
++    {
++      window->ai_suspend_inhibited = FALSE;
++      meta_window_uninhibit_suspend_state (window);
++      meta_window_uninhibit_mapped (window);
++    }
++
++  if (changed)
++    g_signal_emit (window, window_signals[AI_STATE_CHANGED], 0);
++}
++
++void
++meta_window_set_ai_focus_internal (MetaWindow *window,
++                                   gboolean    has_ai_focus)
++{
++  g_return_if_fail (META_IS_WINDOW (window));
++
++  if (window->ai_has_focus == !!has_ai_focus)
++    return;
++
++  window->ai_has_focus = !!has_ai_focus;
++  meta_window_update_appears_focused (window);
++}
++
+ static void
+ meta_window_close_dialog_timeout (MetaWindow *window)
+ {
+diff --git a/src/meson.build b/src/meson.build
+index 22d0188..50255f8 100644
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -342,6 +342,10 @@ mutter_sources = [
+   'core/meta-context-main.h',
+   'core/meta-context-private.h',
+   'core/meta-context.c',
++  'ai/meta-ai-seat-manager.c',
++  'ai/meta-ai-seat-manager-private.h',
++  'ai/meta-ai-wayland-seat.c',
++  'ai/meta-ai-wayland-seat.h',
+   'core/meta-debug-control.c',
+   'core/meta-debug-control-private.h',
+   'core/meta-external-constraint.c',
+diff --git a/src/meta/display.h b/src/meta/display.h
+index 2308311..a168698 100644
+--- a/src/meta/display.h
++++ b/src/meta/display.h
+@@ -27,6 +27,7 @@
+ #include "meta/workspace.h"
+ #include "meta/meta-sound-player.h"
+ #include "meta/meta-startup-notification.h"
++#include "meta/meta-ai-seat-manager.h"
+ 
+ /**
+  * MetaTabList:
+@@ -96,6 +97,9 @@ MetaCompositor *meta_display_get_compositor  (MetaDisplay *display);
+ META_EXPORT
+ MetaWindow *meta_display_get_focus_window (MetaDisplay *display);
+ 
++META_EXPORT
++MetaAiSeatManager *meta_display_get_ai_seat_manager (MetaDisplay *display);
++
+ META_EXPORT
+ gboolean meta_display_xserver_time_is_before (MetaDisplay *display,
+                                               guint32      time1,
+diff --git a/src/meta/meson.build b/src/meta/meson.build
+index 4898e00..042835b 100644
+--- a/src/meta/meson.build
++++ b/src/meta/meson.build
+@@ -6,6 +6,7 @@ mutter_public_headers = [
+   'display.h',
+   'keybindings.h',
+   'main.h',
++  'meta-ai-seat-manager.h',
+   'meta-backend.h',
+   'meta-base.h',
+   'meta-background.h',
+diff --git a/src/meta/window.h b/src/meta/window.h
+index 761896b..468c2a3 100644
+--- a/src/meta/window.h
++++ b/src/meta/window.h
+@@ -22,6 +22,7 @@
+ #include <glib-object.h>
+ 
+ #include "meta/boxes.h"
++#include "meta/meta-ai-seat-manager.h"
+ #include "meta/types.h"
+ 
+ /**
+@@ -464,6 +465,18 @@ void meta_window_set_unmaximize_flags (MetaWindow        *window,
+ META_EXPORT
+ void meta_window_inhibit_mapped (MetaWindow *window);
+ 
++META_EXPORT
++MetaAiOwner meta_window_get_ai_owner (MetaWindow *window);
++
++META_EXPORT
++gboolean meta_window_get_ai_readable (MetaWindow *window);
++
++META_EXPORT
++gboolean meta_window_is_ai_paused_by_user (MetaWindow *window);
++
++META_EXPORT
++MetaAiSharedMode meta_window_get_ai_shared_mode (MetaWindow *window);
++
+ META_EXPORT
+ void meta_window_uninhibit_mapped (MetaWindow *window);
+ 
+diff --git a/src/wayland/meta-wayland-keyboard.c b/src/wayland/meta-wayland-keyboard.c
+index 8d7849c..8b783bc 100644
+--- a/src/wayland/meta-wayland-keyboard.c
++++ b/src/wayland/meta-wayland-keyboard.c
+@@ -890,3 +890,155 @@ meta_wayland_keyboard_get_focus_surface (MetaWaylandKeyboard *keyboard)
+ {
+   return keyboard->focus_surface;
+ }
++
++void
++meta_wayland_keyboard_send_keymap_to_resource (MetaWaylandKeyboard *keyboard,
++                                               struct wl_resource  *resource)
++{
++  g_return_if_fail (META_IS_WAYLAND_KEYBOARD (keyboard));
++  if (keyboard->xkb_info.keymap_rofile)
++    send_keymap (keyboard, resource);
++}
++
++gboolean
++meta_wayland_keyboard_find_keycode_for_keyval (MetaWaylandKeyboard *keyboard,
++                                               uint32_t             keyval,
++                                               uint32_t            *keycode_out)
++{
++  struct xkb_keymap *keymap;
++  xkb_keycode_t min_kc, max_kc;
++
++  g_return_val_if_fail (META_IS_WAYLAND_KEYBOARD (keyboard), FALSE);
++  keymap = keyboard->xkb_info.keymap;
++  if (!keymap)
++    return FALSE;
++
++  min_kc = xkb_keymap_min_keycode (keymap);
++  max_kc = xkb_keymap_max_keycode (keymap);
++
++  for (xkb_keycode_t kc = min_kc; kc <= max_kc; kc++)
++    {
++      xkb_layout_index_t n_layouts = xkb_keymap_num_layouts_for_key (keymap, kc);
++      for (xkb_layout_index_t l = 0; l < n_layouts; l++)
++        {
++          xkb_level_index_t n_levels = xkb_keymap_num_levels_for_key (keymap, kc, l);
++          for (xkb_level_index_t lv = 0; lv < n_levels; lv++)
++            {
++              const xkb_keysym_t *syms = NULL;
++              int n_syms = xkb_keymap_key_get_syms_by_level (keymap, kc, l, lv, &syms);
++              for (int i = 0; i < n_syms; i++)
++                {
++                  if (syms[i] == (xkb_keysym_t) keyval)
++                    {
++                      if (keycode_out)
++                        *keycode_out = (uint32_t) (kc >= 8 ? kc - 8 : kc);
++                      return TRUE;
++                    }
++                }
++            }
++        }
++    }
++
++  return FALSE;
++}
++
++void
++meta_wayland_keyboard_ai_send_enter (MetaWaylandKeyboard *keyboard,
++                                     MetaWaylandSurface  *surface,
++                                     uint32_t             serial)
++{
++  struct wl_client *client;
++  struct wl_resource *resource;
++  struct wl_array empty_keys;
++
++  if (!keyboard || !surface || !surface->resource)
++    return;
++
++  client = wl_resource_get_client (surface->resource);
++  wl_array_init (&empty_keys);
++
++  wl_resource_for_each (resource, &keyboard->resource_list)
++    {
++      if (wl_resource_get_client (resource) == client)
++        {
++          wl_keyboard_send_enter (resource, serial, surface->resource, &empty_keys);
++          wl_keyboard_send_modifiers (resource, serial, 0, 0, 0, 0);
++        }
++    }
++  wl_resource_for_each (resource, &keyboard->focus_resource_list)
++    {
++      if (wl_resource_get_client (resource) == client)
++        {
++          wl_keyboard_send_enter (resource, serial, surface->resource, &empty_keys);
++          wl_keyboard_send_modifiers (resource, serial, 0, 0, 0, 0);
++        }
++    }
++
++  wl_array_release (&empty_keys);
++}
++
++void
++meta_wayland_keyboard_ai_send_leave (MetaWaylandKeyboard *keyboard,
++                                     MetaWaylandSurface  *surface,
++                                     uint32_t             serial)
++{
++  struct wl_client *client;
++  struct wl_resource *resource;
++
++  if (!keyboard || !surface || !surface->resource)
++    return;
++
++  client = wl_resource_get_client (surface->resource);
++
++  wl_resource_for_each (resource, &keyboard->resource_list)
++    {
++      if (wl_resource_get_client (resource) == client)
++        wl_keyboard_send_leave (resource, serial, surface->resource);
++    }
++  wl_resource_for_each (resource, &keyboard->focus_resource_list)
++    {
++      if (wl_resource_get_client (resource) == client)
++        wl_keyboard_send_leave (resource, serial, surface->resource);
++    }
++}
++
++gboolean
++meta_wayland_keyboard_ai_send_key (MetaWaylandKeyboard *keyboard,
++                                   MetaWaylandSurface  *surface,
++                                   uint32_t             serial,
++                                   uint32_t             time_ms,
++                                   uint32_t             keycode,
++                                   gboolean             pressed)
++{
++  struct wl_client *client;
++  struct wl_resource *resource;
++  gboolean sent = FALSE;
++
++  if (!keyboard || !surface || !surface->resource)
++    return FALSE;
++
++  client = wl_resource_get_client (surface->resource);
++
++  wl_resource_for_each (resource, &keyboard->resource_list)
++    {
++      if (wl_resource_get_client (resource) == client)
++        {
++          wl_keyboard_send_key (resource, serial, time_ms, keycode,
++                                pressed ? WL_KEYBOARD_KEY_STATE_PRESSED
++                                        : WL_KEYBOARD_KEY_STATE_RELEASED);
++          sent = TRUE;
++        }
++    }
++  wl_resource_for_each (resource, &keyboard->focus_resource_list)
++    {
++      if (wl_resource_get_client (resource) == client)
++        {
++          wl_keyboard_send_key (resource, serial, time_ms, keycode,
++                                pressed ? WL_KEYBOARD_KEY_STATE_PRESSED
++                                        : WL_KEYBOARD_KEY_STATE_RELEASED);
++          sent = TRUE;
++        }
++    }
++
++  return sent;
++}
+diff --git a/src/wayland/meta-wayland-keyboard.h b/src/wayland/meta-wayland-keyboard.h
+index 99a0b5b..856c2cb 100644
+--- a/src/wayland/meta-wayland-keyboard.h
++++ b/src/wayland/meta-wayland-keyboard.h
+@@ -85,3 +85,25 @@ gboolean meta_wayland_keyboard_can_popup (MetaWaylandKeyboard *keyboard,
+ 
+ META_EXPORT_TEST
+ MetaWaylandSurface * meta_wayland_keyboard_get_focus_surface (MetaWaylandKeyboard *keyboard);
++
++void meta_wayland_keyboard_send_keymap_to_resource (MetaWaylandKeyboard *keyboard,
++                                                    struct wl_resource  *resource);
++
++gboolean meta_wayland_keyboard_find_keycode_for_keyval (MetaWaylandKeyboard *keyboard,
++                                                        uint32_t             keyval,
++                                                        uint32_t            *keycode_out);
++
++void meta_wayland_keyboard_ai_send_enter (MetaWaylandKeyboard *keyboard,
++                                          MetaWaylandSurface  *surface,
++                                          uint32_t             serial);
++
++void meta_wayland_keyboard_ai_send_leave (MetaWaylandKeyboard *keyboard,
++                                          MetaWaylandSurface  *surface,
++                                          uint32_t             serial);
++
++gboolean meta_wayland_keyboard_ai_send_key (MetaWaylandKeyboard *keyboard,
++                                            MetaWaylandSurface  *surface,
++                                            uint32_t             serial,
++                                            uint32_t             time_ms,
++                                            uint32_t             keycode,
++                                            gboolean             pressed);
+diff --git a/src/wayland/meta-wayland-seat.c b/src/wayland/meta-wayland-seat.c
+index fa6abe3..f4f4d3e 100644
+--- a/src/wayland/meta-wayland-seat.c
++++ b/src/wayland/meta-wayland-seat.c
+@@ -20,6 +20,7 @@
+ #include "config.h"
+ 
+ #include "wayland/meta-wayland-seat.h"
++#include "ai/meta-ai-seat-manager-private.h"
+ 
+ #include "wayland/meta-wayland-data-device.h"
+ #include "wayland/meta-wayland-private.h"
+@@ -487,6 +488,35 @@ meta_wayland_seat_handle_event_internal (MetaWaylandSeat    *seat,
+ 
+   event_type = clutter_event_type (event);
+ 
++  /* Muta AI input arbitration: block seat0 client input on OWNER_AI and
++   * preempt seat1 immediately on OWNER_SHARED (MEDIATED) windows.
++   */
++  {
++    MetaContext *context = meta_wayland_compositor_get_context (seat->compositor);
++    MetaDisplay *display = context ? meta_context_get_display (context) : NULL;
++    MetaAiSeatManager *ai_mgr = display ? meta_display_get_ai_seat_manager (display) : NULL;
++
++    if (ai_mgr)
++      {
++        MetaWaylandSurface *target_surface = NULL;
++
++        if (event_type == CLUTTER_KEY_PRESS || event_type == CLUTTER_KEY_RELEASE ||
++            event_type == CLUTTER_IM_COMMIT || event_type == CLUTTER_IM_DELETE ||
++            event_type == CLUTTER_IM_PREEDIT)
++          {
++            target_surface = seat->input_focus;
++          }
++        else if (meta_wayland_seat_has_pointer (seat))
++          {
++            target_surface = meta_wayland_pointer_get_focus_surface (seat->pointer);
++          }
++
++        if (target_surface &&
++            meta_ai_seat_manager_filter_user_event (ai_mgr, target_surface, event))
++          return TRUE;
++      }
++  }
++
+   if (event_type == CLUTTER_BUTTON_PRESS ||
+       event_type == CLUTTER_TOUCH_BEGIN)
+     {
+diff --git a/src/wayland/meta-wayland-text-input.c b/src/wayland/meta-wayland-text-input.c
+index aac1b88..fd2b98e 100644
+--- a/src/wayland/meta-wayland-text-input.c
++++ b/src/wayland/meta-wayland-text-input.c
+@@ -20,6 +20,7 @@
+ #include "config.h"
+ 
+ #include "wayland/meta-wayland-text-input.h"
++#include "meta/meta-ai-seat-manager.h"
+ 
+ #include <wayland-server.h>
+ 
+@@ -971,3 +972,68 @@ meta_wayland_text_input_handle_event (MetaWaylandTextInput *text_input,
+ 
+   return retval;
+ }
++
++gboolean
++meta_wayland_text_input_ai_commit_text (MetaWaylandTextInput  *text_input,
++                                        MetaWaylandSurface    *surface,
++                                        const char            *utf8_text,
++                                        GError               **error)
++{
++  struct wl_client *client;
++  struct wl_resource *resource;
++  gboolean sent = FALSE;
++
++  g_return_val_if_fail (text_input != NULL, FALSE);
++  g_return_val_if_fail (surface != NULL && surface->resource != NULL, FALSE);
++  g_return_val_if_fail (utf8_text != NULL, FALSE);
++
++  /* Unconditionally refuse sensitive/password fields (§3.2) */
++  if (text_input->surface == surface &&
++      ((text_input->content_type_hint & ZWP_TEXT_INPUT_V3_CONTENT_HINT_SENSITIVE_DATA) ||
++       text_input->content_type_purpose == ZWP_TEXT_INPUT_V3_CONTENT_PURPOSE_PASSWORD ||
++       text_input->content_type_purpose == ZWP_TEXT_INPUT_V3_CONTENT_PURPOSE_PIN))
++    {
++      g_set_error (error, META_AI_SEAT_ERROR, META_AI_SEAT_ERROR_PERMISSION_DENIED,
++                   "ERR_PERMISSION_DENIED: text injection blocked on sensitive/password input");
++      return FALSE;
++    }
++
++  client = wl_resource_get_client (surface->resource);
++
++  wl_resource_for_each (resource, &text_input->focus_resource_list)
++    {
++      if (wl_resource_get_client (resource) == client)
++        {
++          uint32_t serial = GPOINTER_TO_UINT (g_hash_table_lookup (text_input->resource_serials, resource));
++          zwp_text_input_v3_send_preedit_string (resource, NULL, 0, 0);
++          zwp_text_input_v3_send_commit_string (resource, utf8_text);
++          zwp_text_input_v3_send_done (resource, serial);
++          sent = TRUE;
++        }
++    }
++
++  if (!sent)
++    {
++      wl_resource_for_each (resource, &text_input->resource_list)
++        {
++          if (wl_resource_get_client (resource) == client)
++            {
++              uint32_t serial = GPOINTER_TO_UINT (g_hash_table_lookup (text_input->resource_serials, resource));
++              zwp_text_input_v3_send_enter (resource, surface->resource);
++              zwp_text_input_v3_send_preedit_string (resource, NULL, 0, 0);
++              zwp_text_input_v3_send_commit_string (resource, utf8_text);
++              zwp_text_input_v3_send_done (resource, serial);
++              sent = TRUE;
++            }
++        }
++    }
++
++  if (!sent)
++    {
++      g_set_error (error, META_AI_SEAT_ERROR, META_AI_SEAT_ERROR_UNSUPPORTED,
++                   "Client has no bound zwp_text_input_v3 resource");
++      return FALSE;
++    }
++
++  return TRUE;
++}
+diff --git a/src/wayland/meta-wayland-text-input.h b/src/wayland/meta-wayland-text-input.h
+index 458614c..cead656 100644
+--- a/src/wayland/meta-wayland-text-input.h
++++ b/src/wayland/meta-wayland-text-input.h
+@@ -43,3 +43,8 @@ gboolean meta_wayland_text_input_update (MetaWaylandTextInput *text_input,
+ 
+ gboolean meta_wayland_text_input_handle_event (MetaWaylandTextInput *text_input,
+                                                const ClutterEvent   *event);
++
++gboolean meta_wayland_text_input_ai_commit_text (MetaWaylandTextInput  *text_input,
++                                                 MetaWaylandSurface    *surface,
++                                                 const char            *utf8_text,
++                                                 GError               **error);

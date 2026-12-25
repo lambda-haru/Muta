@@ -13,11 +13,13 @@ from gi.repository import Gio, GLib
 from .a11y import A11yService
 from .agent_driver import AgentDriverRegistry
 from .audit import AuditLogger
-from .capture import CaptureService, FallbackMockCaptureBackend
+from .capture import CaptureService, FallbackMockCaptureBackend, RawFrame
 from .compositor_client import COMPOSITOR_BUS_NAME, COMPOSITOR_IFACE, COMPOSITOR_OBJ_PATH, CompositorClient
 from .console import ConsoleManager
 from .errors import MutaError
 from .policy import PolicyEngine
+from .power import PowerManager
+from .watchdog import AgentWatchdog
 
 DAEMON_BUS_NAME = "org.muta.AiDesktop.Daemon"
 DAEMON_OBJ_PATH = "/org/muta/AiDesktop/Daemon"
@@ -172,6 +174,23 @@ class PendingApproval:
         self.options: dict[str, Any] = {}
 
 
+class _AutoCaptureBackend:
+    """Uses Layer 1/2 Mutter memfd capture when Compositor is available, else fallback mock."""
+
+    def __init__(self, compositor_getter: Any, fallback: FallbackMockCaptureBackend) -> None:
+        self._get_compositor = compositor_getter
+        self._fallback = fallback
+
+    def capture(self, window_id: int, crop: dict | None = None) -> RawFrame:
+        comp: CompositorClient = self._get_compositor()
+        if comp.is_available():
+            try:
+                return comp.capture_window_memfd(window_id, crop=crop)
+            except MutaError:
+                pass
+        return self._fallback.capture(window_id, crop=crop)
+
+
 class MutaDaemonService:
     """Core Layer 3 daemon object exposed over Session D-Bus."""
 
@@ -186,21 +205,30 @@ class MutaDaemonService:
         self.audit = audit or AuditLogger()
         self.console = ConsoleManager(self.policy, self.audit, use_bwrap=use_bwrap)
         self.a11y = A11yService()
-        self.capture = CaptureService(FallbackMockCaptureBackend())
         self.agents = AgentDriverRegistry()
         self.compositor = CompositorClient()
+        self.capture = CaptureService(
+            _AutoCaptureBackend(lambda: self.compositor, FallbackMockCaptureBackend())
+        )
+        self.power = PowerManager(self.audit, on_prepare_for_sleep=self._on_prepare_for_sleep)
+        self.watchdog = AgentWatchdog(self.audit, self.compositor)
 
         self._conn: Gio.DBusConnection | None = None
         self._reg_id: int = 0
         self._owner_id: int = 0
         self._signal_sub_ids: list[int] = []
-        self._leases: dict[str, dict[str, Any]] = {}
         self._pending_approvals: dict[str, PendingApproval] = {}
         self._approval_lock = threading.Lock()
-        self._clamshell_enabled = False
-        self._display_power_save = False
 
         self.policy.add_listener(self._emit_policy_changed)
+
+    def _on_prepare_for_sleep(self, going_to_sleep: bool) -> None:
+        if going_to_sleep:
+            self.agents.active().stop()
+            try:
+                self.compositor.emergency_reset_seat()
+            except Exception:
+                pass
 
     def start(self, connection: Gio.DBusConnection | None = None) -> None:
         if connection is not None:
@@ -217,6 +245,8 @@ class MutaDaemonService:
         )
 
     def stop(self) -> None:
+        self.power.stop()
+        self.watchdog.stop()
         self.console.close_all()
         if self._conn is not None:
             for sub_id in self._signal_sub_ids:
@@ -241,6 +271,8 @@ class MutaDaemonService:
     def _register_on_connection(self, conn: Gio.DBusConnection) -> None:
         self._conn = conn
         self.compositor = CompositorClient(conn)
+        self.power.start(conn)
+        self.watchdog.start(conn, self.compositor)
         node_info = Gio.DBusNodeInfo.new_for_xml(DAEMON_INTROSPECTION_XML)
         self._reg_id = conn.register_object(
             DAEMON_OBJ_PATH,
@@ -493,30 +525,19 @@ class MutaDaemonService:
             return GLib.Variant("(s)", (json.dumps(entries, ensure_ascii=False),))
 
         if method == "SetClamshellMode":
-            self._clamshell_enabled = bool(args[0])
-            self.audit.log("power", "clamshell_mode", "allow", actor="user", detail={"enabled": self._clamshell_enabled})
+            self.power.set_clamshell_mode(bool(args[0]))
             return None
 
         if method == "SetDisplayPowerSave":
-            self._display_power_save = bool(args[0])
-            self.audit.log("power", "display_power_save", "allow", actor="user", detail={"off": self._display_power_save})
+            self.power.set_display_power_save(bool(args[0]))
             return None
 
         if method == "RegisterAgent":
-            agent_name = str(args[0])
-            lease_id = f"lease_{uuid.uuid4().hex[:10]}"
-            self._leases[lease_id] = {
-                "agent_name": agent_name,
-                "sender": sender,
-                "last_seen": time.monotonic(),
-            }
-            self.audit.log("agent", "register", "allow", detail={"agent_name": agent_name, "lease_id": lease_id})
+            lease_id = self.watchdog.register(str(args[0]), sender)
             return GLib.Variant("(s)", (lease_id,))
 
         if method == "Heartbeat":
-            lease_id = str(args[0])
-            if lease_id in self._leases:
-                self._leases[lease_id]["last_seen"] = time.monotonic()
+            self.watchdog.heartbeat(str(args[0]))
             return None
 
         raise ValueError(f"Unknown D-Bus method: {method}")
