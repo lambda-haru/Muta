@@ -1,0 +1,8 @@
+{
+  "uuid": "muta@muta.local",
+  "name": "Muta AI Desktop",
+  "description": "Human + AI collaborative desktop sidebar, window ownership, policy controls, and D-Bus compositor bridge.",
+  "shell-version": ["50"],
+  "settings-schema": "org.gnome.shell.extensions.muta",
+  "version": 1
+}

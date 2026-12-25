@@ -1,0 +1,97 @@
+import Meta from 'gi://Meta';
+import Shell from 'gi://Shell';
+import St from 'gi://St';
+import { Extension } from 'resource:///org/gnome/shell/extensions/extension.js';
+import * as Main from 'resource:///org/gnome/shell/ui/main.js';
+import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
+
+import { CompositorDbusService } from './compositorDbus.js';
+import { DaemonClient } from './daemonClient.js';
+import { MutaSidebar } from './sidebar.js';
+import { WindowOverlayManager } from './windowOverlay.js';
+
+export default class MutaExtension extends Extension {
+  private _settings: any = null;
+  private _daemon: DaemonClient | null = null;
+  private _compositor: CompositorDbusService | null = null;
+  private _overlays: WindowOverlayManager | null = null;
+  private _sidebar: MutaSidebar | null = null;
+  private _indicator: any = null;
+
+  override enable(): void {
+    this._settings = this.getSettings();
+    this._daemon = new DaemonClient();
+    this._overlays = new WindowOverlayManager();
+
+    this._compositor = new CompositorDbusService({
+      onWindowsChanged: () => {
+        const wins = this._compositor?.getManagedWindows() ?? [];
+        this._overlays?.syncWindows(wins);
+        this._sidebar?.render();
+      },
+      onApprovalRequested: (req) => this._sidebar?.addApprovalRequest(req),
+      onDisconnectPrompt: (reason, ids) => this._sidebar?.showDisconnectPrompt(reason, ids),
+      onChatMessage: (role, text, meta) => this._sidebar?.appendChatMessage(role, text, meta),
+      onAiCursorMoved: (wid, x, y, visible) => {
+        const win = this._compositor?.getManagedWindows().find((w) => w.id === wid);
+        this._overlays?.updateAiCursor(win, x, y, visible);
+      },
+    });
+
+    this._sidebar = new MutaSidebar(this._settings, this._compositor, this._daemon);
+
+    this._daemon.connectSignals({
+      onPolicyChanged: (pol) => this._sidebar?.setPolicy(pol),
+      onChatMessage: (role, text, meta) => this._sidebar?.appendChatMessage(role, text, meta),
+    });
+
+    this._overlays.enable();
+    this._compositor.enable();
+    this._sidebar.enable();
+
+    this._indicator = new PanelMenu.Button(0.0, 'Muta AI Desktop', true);
+    this._indicator.add_child(new St.Label({ text: 'Muta', y_align: 2 }));
+    this._indicator.connect('button-press-event', () => {
+      this._sidebar?.toggleVisibility();
+    });
+    Main.panel.addToStatusArea(this.uuid, this._indicator);
+
+    this._bindKeybindings();
+    this._overlays.syncWindows(this._compositor.getManagedWindows());
+  }
+
+  override disable(): void {
+    this._unbindKeybindings();
+    this._indicator?.destroy();
+    this._indicator = null;
+    this._sidebar?.disable();
+    this._sidebar = null;
+    this._compositor?.disable();
+    this._compositor = null;
+    this._overlays?.disable();
+    this._overlays = null;
+    this._daemon?.destroy();
+    this._daemon = null;
+    this._settings = null;
+  }
+
+  private _bindKeybindings(): void {
+    const mode = Shell.ActionMode.NORMAL | Shell.ActionMode.OVERVIEW;
+    Main.wm.addKeybinding('toggle-sidebar', this._settings, Meta.KeyBindingFlags.NONE, mode, () => {
+      this._sidebar?.toggleVisibility();
+    });
+    Main.wm.addKeybinding('cycle-window-owner', this._settings, Meta.KeyBindingFlags.NONE, mode, () => {
+      this._compositor?.cycleFocusedWindowOwner();
+    });
+    Main.wm.addKeybinding('emergency-stop', this._settings, Meta.KeyBindingFlags.NONE, mode, () => {
+      this._compositor?.EmergencyResetSeat();
+      Main.notify('Muta Emergency Stop', 'AI seat1 input stopped immediately.');
+    });
+  }
+
+  private _unbindKeybindings(): void {
+    Main.wm.removeKeybinding('toggle-sidebar');
+    Main.wm.removeKeybinding('cycle-window-owner');
+    Main.wm.removeKeybinding('emergency-stop');
+  }
+}

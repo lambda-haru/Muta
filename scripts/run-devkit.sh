@@ -16,6 +16,7 @@ export ACCESSIBILITY_ENABLED=1
 export GNOME_ACCESSIBILITY=1
 export MUTA_DEVKIT=1
 
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 GIR_REDIRECT_SO="$LIBDIR/libmuta-gir-redirect.so"
 
 case "$MODE" in
@@ -30,8 +31,31 @@ case "$MODE" in
     echo "Starting GNOME Shell with Muta libmutter (--wayland --devkit) from $PREFIX ..."
     exec dbus-run-session -- gnome-shell --wayland --devkit
     ;;
+  full)
+    if [[ -f "$GIR_REDIRECT_SO" ]]; then
+      export LD_PRELOAD="$GIR_REDIRECT_SO${LD_PRELOAD:+:$LD_PRELOAD}"
+    fi
+    DCONF_PROF="/tmp/muta-devkit-dconf-profile"
+    printf 'user-db:muta-devkit\n' > "$DCONF_PROF"
+    export DCONF_PROFILE="$DCONF_PROF"
+    echo "Starting Muta full devkit stack (muta-daemon + GNOME Shell with muta@muta.local)..."
+    exec dbus-run-session -- bash -c '
+      set -e
+      ROOT_DIR="'"$ROOT_DIR"'"
+      "$ROOT_DIR/.venv/bin/muta-daemon" &
+      DAEMON_PID=$!
+      trap "kill $DAEMON_PID 2>/dev/null || true" EXIT
+      sleep 0.4
+      (
+        sleep 2.0
+        gsettings set org.gnome.shell disable-user-extensions false 2>/dev/null || true
+        gnome-extensions enable muta@muta.local 2>/dev/null || true
+      ) &
+      gnome-shell --wayland --devkit
+    '
+    ;;
   *)
-    echo "Usage: $0 [mutter|gnome-shell]"
+    echo "Usage: $0 [mutter|gnome-shell|full]"
     exit 1
     ;;
 esac

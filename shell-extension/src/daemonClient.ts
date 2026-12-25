@@ -1,0 +1,155 @@
+import Gio from 'gi://Gio';
+import GLib from 'gi://GLib';
+
+import type { PolicyConfig, PolicyProfile } from './types.js';
+
+const DAEMON_BUS = 'org.muta.AiDesktop.Daemon';
+const DAEMON_PATH = '/org/muta/AiDesktop/Daemon';
+const DAEMON_IFACE = 'org.muta.AiDesktop.Daemon';
+
+export class DaemonClient {
+  private _signalSubs: number[] = [];
+  private _onPolicyChanged?: (policy: PolicyConfig) => void;
+  private _onChatMessage?: (role: string, text: string, meta: Record<string, string>) => void;
+
+  connectSignals(handlers: {
+    onPolicyChanged?: (policy: PolicyConfig) => void;
+    onChatMessage?: (role: string, text: string, meta: Record<string, string>) => void;
+  }): void {
+    this._onPolicyChanged = handlers.onPolicyChanged;
+    this._onChatMessage = handlers.onChatMessage;
+
+    this._signalSubs.push(
+      Gio.DBus.session.signal_subscribe(
+        DAEMON_BUS,
+        DAEMON_IFACE,
+        'PolicyChanged',
+        DAEMON_PATH,
+        null,
+        Gio.DBusSignalFlags.NONE,
+        (_conn: any, _sender: string, _path: string, _iface: string, _sig: string, params: any) => {
+          try {
+            const [jsonStr] = params.deepUnpack();
+            this._onPolicyChanged?.(JSON.parse(jsonStr));
+          } catch (e) {
+            logError(e, 'Muta: Failed to parse PolicyChanged signal');
+          }
+        }
+      )
+    );
+
+    this._signalSubs.push(
+      Gio.DBus.session.signal_subscribe(
+        DAEMON_BUS,
+        DAEMON_IFACE,
+        'ChatMessagePosted',
+        DAEMON_PATH,
+        null,
+        Gio.DBusSignalFlags.NONE,
+        (_conn: any, _sender: string, _path: string, _iface: string, _sig: string, params: any) => {
+          try {
+            const [role, text, metaJson] = params.deepUnpack();
+            this._onChatMessage?.(role, text, JSON.parse(metaJson || '{}'));
+          } catch (e) {
+            logError(e, 'Muta: Failed to parse ChatMessagePosted signal');
+          }
+        }
+      )
+    );
+  }
+
+  destroy(): void {
+    for (const id of this._signalSubs) {
+      Gio.DBus.session.signal_unsubscribe(id);
+    }
+    this._signalSubs = [];
+  }
+
+  private _callAsync(
+    method: string,
+    params: any | null,
+    timeoutMs = 15000
+  ): Promise<any[]> {
+    return new Promise((resolve, reject) => {
+      Gio.DBus.session.call(
+        DAEMON_BUS,
+        DAEMON_PATH,
+        DAEMON_IFACE,
+        method,
+        params,
+        null,
+        Gio.DBusCallFlags.NONE,
+        timeoutMs,
+        null,
+        (conn: any, res: any) => {
+          try {
+            const reply = conn.call_finish(res);
+            resolve(reply ? reply.deepUnpack() : []);
+          } catch (err) {
+            reject(err);
+          }
+        }
+      );
+    });
+  }
+
+  async getPolicy(): Promise<PolicyConfig> {
+    const [raw] = await this._callAsync('GetPolicy', null);
+    return JSON.parse(raw);
+  }
+
+  async updatePolicy(policy: PolicyConfig): Promise<boolean> {
+    const [ok] = await this._callAsync(
+      'UpdatePolicy',
+      new GLib.Variant('(s)', [JSON.stringify(policy)])
+    );
+    return Boolean(ok);
+  }
+
+  async setPolicyProfile(profile: PolicyProfile): Promise<boolean> {
+    const [ok] = await this._callAsync(
+      'SetPolicyProfile',
+      new GLib.Variant('(s)', [profile])
+    );
+    return Boolean(ok);
+  }
+
+  async consoleExec(
+    sessionId: string,
+    command: string,
+    timeoutMs = 30000
+  ): Promise<{ exitCode: number; stdout: string; stderr: string; cwd: string; timedOut: boolean }> {
+    const [exitCode, stdout, stderr, cwd, timedOut] = await this._callAsync(
+      'ConsoleExec',
+      new GLib.Variant('(ssu)', [sessionId, command, timeoutMs]),
+      timeoutMs + 5000
+    );
+    return { exitCode, stdout, stderr, cwd, timedOut };
+  }
+
+  async consoleOpenExternalTerminal(sessionId = 'default'): Promise<boolean> {
+    const [ok] = await this._callAsync(
+      'ConsoleOpenExternalTerminal',
+      new GLib.Variant('(s)', [sessionId])
+    );
+    return Boolean(ok);
+  }
+
+  async submitChat(text: string, attachedWindowIds: number[] = []): Promise<void> {
+    await this._callAsync(
+      'SubmitChat',
+      new GLib.Variant('(sat)', [text, attachedWindowIds])
+    );
+  }
+
+  async resolveApproval(
+    reqId: string,
+    approved: boolean,
+    options: Record<string, any> = {}
+  ): Promise<void> {
+    await this._callAsync(
+      'ResolveApproval',
+      new GLib.Variant('(sbs)', [reqId, approved, JSON.stringify(options)])
+    );
+  }
+}

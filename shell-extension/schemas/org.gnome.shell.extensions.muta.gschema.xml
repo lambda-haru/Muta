@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<schemalist>
+  <schema id="org.gnome.shell.extensions.muta" path="/org/gnome/shell/extensions/muta/">
+    <key name="sidebar-mode" type="s">
+      <default>'overlay'</default>
+      <summary>Sidebar layout mode ('push' or 'overlay')</summary>
+    </key>
+    <key name="sidebar-width" type="i">
+      <default>380</default>
+      <summary>Sidebar width in pixels</summary>
+    </key>
+    <key name="sidebar-visible" type="b">
+      <default>true</default>
+      <summary>Whether the Muta sidebar is visible</summary>
+    </key>
+    <key name="toggle-sidebar" type="as">
+      <default>['&lt;Super&gt;&lt;Shift&gt;m']</default>
+      <summary>Toggle Muta sidebar visibility</summary>
+    </key>
+    <key name="cycle-window-owner" type="as">
+      <default>['&lt;Super&gt;&lt;Shift&gt;a']</default>
+      <summary>Cycle focused window ownership (USER -> AI -> SHARED)</summary>
+    </key>
+    <key name="emergency-stop" type="as">
+      <default>['&lt;Super&gt;&lt;Shift&gt;Escape']</default>
+      <summary>Emergency reset seat1 and stop AI input</summary>
+    </key>
+  </schema>
+</schemalist>

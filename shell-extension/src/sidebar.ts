@@ -1,0 +1,619 @@
+import Clutter from 'gi://Clutter';
+import St from 'gi://St';
+import * as Main from 'resource:///org/gnome/shell/ui/main.js';
+
+import type { CompositorDbusService } from './compositorDbus.js';
+import type { DaemonClient } from './daemonClient.js';
+import type {
+  AiOwner,
+  ApprovalRequest,
+  ChatMessage,
+  Decision,
+  DirMode,
+  PolicyConfig,
+  PolicyProfile,
+  WindowInfo,
+} from './types.js';
+
+type SidebarTab = 'windows' | 'policy' | 'console' | 'chat';
+
+export class MutaSidebar {
+  private _settings: any;
+  private _compositor: CompositorDbusService;
+  private _daemon: DaemonClient;
+
+  private _root: any = null;
+  private _modeBtn: any = null;
+  private _scopeBtn: any = null;
+  private _profileBtn: any = null;
+  private _bodyScroll: any = null;
+  private _bodyBox: any = null;
+  private _approvalBox: any = null;
+  private _tabButtons = new Map<SidebarTab, any>();
+
+  private _activeTab: SidebarTab = 'windows';
+  private _pushMode = false;
+  private _visible = true;
+  private _width = 380;
+
+  private _policy: PolicyConfig | null = null;
+  private _approvals: ApprovalRequest[] = [];
+  private _chatLog: ChatMessage[] = [];
+  private _consoleLog = '';
+  private _monitorsChangedId = 0;
+
+  constructor(settings: any, compositor: CompositorDbusService, daemon: DaemonClient) {
+    this._settings = settings;
+    this._compositor = compositor;
+    this._daemon = daemon;
+  }
+
+  enable(): void {
+    this._pushMode = this._settings.get_string('sidebar-mode') === 'push';
+    this._width = this._settings.get_int('sidebar-width') || 380;
+    this._visible = this._settings.get_boolean('sidebar-visible');
+
+    this._root = new St.BoxLayout({
+      style_class: 'muta-sidebar',
+      vertical: true,
+      reactive: true,
+      track_hover: true,
+    });
+
+    this._buildHeader();
+    this._buildTabs();
+
+    this._approvalBox = new St.BoxLayout({ vertical: true, style_class: 'muta-section' });
+    this._root.add_child(this._approvalBox);
+
+    this._bodyScroll = new St.ScrollView({
+      x_expand: true,
+      y_expand: true,
+      overlay_scrollbars: true,
+    });
+    this._bodyBox = new St.BoxLayout({ vertical: true, style_class: 'muta-section' });
+    this._bodyScroll.set_child(this._bodyBox);
+    this._root.add_child(this._bodyScroll);
+
+    this._attachChrome();
+    this._updateGeometry();
+
+    this._monitorsChangedId = Main.layoutManager.connect('monitors-changed', () => {
+      this._updateGeometry();
+    });
+
+    if (!this._visible) {
+      this._root.hide();
+    }
+
+    this._refreshPolicy();
+    this.render();
+  }
+
+  disable(): void {
+    if (this._monitorsChangedId) {
+      Main.layoutManager.disconnect(this._monitorsChangedId);
+      this._monitorsChangedId = 0;
+    }
+    if (this._root) {
+      Main.layoutManager.removeChrome(this._root);
+      this._root.destroy();
+      this._root = null;
+    }
+  }
+
+  toggleVisibility(): void {
+    if (!this._root) return;
+    this._visible = !this._visible;
+    this._settings.set_boolean('sidebar-visible', this._visible);
+    if (this._visible) {
+      this._root.show();
+      this._reattachChrome();
+    } else {
+      this._root.hide();
+      this._reattachChrome();
+    }
+  }
+
+  setPolicy(policy: PolicyConfig): void {
+    this._policy = policy;
+    this._compositor.setReadScopeAll(policy.windows.ai_read_scope === 'all_windows');
+    this._updateHeaderLabels();
+    if (this._activeTab === 'policy') {
+      this.render();
+    }
+  }
+
+  addApprovalRequest(req: ApprovalRequest): void {
+    this._approvals.push(req);
+    this._renderApprovals();
+  }
+
+  showDisconnectPrompt(reason: string, aiWindowIds: number[]): void {
+    this.addApprovalRequest({
+      reqId: '__disconnect__',
+      category: 'agent_disconnect',
+      summary: `Agent disconnected: ${reason} (${aiWindowIds.length} AI windows)`,
+      detail: { action_approve: 'Reclaim all to USER', action_deny: 'Wait for reconnect' },
+    });
+  }
+
+  appendChatMessage(role: string, text: string, meta: Record<string, string> = {}): void {
+    this._chatLog.push({ role, text, meta });
+    if (this._chatLog.length > 100) {
+      this._chatLog.shift();
+    }
+    if (this._activeTab === 'chat') {
+      this.render();
+    }
+  }
+
+  render(): void {
+    if (!this._bodyBox) return;
+    this._bodyBox.destroy_all_children();
+    this._updateHeaderLabels();
+
+    if (this._activeTab === 'windows') {
+      this._renderWindowsTab();
+    } else if (this._activeTab === 'policy') {
+      this._renderPolicyTab();
+    } else if (this._activeTab === 'console') {
+      this._renderConsoleTab();
+    } else {
+      this._renderChatTab();
+    }
+  }
+
+  private _attachChrome(): void {
+    if (!this._root) return;
+    Main.layoutManager.addChrome(this._root, {
+      affectsStruts: this._visible && this._pushMode,
+      trackFullscreen: true,
+    });
+  }
+
+  private _reattachChrome(): void {
+    if (!this._root) return;
+    Main.layoutManager.removeChrome(this._root);
+    this._attachChrome();
+    this._updateGeometry();
+  }
+
+  private _updateGeometry(): void {
+    if (!this._root) return;
+    const monitor = Main.layoutManager.primaryMonitor;
+    if (!monitor) return;
+    const topBarHeight = Main.panel?.height ?? 32;
+    this._root.set_position(monitor.x + monitor.width - this._width, monitor.y + topBarHeight);
+    this._root.set_size(this._width, monitor.height - topBarHeight);
+  }
+
+  private _buildHeader(): void {
+    const header = new St.BoxLayout({ vertical: true, style_class: 'muta-header' });
+    const row1 = new St.BoxLayout({ x_expand: true });
+    const title = new St.Label({ text: 'Muta AI Desktop', style_class: 'muta-title', x_expand: true });
+
+    const killBtn = new St.Button({ label: 'KILL', style_class: 'muta-btn-kill' });
+    killBtn.connect('clicked', () => {
+      this._compositor.EmergencyResetSeat();
+      Main.notify('Muta Emergency Stop', 'AI seat1 input reset & shared windows paused.');
+    });
+
+    row1.add_child(title);
+    row1.add_child(killBtn);
+
+    const row2 = new St.BoxLayout({ style_class: 'muta-tabs' });
+    this._modeBtn = new St.Button({ style_class: 'muta-btn' });
+    this._modeBtn.connect('clicked', () => {
+      this._pushMode = !this._pushMode;
+      this._settings.set_string('sidebar-mode', this._pushMode ? 'push' : 'overlay');
+      this._reattachChrome();
+      this._updateHeaderLabels();
+    });
+
+    this._scopeBtn = new St.Button({ style_class: 'muta-btn' });
+    this._scopeBtn.connect('clicked', () => {
+      if (!this._policy) return;
+      const nextScope =
+        this._policy.windows.ai_read_scope === 'all_windows' ? 'flagged_only' : 'all_windows';
+      const updated: PolicyConfig = JSON.parse(JSON.stringify(this._policy));
+      updated.windows.ai_read_scope = nextScope;
+      this._daemon.updatePolicy(updated).catch((e) => logError(e, 'Muta: update scope failed'));
+    });
+
+    this._profileBtn = new St.Button({ style_class: 'muta-btn' });
+    this._profileBtn.connect('clicked', () => {
+      const order: PolicyProfile[] = ['strict', 'balanced', 'autonomous'];
+      const cur = this._policy?.profile ?? 'balanced';
+      const next = order[(order.indexOf(cur) + 1) % order.length];
+      this._daemon.setPolicyProfile(next).catch((e) => logError(e, 'Muta: set profile failed'));
+    });
+
+    row2.add_child(this._modeBtn);
+    row2.add_child(this._scopeBtn);
+    row2.add_child(this._profileBtn);
+
+    header.add_child(row1);
+    header.add_child(row2);
+    this._root.add_child(header);
+  }
+
+  private _updateHeaderLabels(): void {
+    if (this._modeBtn) {
+      this._modeBtn.label = this._pushMode ? 'Mode: Push' : 'Mode: Overlay';
+    }
+    if (this._scopeBtn) {
+      const scope = this._policy?.windows.ai_read_scope ?? 'flagged_only';
+      this._scopeBtn.label = scope === 'all_windows' ? 'Read: All' : 'Read: Flagged';
+    }
+    if (this._profileBtn) {
+      this._profileBtn.label = `Policy: ${this._policy?.profile ?? 'offline'}`;
+    }
+  }
+
+  private _buildTabs(): void {
+    const row = new St.BoxLayout({ style_class: 'muta-tabs' });
+    const tabs: Array<[SidebarTab, string]> = [
+      ['windows', 'Windows'],
+      ['policy', 'Policy'],
+      ['console', 'Console'],
+      ['chat', 'Chat'],
+    ];
+    for (const [id, label] of tabs) {
+      const btn = new St.Button({ label, style_class: 'muta-btn', x_expand: true });
+      btn.connect('clicked', () => {
+        this._activeTab = id;
+        this._updateTabStyles();
+        this.render();
+      });
+      this._tabButtons.set(id, btn);
+      row.add_child(btn);
+    }
+    this._updateTabStyles();
+    this._root.add_child(row);
+  }
+
+  private _updateTabStyles(): void {
+    for (const [id, btn] of this._tabButtons.entries()) {
+      btn.style_class = id === this._activeTab ? 'muta-btn muta-btn-active' : 'muta-btn';
+    }
+  }
+
+  private _renderApprovals(): void {
+    if (!this._approvalBox) return;
+    this._approvalBox.destroy_all_children();
+
+    for (const req of this._approvals) {
+      const card = new St.BoxLayout({ vertical: true, style_class: 'muta-card-approval' });
+      card.add_child(new St.Label({ text: `[${req.category}] ${req.summary}` }));
+
+      const actions = new St.BoxLayout({ style_class: 'muta-tabs' });
+      const approveBtn = new St.Button({
+        label: req.detail.action_approve || 'Approve',
+        style_class: 'muta-btn muta-btn-active',
+      });
+      const denyBtn = new St.Button({
+        label: req.detail.action_deny || 'Deny',
+        style_class: 'muta-btn',
+      });
+
+      const resolve = (ok: boolean) => {
+        this._approvals = this._approvals.filter((r) => r.reqId !== req.reqId);
+        this._renderApprovals();
+        if (req.reqId === '__disconnect__') {
+          this._compositor.emitDisconnectActionChosen(ok ? 'reclaim_all' : 'wait_reconnect');
+          if (ok) {
+            for (const w of this._compositor.getManagedWindows()) {
+              if (w.owner !== 'OWNER_USER') {
+                this._compositor.setWindowOwner(w.id, 'OWNER_USER');
+              }
+            }
+          }
+          return;
+        }
+        this._compositor.emitApprovalResolved(req.reqId, ok);
+        this._daemon.resolveApproval(req.reqId, ok).catch(() => {});
+      };
+
+      approveBtn.connect('clicked', () => resolve(true));
+      denyBtn.connect('clicked', () => resolve(false));
+      actions.add_child(approveBtn);
+      actions.add_child(denyBtn);
+      card.add_child(actions);
+      this._approvalBox.add_child(card);
+    }
+  }
+
+  private _renderWindowsTab(): void {
+    const windows = this._compositor.getManagedWindows();
+    this._bodyBox.add_child(
+      new St.Label({ text: `Managed Windows (${windows.length})`, style_class: 'muta-section-title' })
+    );
+
+    for (const w of windows) {
+      this._bodyBox.add_child(this._createWindowCard(w));
+    }
+  }
+
+  private _createWindowCard(w: WindowInfo): any {
+    let cardClass = 'muta-card';
+    if (w.owner === 'OWNER_AI') cardClass += ' muta-card-ai';
+    else if (w.owner === 'OWNER_SHARED') cardClass += w.paused ? ' muta-card-paused' : ' muta-card-shared';
+
+    const card = new St.BoxLayout({ vertical: true, style_class: cardClass });
+    const top = new St.BoxLayout({ x_expand: true });
+    const titleLabel = new St.Label({
+      text: `${w.title}${w.isXwayland ? ' [X11]' : ''}`,
+      x_expand: true,
+    });
+    const badgeClass =
+      w.owner === 'OWNER_AI'
+        ? 'muta-badge muta-badge-ai'
+        : w.owner === 'OWNER_SHARED'
+          ? 'muta-badge muta-badge-shared'
+          : w.readable
+            ? 'muta-badge muta-badge-readable'
+            : 'muta-badge muta-badge-user';
+    const badge = new St.Label({
+      text: w.paused ? 'PAUSED' : w.owner.replace('OWNER_', ''),
+      style_class: badgeClass,
+    });
+    top.add_child(titleLabel);
+    top.add_child(badge);
+    card.add_child(top);
+
+    // ClutterClone live preview for OWNER_AI / OWNER_SHARED windows (§3.1)
+    if (w.owner !== 'OWNER_USER' && w.metaWindow) {
+      const actor = w.metaWindow.get_compositor_private?.();
+      if (actor) {
+        const previewBox = new St.Bin({ style_class: 'muta-preview-box' });
+        const clone = new Clutter.Clone({ source: actor });
+        const [, , gw, gh] = w.geometry;
+        const targetW = 320;
+        const targetH = gw > 0 ? Math.min(180, Math.max(80, Math.round((gh / gw) * targetW))) : 120;
+        clone.set_size(targetW, targetH);
+        previewBox.set_child(clone);
+        card.add_child(previewBox);
+      }
+    }
+
+    const controls = new St.BoxLayout({ style_class: 'muta-tabs' });
+    const owners: Array<[AiOwner, string]> = [
+      ['OWNER_USER', 'User'],
+      ['OWNER_AI', 'AI'],
+      ['OWNER_SHARED', 'Shared'],
+    ];
+    for (const [ownerVal, lbl] of owners) {
+      const b = new St.Button({
+        label: lbl,
+        style_class: w.owner === ownerVal ? 'muta-btn muta-btn-active' : 'muta-btn',
+      });
+      b.connect('clicked', () => this._compositor.setWindowOwner(w.id, ownerVal));
+      controls.add_child(b);
+    }
+
+    if (w.owner === 'OWNER_USER') {
+      const rBtn = new St.Button({
+        label: w.readable ? 'Readable: ON' : 'Readable: OFF',
+        style_class: w.readable ? 'muta-btn muta-btn-active' : 'muta-btn',
+      });
+      rBtn.connect('clicked', () => this._compositor.setWindowReadable(w.id, !w.readable));
+      controls.add_child(rBtn);
+    } else if (w.owner === 'OWNER_SHARED' && w.paused) {
+      const resumeBtn = new St.Button({ label: 'Resume AI', style_class: 'muta-btn muta-btn-active' });
+      resumeBtn.connect('clicked', () => this._compositor.resumeSharedWindow(w.id));
+      controls.add_child(resumeBtn);
+    }
+
+    card.add_child(controls);
+    return card;
+  }
+
+  private _renderPolicyTab(): void {
+    this._bodyBox.add_child(
+      new St.Label({ text: 'Flexible Permission Policy (~/.config/muta/policy.toml)', style_class: 'muta-section-title' })
+    );
+
+    if (!this._policy) {
+      const retry = new St.Button({ label: 'Connect to muta-daemon', style_class: 'muta-btn' });
+      retry.connect('clicked', () => this._refreshPolicy());
+      this._bodyBox.add_child(new St.Label({ text: 'muta-daemon is not running yet.' }));
+      this._bodyBox.add_child(retry);
+      return;
+    }
+
+    const pol = this._policy;
+    const cycleDecision = (cur: Decision): Decision =>
+      cur === 'allow' ? 'ask' : cur === 'ask' ? 'deny' : 'allow';
+
+    const makeToggleRow = (label: string, value: Decision, apply: (next: Decision) => void) => {
+      const row = new St.BoxLayout({ style_class: 'muta-card' });
+      row.add_child(new St.Label({ text: label, x_expand: true }));
+      const btn = new St.Button({ label: value.toUpperCase(), style_class: 'muta-btn muta-btn-active' });
+      btn.connect('clicked', () => {
+        const next = cycleDecision(value);
+        apply(next);
+      });
+      row.add_child(btn);
+      this._bodyBox.add_child(row);
+    };
+
+    makeToggleRow('Console Network', pol.console.network, (next) => {
+      const u: PolicyConfig = JSON.parse(JSON.stringify(pol));
+      u.console.network = next;
+      this._daemon.updatePolicy(u).catch((e) => logError(e));
+    });
+    makeToggleRow('Console Commands (default)', pol.console.default_command, (next) => {
+      const u: PolicyConfig = JSON.parse(JSON.stringify(pol));
+      u.console.default_command = next;
+      this._daemon.updatePolicy(u).catch((e) => logError(e));
+    });
+    makeToggleRow('GUI Input (default)', pol.gui.default_input, (next) => {
+      const u: PolicyConfig = JSON.parse(JSON.stringify(pol));
+      u.gui.default_input = next;
+      this._daemon.updatePolicy(u).catch((e) => logError(e));
+    });
+    makeToggleRow('Clipboard Write', pol.gui.clipboard_write, (next) => {
+      const u: PolicyConfig = JSON.parse(JSON.stringify(pol));
+      u.gui.clipboard_write = next;
+      this._daemon.updatePolicy(u).catch((e) => logError(e));
+    });
+    makeToggleRow('Sensitive Shortcuts', pol.gui.sensitive_shortcut_decision, (next) => {
+      const u: PolicyConfig = JSON.parse(JSON.stringify(pol));
+      u.gui.sensitive_shortcut_decision = next;
+      this._daemon.updatePolicy(u).catch((e) => logError(e));
+    });
+
+    // Allowed Directories editor
+    this._bodyBox.add_child(
+      new St.Label({ text: 'Allowed Directories (bwrap)', style_class: 'muta-section-title' })
+    );
+
+    const addRow = new St.BoxLayout({ style_class: 'muta-tabs' });
+    const dirEntry = new St.Entry({
+      hint_text: '/path/to/dir',
+      style_class: 'muta-entry',
+      x_expand: true,
+    });
+    const addBtn = new St.Button({ label: '+ RW', style_class: 'muta-btn muta-btn-active' });
+    addBtn.connect('clicked', () => {
+      const p = dirEntry.get_text().trim();
+      if (!p) return;
+      const u: PolicyConfig = JSON.parse(JSON.stringify(pol));
+      u.directories.push({ path: p, mode: 'rw' });
+      this._daemon.updatePolicy(u).catch((e) => logError(e));
+    });
+    addRow.add_child(dirEntry);
+    addRow.add_child(addBtn);
+    this._bodyBox.add_child(addRow);
+
+    for (let i = 0; i < pol.directories.length; i++) {
+      const d = pol.directories[i];
+      const row = new St.BoxLayout({ style_class: 'muta-card' });
+      row.add_child(new St.Label({ text: d.path, x_expand: true }));
+      const modeBtn = new St.Button({ label: d.mode.toUpperCase(), style_class: 'muta-btn' });
+      modeBtn.connect('clicked', () => {
+        const order: DirMode[] = ['rw', 'ro', 'deny'];
+        const u: PolicyConfig = JSON.parse(JSON.stringify(pol));
+        u.directories[i].mode = order[(order.indexOf(d.mode) + 1) % order.length];
+        this._daemon.updatePolicy(u).catch((e) => logError(e));
+      });
+      const rmBtn = new St.Button({ label: '×', style_class: 'muta-btn' });
+      rmBtn.connect('clicked', () => {
+        const u: PolicyConfig = JSON.parse(JSON.stringify(pol));
+        u.directories.splice(i, 1);
+        this._daemon.updatePolicy(u).catch((e) => logError(e));
+      });
+      row.add_child(modeBtn);
+      row.add_child(rmBtn);
+      this._bodyBox.add_child(row);
+    }
+  }
+
+  private _renderConsoleTab(): void {
+    const header = new St.BoxLayout({ style_class: 'muta-tabs' });
+    header.add_child(
+      new St.Label({ text: 'Dedicated bwrap Console', style_class: 'muta-section-title', x_expand: true })
+    );
+    const openTermBtn = new St.Button({ label: '端末で開く (ptyxis)', style_class: 'muta-btn muta-btn-active' });
+    openTermBtn.connect('clicked', () => {
+      this._daemon.consoleOpenExternalTerminal('default').catch((e) => {
+        this._consoleLog += `\n[error] ${e}\n`;
+        this.render();
+      });
+    });
+    header.add_child(openTermBtn);
+    this._bodyBox.add_child(header);
+
+    const logLabel = new St.Label({
+      text: this._consoleLog || '(Ready. Run a command below or open in ptyxis.)',
+      style_class: 'muta-console-log',
+      x_expand: true,
+    });
+    logLabel.clutter_text.line_wrap = true;
+    this._bodyBox.add_child(logLabel);
+
+    const inputRow = new St.BoxLayout({ style_class: 'muta-tabs' });
+    const entry = new St.Entry({
+      hint_text: 'Enter shell command...',
+      style_class: 'muta-entry',
+      x_expand: true,
+    });
+    const runCmd = () => {
+      const cmd = entry.get_text().trim();
+      if (!cmd) return;
+      entry.set_text('');
+      this._consoleLog += `$ ${cmd}\n`;
+      this.render();
+      this._daemon
+        .consoleExec('default', cmd)
+        .then((res) => {
+          if (res.stdout) this._consoleLog += `${res.stdout}\n`;
+          if (res.stderr) this._consoleLog += `[stderr] ${res.stderr}\n`;
+          this._consoleLog += `[exit=${res.exitCode} cwd=${res.cwd}]\n`;
+          this.render();
+        })
+        .catch((err) => {
+          this._consoleLog += `[error] ${err}\n`;
+          this.render();
+        });
+    };
+    entry.clutter_text.connect('activate', runCmd);
+    const runBtn = new St.Button({ label: 'Run', style_class: 'muta-btn muta-btn-active' });
+    runBtn.connect('clicked', runCmd);
+
+    inputRow.add_child(entry);
+    inputRow.add_child(runBtn);
+    this._bodyBox.add_child(inputRow);
+  }
+
+  private _renderChatTab(): void {
+    this._bodyBox.add_child(
+      new St.Label({ text: 'AI Agent Chat', style_class: 'muta-section-title' })
+    );
+
+    for (const msg of this._chatLog) {
+      const box = new St.BoxLayout({ vertical: true, style_class: 'muta-chat-msg' });
+      box.add_child(new St.Label({ text: msg.role.toUpperCase(), style_class: 'muta-chat-role' }));
+      const body = new St.Label({ text: msg.text });
+      body.clutter_text.line_wrap = true;
+      box.add_child(body);
+      this._bodyBox.add_child(box);
+    }
+
+    const inputRow = new St.BoxLayout({ style_class: 'muta-tabs' });
+    const entry = new St.Entry({
+      hint_text: 'Ask Muta agent...',
+      style_class: 'muta-entry',
+      x_expand: true,
+    });
+    const send = () => {
+      const text = entry.get_text().trim();
+      if (!text) return;
+      entry.set_text('');
+      this.appendChatMessage('user', text);
+      const aiIds = this._compositor
+        .getManagedWindows()
+        .filter((w) => w.owner !== 'OWNER_USER' || w.readable)
+        .map((w) => w.id);
+      this._compositor.emitUserChatSubmitted(text, aiIds);
+      this._daemon.submitChat(text, aiIds).catch(() => {});
+    };
+    entry.clutter_text.connect('activate', send);
+    const sendBtn = new St.Button({ label: 'Send', style_class: 'muta-btn muta-btn-active' });
+    sendBtn.connect('clicked', send);
+    inputRow.add_child(entry);
+    inputRow.add_child(sendBtn);
+    this._bodyBox.add_child(inputRow);
+  }
+
+  private _refreshPolicy(): void {
+    this._daemon
+      .getPolicy()
+      .then((pol) => this.setPolicy(pol))
+      .catch(() => {
+        this._policy = null;
+        this._updateHeaderLabels();
+      });
+  }
+}
