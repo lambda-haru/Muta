@@ -1,0 +1,26 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+dist/
+build/
+
+# Node / TypeScript (Layer 2)
+node_modules/
+shell-extension/dist/
+
+# Meson / Mutter build artifacts
+builddir/
+mutter/builddir/
+*.o
+*.so
+*.so.*
+*.typelib
+
+# Local runtime / logs
+.muta-local/
+*.log
