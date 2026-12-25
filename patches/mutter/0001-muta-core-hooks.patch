@@ -81,7 +81,7 @@ index 75b8807..2a7e12c 100644
    guint has_focus : 1;
  
 diff --git a/src/core/window.c b/src/core/window.c
-index 545b874..a38896b 100644
+index 545b874..94de58b 100644
 --- a/src/core/window.c
 +++ b/src/core/window.c
 @@ -60,6 +60,7 @@
@@ -149,7 +149,68 @@ index 545b874..a38896b 100644
  }
  
  void
-@@ -7983,6 +8004,110 @@ meta_window_get_client_type (MetaWindow *window)
+@@ -7734,6 +7755,60 @@ meta_window_handle_ungrabbed_event (MetaWindow         *window,
+       else
+         meta_topic (META_DEBUG_FOCUS,
+                     "Not raising window on click due to don't-raise-on-click option");
++
++      /* For OWNER_AI windows, client-area input from seat0 is blocked; allow
++       * direct compositor-level move, edge resize, and WM menu without ever
++       * delivering the click to the client application.
++       */
++      if (window->ai_owner == META_AI_OWNER_AI)
++        {
++          if (button == CLUTTER_BUTTON_PRIMARY)
++            {
++              MtkRectangle frame_rect;
++              const int edge = 10;
++              MetaGrabOp resize_op = META_GRAB_OP_WINDOW_BASE;
++
++              meta_window_get_frame_rect (window, &frame_rect);
++
++              if (window->has_resize_func)
++                {
++                  if (x <= frame_rect.x + edge)
++                    resize_op |= META_GRAB_OP_WINDOW_DIR_WEST;
++                  else if (x >= frame_rect.x + frame_rect.width - edge)
++                    resize_op |= META_GRAB_OP_WINDOW_DIR_EAST;
++
++                  if (y <= frame_rect.y + edge)
++                    resize_op |= META_GRAB_OP_WINDOW_DIR_NORTH;
++                  else if (y >= frame_rect.y + frame_rect.height - edge)
++                    resize_op |= META_GRAB_OP_WINDOW_DIR_SOUTH;
++
++                  if (resize_op != META_GRAB_OP_WINDOW_BASE)
++                    {
++                      if (meta_window_begin_grab_op (window,
++                                                     resize_op,
++                                                     sprite,
++                                                     time_ms,
++                                                     NULL))
++                        return CLUTTER_EVENT_STOP;
++                    }
++                }
++
++              if (window->has_move_func &&
++                  meta_window_begin_grab_op (window,
++                                             META_GRAB_OP_MOVING,
++                                             sprite,
++                                             time_ms,
++                                             NULL))
++                return CLUTTER_EVENT_STOP;
++            }
++          else if (button == CLUTTER_BUTTON_SECONDARY)
++            {
++              meta_window_show_menu (window,
++                                     META_WINDOW_MENU_WM,
++                                     (int) x, (int) y);
++              return CLUTTER_EVENT_STOP;
++            }
++        }
+     }
+   else if (is_window_grab && (int) button == meta_prefs_get_mouse_button_resize ())
+     {
+@@ -7983,6 +8058,110 @@ meta_window_get_client_type (MetaWindow *window)
    return window->client_type;
  }
  
