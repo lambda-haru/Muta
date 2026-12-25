@@ -742,7 +742,7 @@ index 99a0b5b..0a399f1 100644
 +                                            uint32_t             keycode,
 +                                            gboolean             pressed);
 diff --git a/src/wayland/meta-wayland-pointer.c b/src/wayland/meta-wayland-pointer.c
-index 8f7b916..93a1b91 100644
+index 8f7b916..bf87ea1 100644
 --- a/src/wayland/meta-wayland-pointer.c
 +++ b/src/wayland/meta-wayland-pointer.c
 @@ -115,6 +115,7 @@ struct _MetaWaylandPointer
@@ -753,7 +753,7 @@ index 8f7b916..93a1b91 100644
    guint32 grab_time;
    float grab_x, grab_y;
    float last_rel_x, last_rel_y;
-@@ -1497,7 +1498,16 @@ meta_wayland_pointer_can_warp (MetaWaylandPointer *pointer,
+@@ -1497,7 +1498,25 @@ meta_wayland_pointer_can_warp (MetaWaylandPointer *pointer,
  gboolean
  meta_wayland_pointer_can_popup (MetaWaylandPointer *pointer, uint32_t serial)
  {
@@ -768,19 +768,31 @@ index 8f7b916..93a1b91 100644
 +{
 +  if (pointer)
 +    pointer->ai_grab_serial = serial;
++}
++
++gboolean
++meta_wayland_pointer_is_ai_grab_serial (MetaWaylandPointer *pointer,
++                                        uint32_t            serial)
++{
++  return pointer != NULL &&
++         pointer->ai_grab_serial != 0 &&
++         pointer->ai_grab_serial == serial;
  }
  
  static void
 diff --git a/src/wayland/meta-wayland-pointer.h b/src/wayland/meta-wayland-pointer.h
-index 4cf9b6c..b369f96 100644
+index 4cf9b6c..7c9c926 100644
 --- a/src/wayland/meta-wayland-pointer.h
 +++ b/src/wayland/meta-wayland-pointer.h
-@@ -86,6 +86,9 @@ gboolean meta_wayland_pointer_can_warp (MetaWaylandPointer *pointer,
+@@ -86,6 +86,12 @@ gboolean meta_wayland_pointer_can_warp (MetaWaylandPointer *pointer,
  gboolean meta_wayland_pointer_can_popup (MetaWaylandPointer *pointer,
                                           uint32_t            serial);
  
 +void meta_wayland_pointer_set_ai_grab_serial (MetaWaylandPointer *pointer,
 +                                              uint32_t            serial);
++
++gboolean meta_wayland_pointer_is_ai_grab_serial (MetaWaylandPointer *pointer,
++                                                 uint32_t            serial);
 +
  MetaWaylandPointerClient * meta_wayland_pointer_get_pointer_client (MetaWaylandPointer *pointer,
                                                                      struct wl_client   *client);
@@ -923,7 +935,7 @@ index 458614c..cead656 100644
 +                                                 const char            *utf8_text,
 +                                                 GError               **error);
 diff --git a/src/wayland/meta-wayland-xdg-shell.c b/src/wayland/meta-wayland-xdg-shell.c
-index d91b08a..264159d 100644
+index d91b08a..2fd4381 100644
 --- a/src/wayland/meta-wayland-xdg-shell.c
 +++ b/src/wayland/meta-wayland-xdg-shell.c
 @@ -21,6 +21,7 @@
@@ -934,7 +946,7 @@ index d91b08a..264159d 100644
  #include "wayland/meta-wayland-xdg-shell.h"
  
  #include "backends/meta-logical-monitor-private.h"
-@@ -1361,12 +1362,17 @@ finish_popup_setup (MetaWaylandXdgPopup *xdg_popup)
+@@ -1361,50 +1362,70 @@ finish_popup_setup (MetaWaylandXdgPopup *xdg_popup)
    meta_wayland_shell_surface_set_window (shell_surface, window);
  
    parent_window = meta_wayland_surface_get_window (parent_surface);
@@ -948,25 +960,103 @@ index d91b08a..264159d 100644
    meta_wayland_xdg_popup_place (xdg_popup, &placement_rule);
  
 -  if (seat)
-+  if (seat &&
-+      (!parent_window || meta_window_get_ai_owner (parent_window) != META_AI_OWNER_AI))
-     {
-       MetaWaylandPopupSurface *popup_surface;
-       MetaWaylandPopup *popup;
-@@ -1394,6 +1400,12 @@ finish_popup_setup (MetaWaylandXdgPopup *xdg_popup)
+-    {
+-      MetaWaylandPopupSurface *popup_surface;
+-      MetaWaylandPopup *popup;
+-
+-      meta_window_focus (window, meta_display_get_current_time (display));
+-      popup_surface = META_WAYLAND_POPUP_SURFACE (surface->role);
+-
+-      if (!xdg_shell_client->popup_grab)
+-        {
+-          xdg_shell_client->popup_grab =
+-            meta_wayland_popup_grab_create (seat, popup_surface);
+-        }
+-
+-      popup = meta_wayland_popup_create (popup_surface,
+-                                         xdg_shell_client->popup_grab);
+-
+-      if (popup == NULL)
+-        {
+-          if (xdg_popup->resource)
+-            xdg_popup_send_popup_done (xdg_popup->resource);
+-
+-          meta_wayland_shell_surface_destroy_window (shell_surface);
+-          return;
+-        }
+-
+-      xdg_popup->popup = popup;
+-    }
+-  else
+-    {
+-      /* The keyboard focus semantics for non-grabbing xdg_wm_base popups
+-       * is pretty undefined. Same applies for subsurfaces, but in practice,
+-       * subsurfaces never receive keyboard focus, so it makes sense to
+-       * do the same for non-grabbing popups.
+-       *
+-       * See https://bugzilla.gnome.org/show_bug.cgi?id=771694#c24
+-       */
+-      window->input = FALSE;
+-    }
++  {
++    gboolean is_ai_popup =
++      (seat && seat != seat->compositor->seat) ||
++      (seat && seat->pointer &&
++       meta_wayland_pointer_is_ai_grab_serial (seat->pointer, serial)) ||
++      (parent_window && meta_window_get_ai_owner (parent_window) == META_AI_OWNER_AI);
++
++    if (seat && !is_ai_popup)
++      {
++        MetaWaylandPopupSurface *popup_surface;
++        MetaWaylandPopup *popup;
++
++        meta_window_focus (window, meta_display_get_current_time (display));
++        popup_surface = META_WAYLAND_POPUP_SURFACE (surface->role);
++
++        if (!xdg_shell_client->popup_grab)
++          {
++            xdg_shell_client->popup_grab =
++              meta_wayland_popup_grab_create (seat, popup_surface);
++          }
++
++        popup = meta_wayland_popup_create (popup_surface,
++                                           xdg_shell_client->popup_grab);
++
++        if (popup == NULL)
++          {
++            if (xdg_popup->resource)
++              xdg_popup_send_popup_done (xdg_popup->resource);
++
++            meta_wayland_shell_surface_destroy_window (shell_surface);
++            return;
++          }
++
++        xdg_popup->popup = popup;
++      }
++    else if (is_ai_popup)
++      {
++        /* Keep input enabled for seat1 on AI-opened popup menus (both OWNER_AI
++         * and OWNER_SHARED) without attaching a broken grab on seat1 (input==NULL)
++         * or hijacking seat0's human input grab.
++         */
++        window->input = TRUE;
++      }
++    else
++      {
++        /* The keyboard focus semantics for non-grabbing xdg_wm_base popups
++         * is pretty undefined. Same applies for subsurfaces, but in practice,
++         * subsurfaces never receive keyboard focus, so it makes sense to
++         * do the same for non-grabbing popups.
++         *
++         * See https://bugzilla.gnome.org/show_bug.cgi?id=771694#c24
++         */
++        window->input = FALSE;
++      }
++  }
+ }
  
-       xdg_popup->popup = popup;
-     }
-+  else if (parent_window &&
-+           meta_window_get_ai_owner (parent_window) == META_AI_OWNER_AI)
-+    {
-+      /* Keep input enabled for seat1 on OWNER_AI popup menus without grabbing seat0 */
-+      window->input = TRUE;
-+    }
-   else
-     {
-       /* The keyboard focus semantics for non-grabbing xdg_wm_base popups
-@@ -1817,6 +1829,23 @@ meta_wayland_xdg_surface_get_window_geometry (MetaWaylandXdgSurface *xdg_surface
+ static void
+@@ -1817,6 +1838,29 @@ meta_wayland_xdg_surface_get_window_geometry (MetaWaylandXdgSurface *xdg_surface
    return priv->geometry;
  }
  
@@ -974,6 +1064,7 @@ index d91b08a..264159d 100644
 +meta_wayland_xdg_popup_ai_dismiss (MetaWaylandSurface *surface)
 +{
 +  MetaWaylandXdgPopup *xdg_popup;
++  gboolean dismissed = FALSE;
 +
 +  if (!surface || !surface->role || !META_IS_WAYLAND_XDG_POPUP (surface->role))
 +    return FALSE;
@@ -982,9 +1073,14 @@ index d91b08a..264159d 100644
 +  if (xdg_popup->resource)
 +    {
 +      xdg_popup_send_popup_done (xdg_popup->resource);
-+      return TRUE;
++      dismissed = TRUE;
 +    }
-+  return FALSE;
++  if (xdg_popup->popup)
++    {
++      meta_wayland_popup_dismiss (xdg_popup->popup);
++      dismissed = TRUE;
++    }
++  return dismissed;
 +}
 +
  static gboolean

@@ -1251,6 +1251,7 @@ meta_ai_seat_manager_filter_user_event (MetaAiSeatManager  *manager,
         case CLUTTER_TOUCH_BEGIN:
           if (!meta_window_is_ai_paused_by_user (window))
             {
+              dismiss_ai_popups_for_window (manager, window);
               if (manager->ai_seat)
                 meta_ai_wayland_seat_release_all (manager->ai_seat);
               meta_window_set_ai_state_internal (window,
@@ -1275,17 +1276,20 @@ meta_ai_seat_manager_inherit_transient_owner (MetaAiSeatManager *manager,
                                               MetaWindow        *child,
                                               MetaWindow        *parent)
 {
+  MetaAiOwner parent_owner;
+
   if (!manager || !child || !parent)
     return;
 
-  if (meta_window_get_ai_owner (parent) == META_AI_OWNER_AI &&
+  parent_owner = meta_window_get_ai_owner (parent);
+  if ((parent_owner == META_AI_OWNER_AI || parent_owner == META_AI_OWNER_SHARED) &&
       meta_window_get_ai_owner (child) == META_AI_OWNER_USER)
     {
       meta_window_set_ai_state_internal (child,
-                                         META_AI_OWNER_AI,
+                                         parent_owner,
                                          meta_window_get_ai_readable (child),
-                                         FALSE,
-                                         meta_window_get_ai_shared_mode (child));
+                                         meta_window_is_ai_paused_by_user (parent),
+                                         meta_window_get_ai_shared_mode (parent));
     }
 }
 

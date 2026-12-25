@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import time
 from typing import Any, Literal
 
 from mcp.server.mcpserver import MCPServer
@@ -210,11 +211,14 @@ def desktop_pointer_action(
         _bridge.inject_pointer_move(window_id, x, y)
         if action == "click":
             _bridge.inject_pointer_button(window_id, button, True)
+            time.sleep(0.03)
             _bridge.inject_pointer_button(window_id, button, False)
         elif action == "double_click":
             for _ in range(2):
                 _bridge.inject_pointer_button(window_id, button, True)
+                time.sleep(0.02)
                 _bridge.inject_pointer_button(window_id, button, False)
+                time.sleep(0.04)
         elif action == "drag":
             if to_x is None or to_y is None:
                 raise MutaBridgeError("ERR_INVALID_ARGUMENT", "drag requires to_x and to_y")

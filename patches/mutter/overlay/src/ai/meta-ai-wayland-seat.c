@@ -223,8 +223,28 @@ ensure_pointer_focus (MetaAiWaylandSeat  *ai_seat,
   if (ai_seat->pointer_focus && ai_seat->pointer_focus->resource)
     {
       struct wl_client *old_client = wl_resource_get_client (ai_seat->pointer_focus->resource);
-      struct wl_list *old_list = resolve_pointer_resources (ai_seat, old_client);
-      if (old_list)
+      gboolean using_seat0 = TRUE;
+      struct wl_list *old_list = NULL;
+
+      if (ai_seat->base.pointer)
+        {
+          MetaWaylandPointerClient *pc =
+            meta_wayland_pointer_get_pointer_client (ai_seat->base.pointer, old_client);
+          if (pc && !wl_list_empty (&pc->pointer_resources))
+            {
+              old_list = &pc->pointer_resources;
+              using_seat0 = FALSE;
+            }
+        }
+      if (!old_list)
+        old_list = resolve_pointer_resources (ai_seat, old_client);
+
+      /* Never send a bogus seat0 leave while seat0 itself focuses this surface */
+      if (old_list &&
+          (!using_seat0 ||
+           !ai_seat->compositor->seat ||
+           !ai_seat->compositor->seat->pointer ||
+           meta_wayland_pointer_get_focus_surface (ai_seat->compositor->seat->pointer) != ai_seat->pointer_focus))
         {
           uint32_t serial = wl_display_next_serial (display);
           struct wl_resource *res;
@@ -288,7 +308,11 @@ ensure_keyboard_focus (MetaAiWaylandSeat  *ai_seat,
     {
       struct wl_client *old_client = wl_resource_get_client (ai_seat->keyboard_focus->resource);
       MetaWaylandKeyboard *old_kb = resolve_keyboard_for_client (ai_seat, old_client);
-      if (old_kb)
+      gboolean is_seat0_kb =
+        (ai_seat->compositor->seat && old_kb == ai_seat->compositor->seat->keyboard);
+      if (old_kb &&
+          (!is_seat0_kb ||
+           meta_wayland_keyboard_get_focus_surface (old_kb) != ai_seat->keyboard_focus))
         {
           uint32_t serial = wl_display_next_serial (display);
           meta_wayland_keyboard_ai_send_leave (old_kb, ai_seat->keyboard_focus, serial);
