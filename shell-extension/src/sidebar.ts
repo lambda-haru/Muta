@@ -5,6 +5,7 @@ import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 
 import type { CompositorDbusService } from './compositorDbus.js';
 import type { DaemonClient } from './daemonClient.js';
+import { renderMarkdownWidget } from './markdown.js';
 import type {
   AiOwner,
   ApprovalRequest,
@@ -986,9 +987,14 @@ export class MutaSidebar {
         bubble.add_child(metaRow);
       }
 
-      const body = new St.Label({ text: msg.text, style_class: 'muta-chat-text' });
-      body.clutter_text.line_wrap = true;
-      bubble.add_child(body);
+      if (isUser || isSystem) {
+        const body = new St.Label({ text: msg.text, style_class: 'muta-chat-text' });
+        body.clutter_text.line_wrap = true;
+        body.clutter_text.ellipsize = 0;
+        bubble.add_child(body);
+      } else {
+        bubble.add_child(renderMarkdownWidget(msg.text));
+      }
 
       row.set_child(bubble);
       this._bodyBox.add_child(row);
