@@ -139,6 +139,15 @@ DAEMON_INTROSPECTION_XML = f"""
       <arg type='s' name='driver_name' direction='out'/>
       <arg type='as' name='available' direction='out'/>
     </method>
+    <method name='ListAgentModels'>
+      <arg type='b' name='refresh' direction='in'/>
+      <arg type='s' name='info_json' direction='out'/>
+    </method>
+    <method name='SetAgentModel'>
+      <arg type='s' name='model_id' direction='in'/>
+      <arg type='b' name='ok' direction='out'/>
+    </method>
+    <method name='StopChat'/>
     <method name='ResetChatSession'/>
     <method name='RequestApproval'>
       <arg type='s' name='category' direction='in'/>
@@ -242,6 +251,82 @@ class MutaDaemonService:
         self._approval_lock = threading.Lock()
 
         self.policy.add_listener(self._emit_policy_changed)
+        # Wire native Muta tool executor for direct API drivers (e.g. gemini-api)
+        gemini_drv = self.agents._drivers.get("gemini-api")
+        if hasattr(gemini_drv, "set_tool_executor"):
+            gemini_drv.set_tool_executor(self._execute_agent_tool)
+
+    def _execute_agent_tool(self, name: str, args: dict[str, Any]) -> Any:
+        """Direct in-process tool execution for API-based drivers (e.g. GeminiApiDriver)."""
+        if name == "desktop_list_windows":
+            return self.compositor.list_windows() if self.compositor.is_available() else self.a11y.list_atspi_windows()
+        if name == "desktop_get_a11y_tree":
+            wid = int(args["window_id"])
+            win_meta = self.compositor.get_window_by_id(wid) if self.compositor.is_available() else None
+            if self.compositor.is_available() and win_meta is None:
+                return {"error": "ERR_PERMISSION_DENIED: window not readable"}
+            _, tree_json, _ = self.a11y.get_snapshot(
+                wid,
+                pid=int(win_meta["pid"]) if win_meta and win_meta.get("pid") else None,
+                title=str(win_meta["title"]) if win_meta and win_meta.get("title") else None,
+                app_id=str(win_meta["app_id"]) if win_meta and win_meta.get("app_id") else None,
+            )
+            return json.loads(tree_json)
+        if name == "desktop_click_ref":
+            wid = int(args["window_id"])
+            sid = str(args["snapshot_id"])
+            ref = str(args["ref"])
+            if self.compositor.is_available():
+                win_meta = self.compositor.get_window_by_id(wid)
+                if not win_meta or win_meta.get("owner") == "OWNER_USER":
+                    return {"error": "ERR_PERMISSION_DENIED"}
+                if win_meta.get("owner") == "OWNER_SHARED" and win_meta.get("paused"):
+                    return {"error": "ERR_PAUSED_BY_USER"}
+            handled = self.a11y.invoke_action(wid, sid, ref, "click", "")
+            if handled:
+                return {"handled": True, "method": "atspi"}
+            x, y, w, h = self.a11y.get_ref_bounds(wid, sid, ref)
+            cx, cy = x + w / 2.0, y + h / 2.0
+            self.compositor._call("InjectPointerMove", GLib.Variant("(tdd)", (wid, cx, cy)))
+            self.compositor._call("InjectPointerButton", GLib.Variant("(tub)", (wid, 1, True)))
+            self.compositor._call("InjectPointerButton", GLib.Variant("(tub)", (wid, 1, False)))
+            return {"handled": True, "method": "seat1_pointer_fallback", "x": cx, "y": cy}
+        if name == "desktop_pointer_action":
+            wid = int(args["window_id"])
+            act = str(args.get("action", "click"))
+            x, y = float(args["x"]), float(args["y"])
+            self.compositor._call("InjectPointerMove", GLib.Variant("(tdd)", (wid, x, y)))
+            if act == "click":
+                self.compositor._call("InjectPointerButton", GLib.Variant("(tub)", (wid, 1, True)))
+                self.compositor._call("InjectPointerButton", GLib.Variant("(tub)", (wid, 1, False)))
+            elif act == "double_click":
+                for _ in range(2):
+                    self.compositor._call("InjectPointerButton", GLib.Variant("(tub)", (wid, 1, True)))
+                    self.compositor._call("InjectPointerButton", GLib.Variant("(tub)", (wid, 1, False)))
+            return {"ok": True}
+        if name == "desktop_type_text":
+            wid = int(args["window_id"])
+            self.compositor._call("CommitText", GLib.Variant("(ts)", (wid, str(args["text"]))))
+            return {"ok": True}
+        if name == "desktop_key_event":
+            wid = int(args["window_id"])
+            key_map = {
+                "return": 0xFF0D, "enter": 0xFF0D, "tab": 0xFF09, "escape": 0xFF1B,
+                "backspace": 0xFF08, "space": 0x0020, "control_l": 0xFFE3, "shift_l": 0xFFE1, "alt_l": 0xFFE9,
+            }
+            kvs = [
+                int(k) if isinstance(k, int) else key_map.get(str(k).lower(), ord(str(k)[0]) if str(k) else 0)
+                for k in args.get("keys", [])
+            ]
+            for kv in kvs:
+                self.compositor._call("InjectKeyEvent", GLib.Variant("(tub)", (wid, kv, True)))
+            for kv in reversed(kvs):
+                self.compositor._call("InjectKeyEvent", GLib.Variant("(tub)", (wid, kv, False)))
+            return {"ok": True}
+        if name == "console_exec":
+            res = self.console.exec("default", str(args["command"]))
+            return {"exit_code": res.exit_code, "stdout": res.stdout, "stderr": res.stderr, "cwd": res.cwd}
+        return {"error": f"Unknown tool: {name}"}
 
     def _on_prepare_for_sleep(self, going_to_sleep: bool) -> None:
         if going_to_sleep:
@@ -386,6 +471,7 @@ class MutaDaemonService:
             "RequestApproval",
             "GetA11ySnapshot",
             "CaptureWindowPng",
+            "ListAgentModels",
         }
         if method_name in blocking_methods:
             threading.Thread(
@@ -542,6 +628,25 @@ class MutaDaemonService:
 
         if method == "GetAgentDriver":
             return GLib.Variant("(sas)", (self.agents.active_name, self.agents.list_drivers()))
+
+        if method == "ListAgentModels":
+            refresh = bool(args[0])
+            drv = self.agents.active()
+            payload = {
+                "driver": self.agents.active_name,
+                "current_model": drv.get_model(),
+                "models": drv.list_models(refresh=refresh),
+                "drivers": self.agents.driver_metadata(),
+            }
+            return GLib.Variant("(s)", (json.dumps(payload, ensure_ascii=False),))
+
+        if method == "SetAgentModel":
+            self.agents.active().set_model(str(args[0]))
+            return GLib.Variant("(b)", (True,))
+
+        if method == "StopChat":
+            self.agents.active().stop()
+            return None
 
         if method == "ResetChatSession":
             self.agents.active().reset_session()

@@ -93,6 +93,58 @@ def test_mcp_to_daemon_over_real_dbus(tmp_path: Path) -> None:
         )
         sid, _, _ = daemon.a11y.build_snapshot_from_nodes(999, root)
         assert bridge.get_a11y_ref_bounds(999, sid, "e2") == [20, 40, 80, 30]
+
+        # 9. Agent driver & model listing/selection over D-Bus
+        from muta_daemon.agent_driver import AgyCliDriver
+
+        parsed = AgyCliDriver.parse_models_output(
+            "\r⠋ Fetching available models...\rgemini-4-neon-high            Gemini Neon (High)\n"
+            "claude-sonnet-5-5-medium      Claude Sonnet 5.5 (Medium)\n"
+        )
+        assert parsed[0]["id"] == ""
+        assert any(m["id"] == "gemini-4-neon-high" and m["label"] == "Gemini Neon (High)" for m in parsed)
+        assert any(m["id"] == "claude-sonnet-5-5-medium" for m in parsed)
+
+        conn = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        conn.call_sync(
+            DAEMON_BUS_NAME,
+            "/org/muta/AiDesktop/Daemon",
+            DAEMON_BUS_NAME,
+            "SetAgentDriver",
+            GLib.Variant("(s)", ("gemini-api",)),
+            None,
+            Gio.DBusCallFlags.NONE,
+            5000,
+            None,
+        )
+        (models_raw,) = conn.call_sync(
+            DAEMON_BUS_NAME,
+            "/org/muta/AiDesktop/Daemon",
+            DAEMON_BUS_NAME,
+            "ListAgentModels",
+            GLib.Variant("(b)", (False,)),
+            None,
+            Gio.DBusCallFlags.NONE,
+            5000,
+            None,
+        ).unpack()
+        models_info = json.loads(models_raw)
+        assert models_info["driver"] == "gemini-api"
+        assert any(m["id"] == "gemini-2.5-pro" for m in models_info["models"])
+        assert {d["name"] for d in models_info["drivers"]} >= {"agy", "codex", "claude", "gemini-cli", "gemini-api", "mock"}
+
+        conn.call_sync(
+            DAEMON_BUS_NAME,
+            "/org/muta/AiDesktop/Daemon",
+            DAEMON_BUS_NAME,
+            "SetAgentModel",
+            GLib.Variant("(s)", ("gemini-2.5-pro",)),
+            None,
+            Gio.DBusCallFlags.NONE,
+            5000,
+            None,
+        )
+        assert daemon.agents.active().get_model() == "gemini-2.5-pro"
     finally:
         daemon.stop()
         GLib.idle_add(loop.quit)

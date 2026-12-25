@@ -34,7 +34,10 @@ export class MutaSidebar {
   private _bodyBox: any = null;
   private _footerBox: any = null;
   private _chatEntry: any = null;
-  private _chatContextLabel: any = null;
+  private _chatContextBox: any = null;
+  private _chatPickerBox: any = null;
+  private _chatModelBtn: any = null;
+  private _chatSendBtn: any = null;
   private _approvalBox: any = null;
   private _tabButtons = new Map<SidebarTab, any>();
 
@@ -45,8 +48,18 @@ export class MutaSidebar {
   private _width = 380;
 
   private _policy: PolicyConfig | null = null;
-  private _activeDriver = 'mock';
-  private _availableDrivers: string[] = ['agy', 'mock'];
+  private _activeDriver = 'agy';
+  private _availableDrivers: string[] = ['agy', 'codex', 'claude', 'gemini-cli', 'gemini-api', 'mock'];
+  private _activeModel = '';
+  private _availableModels: Array<{ id: string; label: string }> = [{ id: '', label: 'Auto (Default)' }];
+  private _driverInfos: Array<{ name: string; label: string; available: boolean; hint: string; model: string }> = [];
+  private _pickerOpen = false;
+  private _modelsLoading = false;
+  private _isThinking = false;
+  private _thinkingText = 'Thinking';
+  private _thinkingDotCount = 1;
+  private _thinkingTimerId = 0;
+  private _thinkingLabel: any = null;
   private _approvals: ApprovalRequest[] = [];
   private _chatLog: ChatMessage[] = [];
   private _consoleLog = '';
@@ -189,6 +202,7 @@ export class MutaSidebar {
 
   disable(): void {
     this._cancelAutoHide();
+    this._stopThinkingTimer();
     if (this._overviewShowingId) {
       Main.overview.disconnect(this._overviewShowingId);
       this._overviewShowingId = 0;
@@ -350,7 +364,54 @@ export class MutaSidebar {
     });
   }
 
+  private _stopThinkingTimer(): void {
+    if (this._thinkingTimerId) {
+      GLib.source_remove(this._thinkingTimerId);
+      this._thinkingTimerId = 0;
+    }
+    this._thinkingLabel = null;
+  }
+
+  private _startThinking(labelText: string): void {
+    this._stopThinkingTimer();
+    this._isThinking = true;
+    this._thinkingText = labelText.replace(/\.+$/, '').trim() || 'Thinking';
+    this._thinkingDotCount = 1;
+    this._updateChatComposerControls();
+    if (this._activeTab === 'chat') {
+      this.render();
+    }
+    this._thinkingTimerId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 420, () => {
+      if (!this._isThinking) {
+        this._thinkingTimerId = 0;
+        return GLib.SOURCE_REMOVE;
+      }
+      this._thinkingDotCount = (this._thinkingDotCount % 3) + 1;
+      try {
+        if (this._thinkingLabel && !this._thinkingLabel.is_destroyed?.()) {
+          this._thinkingLabel.text = `${this._thinkingText}${'.'.repeat(this._thinkingDotCount)}`;
+        }
+      } catch {
+        // Actor replaced during render
+      }
+      return GLib.SOURCE_CONTINUE;
+    });
+  }
+
+  private _stopThinking(): void {
+    this._isThinking = false;
+    this._stopThinkingTimer();
+    this._updateChatComposerControls();
+  }
+
   appendChatMessage(role: string, text: string, meta: Record<string, string> = {}): void {
+    if (role === 'system' && meta.status === 'running') {
+      this._startThinking(text);
+      return;
+    }
+    if (role !== 'user') {
+      this._stopThinking();
+    }
     const now = new Date();
     const hh = String(now.getHours()).padStart(2, '0');
     const mm = String(now.getMinutes()).padStart(2, '0');
@@ -383,48 +444,324 @@ export class MutaSidebar {
     }
   }
 
+  private _sendChatPrompt(rawText: string): void {
+    const text = rawText.trim();
+    if (!text) return;
+    if (this._chatEntry) {
+      this._chatEntry.set_text('');
+    }
+    this._pickerOpen = false;
+    this._renderModelPicker();
+    this.appendChatMessage('user', text);
+    const aiIds = this._compositor
+      .getManagedWindows()
+      .filter((w) => w.owner !== 'OWNER_USER' || w.readable)
+      .map((w) => w.id);
+    this._daemon.submitChat(text, aiIds).catch((err) => {
+      this._stopThinking();
+      this.appendChatMessage('system', `Failed to send: ${err}`, { status: 'error' });
+    });
+  }
+
+  private _currentModelLabel(): string {
+    const found = this._availableModels.find((m) => m.id === this._activeModel);
+    const modelName = found ? found.label : this._activeModel || 'Auto';
+    const shortModel = modelName.length > 22 ? `${modelName.slice(0, 21)}…` : modelName;
+    return `✦ ${shortModel} · ${this._activeDriver} ${this._pickerOpen ? '▴' : '▾'}`;
+  }
+
+  private _updateChatComposerControls(): void {
+    if (this._chatModelBtn && !this._chatModelBtn.is_destroyed?.()) {
+      this._chatModelBtn.label = this._currentModelLabel();
+    }
+    if (this._chatSendBtn && !this._chatSendBtn.is_destroyed?.()) {
+      this._chatSendBtn.label = this._isThinking ? '■' : '↑';
+      this._chatSendBtn.style_class = this._isThinking
+        ? 'muta-chat-send muta-chat-send-stop'
+        : 'muta-chat-send';
+    }
+  }
+
+  private _renderChatContextChips(): void {
+    if (!this._chatContextBox || this._chatContextBox.is_destroyed?.()) return;
+    this._chatContextBox.destroy_all_children();
+
+    const visibleWins = this._compositor
+      .getManagedWindows()
+      .filter((w) => w.owner !== 'OWNER_USER' || w.readable);
+
+    if (visibleWins.length === 0) {
+      this._chatContextBox.add_child(
+        new St.Label({
+          text: 'AI ウィンドウ未割当（Windows タブで AI / Shared を選択）',
+          style_class: 'muta-chat-context-muted',
+        })
+      );
+      return;
+    }
+
+    const shown = visibleWins.slice(0, 3);
+    for (const w of shown) {
+      const dotCls =
+        w.owner === 'OWNER_AI'
+          ? 'muta-chip-dot-ai'
+          : w.owner === 'OWNER_SHARED'
+            ? 'muta-chip-dot-shared'
+            : 'muta-chip-dot-read';
+      const chip = new St.BoxLayout({ style_class: 'muta-context-chip' });
+      chip.add_child(new St.Label({ text: '●', style_class: dotCls }));
+      const shortTitle = w.title.length > 16 ? `${w.title.slice(0, 15)}…` : w.title;
+      chip.add_child(new St.Label({ text: shortTitle, style_class: 'muta-context-chip-label' }));
+      this._chatContextBox.add_child(chip);
+    }
+    if (visibleWins.length > shown.length) {
+      this._chatContextBox.add_child(
+        new St.Label({
+          text: `+${visibleWins.length - shown.length}`,
+          style_class: 'muta-chat-context-muted',
+        })
+      );
+    }
+  }
+
+  private _loadAgentModels(refresh = false): void {
+    this._modelsLoading = true;
+    this._renderModelPicker();
+    this._daemon
+      .listAgentModels(refresh)
+      .then((info) => {
+        this._activeDriver = info.driver || this._activeDriver;
+        this._activeModel = info.current_model ?? '';
+        if (Array.isArray(info.models) && info.models.length > 0) {
+          this._availableModels = info.models;
+        }
+        if (Array.isArray(info.drivers) && info.drivers.length > 0) {
+          this._driverInfos = info.drivers;
+          this._availableDrivers = info.drivers.map((d) => d.name);
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        this._modelsLoading = false;
+        this._updateChatComposerControls();
+        this._renderModelPicker();
+      });
+  }
+
+  private _renderModelPicker(): void {
+    if (!this._chatPickerBox || this._chatPickerBox.is_destroyed?.()) return;
+    this._chatPickerBox.visible = this._pickerOpen;
+    this._chatPickerBox.destroy_all_children();
+    if (!this._pickerOpen) return;
+
+    // 1. Header + Refresh
+    const top = new St.BoxLayout({ style_class: 'muta-picker-header', x_expand: true });
+    top.add_child(new St.Label({ text: 'System & Model', style_class: 'muta-picker-title', x_expand: true }));
+    const refreshBtn = new St.Button({
+      label: this._modelsLoading ? '…' : '↻',
+      style_class: 'muta-picker-icon-btn',
+    });
+    refreshBtn.connect('clicked', () => this._loadAgentModels(true));
+    const closeBtn = new St.Button({ label: '×', style_class: 'muta-picker-icon-btn' });
+    closeBtn.connect('clicked', () => {
+      this._pickerOpen = false;
+      this._updateChatComposerControls();
+      this._renderModelPicker();
+    });
+    top.add_child(refreshBtn);
+    top.add_child(closeBtn);
+    this._chatPickerBox.add_child(top);
+
+    // 2. Backend/System selector row (2 compact rows so all 6 drivers fit cleanly)
+    const drivers =
+      this._driverInfos.length > 0
+        ? this._driverInfos
+        : this._availableDrivers.map((name) => ({
+            name,
+            label: name,
+            available: name === 'agy' || name === 'mock',
+            hint: '',
+            model: '',
+          }));
+
+    const drvGrid = new St.BoxLayout({ vertical: true, style_class: 'muta-picker-drivers', x_expand: true });
+    for (let i = 0; i < drivers.length; i += 3) {
+      const row = new St.BoxLayout({ style_class: 'muta-tabs', x_expand: true });
+      for (const drv of drivers.slice(i, i + 3)) {
+        const isActive = drv.name === this._activeDriver;
+        const dot = drv.available ? '● ' : '○ ';
+        const btn = new St.Button({
+          label: `${dot}${drv.name}`,
+          style_class: isActive
+            ? 'muta-picker-drv muta-picker-drv-active'
+            : drv.available
+              ? 'muta-picker-drv'
+              : 'muta-picker-drv muta-picker-drv-unavail',
+          x_expand: true,
+        });
+        btn.connect('clicked', () => {
+          this._daemon
+            .setAgentDriver(drv.name)
+            .then(() => {
+              this._activeDriver = drv.name;
+              this._loadAgentModels(false);
+            })
+            .catch((e) => logError(e, 'Muta: setAgentDriver failed'));
+        });
+        row.add_child(btn);
+      }
+      drvGrid.add_child(row);
+    }
+    this._chatPickerBox.add_child(drvGrid);
+
+    const activeDrvInfo = drivers.find((d) => d.name === this._activeDriver);
+    if (activeDrvInfo && !activeDrvInfo.available && activeDrvInfo.hint) {
+      const hintLbl = new St.Label({
+        text: activeDrvInfo.hint,
+        style_class: 'muta-picker-hint',
+        x_expand: true,
+      });
+      hintLbl.clutter_text.line_wrap = true;
+      hintLbl.clutter_text.line_wrap_mode = 2;
+      hintLbl.clutter_text.ellipsize = 0;
+      this._chatPickerBox.add_child(hintLbl);
+    }
+
+    // 3. Scrollable Model List
+    const scroll = new St.ScrollView({
+      style_class: 'muta-picker-scroll',
+      x_expand: true,
+      overlay_scrollbars: true,
+    });
+    const listBox = new St.BoxLayout({ vertical: true, style_class: 'muta-picker-list', x_expand: true });
+    for (const m of this._availableModels) {
+      const selected = m.id === this._activeModel;
+      const itemBtn = new St.Button({
+        style_class: selected ? 'muta-picker-item muta-picker-item-active' : 'muta-picker-item',
+        x_expand: true,
+      });
+      const itemRow = new St.BoxLayout({ x_expand: true });
+      itemRow.add_child(
+        new St.Label({
+          text: m.label,
+          style_class: 'muta-picker-item-label',
+          x_expand: true,
+        })
+      );
+      if (selected) {
+        itemRow.add_child(new St.Label({ text: '✓', style_class: 'muta-picker-check' }));
+      }
+      itemBtn.set_child(itemRow);
+      itemBtn.connect('clicked', () => {
+        this._daemon
+          .setAgentModel(m.id)
+          .then(() => {
+            this._activeModel = m.id;
+            this._pickerOpen = false;
+            this._updateChatComposerControls();
+            this._renderModelPicker();
+          })
+          .catch((e) => logError(e, 'Muta: setAgentModel failed'));
+      });
+      listBox.add_child(itemBtn);
+    }
+    scroll.set_child(listBox);
+    this._chatPickerBox.add_child(scroll);
+  }
+
   private _buildChatFooter(): void {
     this._footerBox = new St.BoxLayout({
       vertical: true,
       style_class: 'muta-chat-composer',
       visible: false,
+      x_expand: true,
     });
 
-    this._chatContextLabel = new St.Label({
-      text: 'Context: 0 windows shared with AI',
-      style_class: 'muta-chat-context',
+    // Window context chips row
+    this._chatContextBox = new St.BoxLayout({
+      style_class: 'muta-chat-context-row',
+      x_expand: true,
     });
-    this._footerBox.add_child(this._chatContextLabel);
+    this._footerBox.add_child(this._chatContextBox);
 
-    const inputRow = new St.BoxLayout({ style_class: 'muta-tabs' });
+    // Inline collapsible System & Model picker drawer
+    this._chatPickerBox = new St.BoxLayout({
+      vertical: true,
+      style_class: 'muta-picker-panel',
+      visible: false,
+      x_expand: true,
+    });
+    this._footerBox.add_child(this._chatPickerBox);
+
+    // Unified rounded composer card
+    const card = new St.BoxLayout({
+      vertical: true,
+      style_class: 'muta-composer-card',
+      x_expand: true,
+    });
+
+    const inputRow = new St.BoxLayout({ style_class: 'muta-composer-input-row', x_expand: true });
     this._chatEntry = new St.Entry({
-      hint_text: 'Message Muta AI...',
+      hint_text: 'Muta AI に指示を送る...',
       style_class: 'muta-chat-entry',
       x_expand: true,
       can_focus: true,
     });
 
-    const send = () => {
-      const text = this._chatEntry.get_text().trim();
-      if (!text) return;
-      this._chatEntry.set_text('');
-      this.appendChatMessage('user', text);
-      const aiIds = this._compositor
-        .getManagedWindows()
-        .filter((w) => w.owner !== 'OWNER_USER' || w.readable)
-        .map((w) => w.id);
-      this._daemon.submitChat(text, aiIds).catch((err) => {
-        this.appendChatMessage('system', `Failed to send: ${err}`);
-      });
+    const onSubmitOrStop = () => {
+      if (this._isThinking) {
+        this._daemon.stopChat().catch(() => {});
+        this._stopThinking();
+        return;
+      }
+      this._sendChatPrompt(this._chatEntry.get_text());
     };
 
-    this._chatEntry.clutter_text.connect('activate', send);
-    const sendBtn = new St.Button({ label: 'Send', style_class: 'muta-chat-send' });
-    sendBtn.connect('clicked', send);
+    this._chatEntry.clutter_text.connect('activate', () => {
+      if (!this._isThinking) {
+        this._sendChatPrompt(this._chatEntry.get_text());
+      }
+    });
+    this._chatSendBtn = new St.Button({
+      label: '↑',
+      style_class: 'muta-chat-send',
+      y_align: Clutter.ActorAlign.CENTER,
+    });
+    this._chatSendBtn.connect('clicked', onSubmitOrStop);
 
     inputRow.add_child(this._chatEntry);
-    inputRow.add_child(sendBtn);
-    this._footerBox.add_child(inputRow);
+    inputRow.add_child(this._chatSendBtn);
+    card.add_child(inputRow);
+
+    // Bottom micro-toolbar inside composer: Model selector pill + New Chat
+    const bar = new St.BoxLayout({ style_class: 'muta-composer-bar', x_expand: true });
+    this._chatModelBtn = new St.Button({
+      label: this._currentModelLabel(),
+      style_class: 'muta-model-pill',
+    });
+    this._chatModelBtn.connect('clicked', () => {
+      this._pickerOpen = !this._pickerOpen;
+      this._updateChatComposerControls();
+      if (this._pickerOpen && this._availableModels.length <= 1) {
+        this._loadAgentModels(false);
+      } else {
+        this._renderModelPicker();
+      }
+    });
+    bar.add_child(this._chatModelBtn);
+    bar.add_child(new St.Widget({ x_expand: true }));
+
+    const newChatBtn = new St.Button({ label: '+ New', style_class: 'muta-composer-ghost-btn' });
+    newChatBtn.connect('clicked', () => {
+      this._stopThinking();
+      this._chatLog = [];
+      this._daemon.resetChatSession().catch(() => {});
+      this.render();
+    });
+    bar.add_child(newChatBtn);
+
+    card.add_child(bar);
+    this._footerBox.add_child(card);
     this._root.add_child(this._footerBox);
   }
 
@@ -901,105 +1238,184 @@ export class MutaSidebar {
   }
 
   private _renderChatTab(): void {
-    const header = new St.BoxLayout({ style_class: 'muta-tabs' });
-    header.add_child(
-      new St.Label({ text: 'Muta AI Chat', style_class: 'muta-section-title', x_expand: true })
-    );
-    const driverBtn = new St.Button({
-      label: `Driver: ${this._activeDriver}`,
-      style_class: this._activeDriver === 'agy' ? 'muta-btn muta-btn-active' : 'muta-btn',
-    });
-    driverBtn.connect('clicked', () => {
-      const idx = this._availableDrivers.indexOf(this._activeDriver);
-      const next = this._availableDrivers[(idx + 1) % this._availableDrivers.length] || 'mock';
-      this._daemon
-        .setAgentDriver(next)
-        .then(() => {
-          this._activeDriver = next;
-          this.render();
-        })
-        .catch((e) => logError(e, 'Muta: switch agent driver failed'));
-    });
-    header.add_child(driverBtn);
+    this._renderChatContextChips();
+    this._updateChatComposerControls();
 
-    const clearBtn = new St.Button({ label: 'Clear', style_class: 'muta-btn' });
-    clearBtn.connect('clicked', () => {
-      this._chatLog = [];
-      this._daemon.resetChatSession().catch(() => {});
-      this.render();
-    });
-    header.add_child(clearBtn);
-    this._bodyBox.add_child(header);
-
-    const visibleWinCount = this._compositor
-      .getManagedWindows()
-      .filter((w) => w.owner !== 'OWNER_USER' || w.readable).length;
-    if (this._chatContextLabel) {
-      this._chatContextLabel.text = `Context: ${visibleWinCount} window(s) visible to AI`;
-    }
-
-    if (this._chatLog.length === 0) {
-      const empty = new St.Label({
-        text: 'Send a message below to instruct the Muta AI agent.',
-        style_class: 'muta-chat-empty',
+    if (this._chatLog.length === 0 && !this._isThinking) {
+      const welcome = new St.BoxLayout({
+        vertical: true,
+        style_class: 'muta-chat-welcome',
         x_expand: true,
       });
-      empty.clutter_text.line_wrap = true;
-      this._bodyBox.add_child(empty);
+      welcome.add_child(
+        new St.Label({
+          text: '✦ Muta AI',
+          style_class: 'muta-chat-welcome-title',
+        })
+      );
+      const sub = new St.Label({
+        text: 'AI に渡したウィンドウの並列操作や、隔離コンソールでの作業を指示できます。',
+        style_class: 'muta-chat-welcome-sub',
+        x_expand: true,
+      });
+      sub.clutter_text.line_wrap = true;
+      sub.clutter_text.line_wrap_mode = 2;
+      sub.clutter_text.ellipsize = 0;
+      welcome.add_child(sub);
+
+      const prompts = [
+        'AI に渡しているウィンドウ一覧と状態を確認して',
+        'AI ウィンドウをキャプチャして内容を要約して',
+        'コンソールで現在の作業ディレクトリを確認して',
+      ];
+      const chipBox = new St.BoxLayout({ vertical: true, style_class: 'muta-starter-list', x_expand: true });
+      for (const p of prompts) {
+        const chipBtn = new St.Button({ style_class: 'muta-starter-chip', x_expand: true });
+        const lbl = new St.Label({ text: `→ ${p}`, style_class: 'muta-starter-label', x_expand: true });
+        lbl.clutter_text.line_wrap = true;
+        lbl.clutter_text.line_wrap_mode = 2;
+        lbl.clutter_text.ellipsize = 0;
+        chipBtn.set_child(lbl);
+        chipBtn.connect('clicked', () => this._sendChatPrompt(p));
+        chipBox.add_child(chipBtn);
+      }
+      welcome.add_child(chipBox);
+      this._bodyBox.add_child(welcome);
       return;
     }
+
+    const stream = new St.BoxLayout({
+      vertical: true,
+      style_class: 'muta-chat-stream',
+      x_expand: true,
+    });
 
     for (const msg of this._chatLog) {
       const isUser = msg.role === 'user';
       const isSystem = msg.role === 'system';
 
-      const row = new St.Bin({
-        style_class: 'muta-chat-row',
-        x_expand: true,
-        x_align: isUser
-          ? Clutter.ActorAlign.END
-          : isSystem
-            ? Clutter.ActorAlign.CENTER
-            : Clutter.ActorAlign.START,
-      });
-
-      const bubble = new St.BoxLayout({
-        vertical: true,
-        style_class: isUser
-          ? 'muta-chat-bubble-user'
-          : isSystem
-            ? 'muta-chat-bubble-sys'
-            : 'muta-chat-bubble-ai',
-      });
-
-      if (!isSystem) {
-        const metaRow = new St.BoxLayout({ x_expand: true });
-        metaRow.add_child(
-          new St.Label({
-            text: isUser ? 'You' : 'Muta AI',
-            style_class: 'muta-chat-meta',
-            x_expand: true,
-          })
-        );
-        if (msg.timestamp) {
-          metaRow.add_child(new St.Label({ text: msg.timestamp, style_class: 'muta-chat-time' }));
-        }
-        bubble.add_child(metaRow);
+      if (isSystem) {
+        const isErr = msg.meta?.status === 'error';
+        const sysBox = new St.BoxLayout({
+          style_class: isErr ? 'muta-chat-bubble-err' : 'muta-chat-bubble-sys',
+          x_expand: true,
+        });
+        const lbl = new St.Label({ text: msg.text, style_class: 'muta-chat-sys-text', x_expand: true });
+        lbl.clutter_text.line_wrap = true;
+        lbl.clutter_text.line_wrap_mode = 2;
+        lbl.clutter_text.ellipsize = 0;
+        sysBox.add_child(lbl);
+        stream.add_child(sysBox);
+        continue;
       }
 
-      if (isUser || isSystem) {
-        const body = new St.Label({ text: msg.text, style_class: 'muta-chat-text' });
-        body.clutter_text.line_wrap = true;
+      if (isUser) {
+        const isShort = msg.text.length <= 24 && !msg.text.includes('\n');
+        const userRow = new St.BoxLayout({
+          style_class: isShort ? 'muta-chat-user-row' : 'muta-chat-user-row muta-chat-user-row-wide',
+          x_expand: true,
+        });
+        if (isShort) {
+          userRow.add_child(new St.Widget({ x_expand: true }));
+        }
+        const bubble = new St.BoxLayout({
+          vertical: true,
+          style_class: 'muta-chat-bubble-user',
+          x_expand: !isShort,
+        });
+        const body = new St.Label({
+          text: msg.text,
+          style_class: 'muta-chat-user-text',
+          x_expand: !isShort,
+        });
+        body.clutter_text.line_wrap = !isShort;
+        body.clutter_text.line_wrap_mode = 2;
         body.clutter_text.ellipsize = 0;
         bubble.add_child(body);
-      } else {
-        bubble.add_child(renderMarkdownWidget(msg.text));
+        if (msg.timestamp) {
+          const ts = new St.Label({
+            text: msg.timestamp,
+            style_class: 'muta-chat-user-time',
+            x_align: Clutter.ActorAlign.END,
+          });
+          bubble.add_child(ts);
+        }
+        userRow.add_child(bubble);
+        stream.add_child(userRow);
+        continue;
       }
 
-      row.set_child(bubble);
-      this._bodyBox.add_child(row);
+      // Assistant message: full-width editorial card (avoids Clutter max-width height clipping)
+      const aiCard = new St.BoxLayout({
+        vertical: true,
+        style_class: 'muta-chat-card-ai',
+        x_expand: true,
+      });
+
+      const metaRow = new St.BoxLayout({ style_class: 'muta-chat-ai-header', x_expand: true });
+      const modelTag = msg.meta?.model && msg.meta.model !== 'auto' ? ` · ${msg.meta.model}` : '';
+      const shortModelTag = modelTag.length > 22 ? `${modelTag.slice(0, 21)}…` : modelTag;
+      metaRow.add_child(
+        new St.Label({
+          text: `✦ Muta${shortModelTag}`,
+          style_class: 'muta-chat-meta',
+          x_expand: true,
+        })
+      );
+      if (msg.timestamp) {
+        metaRow.add_child(new St.Label({ text: msg.timestamp, style_class: 'muta-chat-time' }));
+      }
+      const copyBtn = new St.Button({ label: 'Copy', style_class: 'muta-chat-copy-btn' });
+      const rawReply = msg.text;
+      copyBtn.connect('clicked', () => {
+        try {
+          St.Clipboard.get_default().set_text(St.ClipboardType.CLIPBOARD, rawReply);
+          copyBtn.label = 'Copied ✓';
+          GLib.timeout_add(GLib.PRIORITY_DEFAULT, 1500, () => {
+            try {
+              if (!copyBtn.is_destroyed?.()) copyBtn.label = 'Copy';
+            } catch {
+              // Destroyed
+            }
+            return GLib.SOURCE_REMOVE;
+          });
+        } catch {
+          copyBtn.label = 'Err';
+        }
+      });
+      metaRow.add_child(copyBtn);
+      aiCard.add_child(metaRow);
+
+      aiCard.add_child(renderMarkdownWidget(msg.text));
+      stream.add_child(aiCard);
     }
 
+    // Ephemeral live thinking card (auto-removed when reply arrives)
+    if (this._isThinking) {
+      const thinkCard = new St.BoxLayout({
+        style_class: 'muta-chat-thinking',
+        x_expand: true,
+      });
+      thinkCard.add_child(new St.Label({ text: '✦', style_class: 'muta-chat-thinking-icon' }));
+      this._thinkingLabel = new St.Label({
+        text: `${this._thinkingText}${'.'.repeat(this._thinkingDotCount)}`,
+        style_class: 'muta-chat-thinking-text',
+        x_expand: true,
+      });
+      thinkCard.add_child(this._thinkingLabel);
+      const stopBtn = new St.Button({ label: '■ Stop', style_class: 'muta-chat-stop-btn' });
+      stopBtn.connect('clicked', () => {
+        this._daemon.stopChat().catch(() => {});
+        this._stopThinking();
+        this.render();
+      });
+      thinkCard.add_child(stopBtn);
+      stream.add_child(thinkCard);
+    } else {
+      this._thinkingLabel = null;
+    }
+
+    this._bodyBox.add_child(stream);
     this._scrollBodyToBottom();
   }
 
@@ -1011,13 +1427,6 @@ export class MutaSidebar {
         this._policy = null;
         this._updateHeaderLabels();
       });
-    this._daemon
-      .getAgentDriver()
-      .then(({ active, available }) => {
-        this._activeDriver = active;
-        if (available.length > 0) this._availableDrivers = available;
-        if (this._activeTab === 'chat') this.render();
-      })
-      .catch(() => {});
+    this._loadAgentModels(false);
   }
 }

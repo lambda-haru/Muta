@@ -22,7 +22,7 @@ export function inlineMarkdownToPango(raw: string): string {
   let text = raw.replace(/`([^`\n]+)`/g, (_m, code: string) => {
     const idx = codeSpans.length;
     codeSpans.push(
-      `<tt><span background="#0b1220" foreground="#93c5fd"> ${escapePango(code)} </span></tt>`
+      `<tt><span background="#1e293b" foreground="#7dd3fc">\u2009${escapePango(code)}\u2009</span></tt>`
     );
     return `\u0000CODE${idx}\u0000`;
   });

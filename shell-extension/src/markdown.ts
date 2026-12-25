@@ -1,12 +1,18 @@
 import Clutter from 'gi://Clutter';
+import GLib from 'gi://GLib';
 import St from 'gi://St';
 
 import { inlineMarkdownToPango, parseMarkdownBlocks } from './markdownParser.js';
 
+function configureWrappedLabel(label: any): void {
+  label.clutter_text.line_wrap = true;
+  label.clutter_text.line_wrap_mode = 2; // Pango.WrapMode.WORD_CHAR
+  label.clutter_text.ellipsize = 0; // Pango.EllipsizeMode.NONE
+}
+
 function makeMarkupLabel(raw: string, styleClass: string): any {
   const label = new St.Label({ style_class: styleClass, x_expand: true });
-  label.clutter_text.line_wrap = true;
-  label.clutter_text.ellipsize = 0; // Pango.EllipsizeMode.NONE
+  configureWrappedLabel(label);
   try {
     label.clutter_text.set_markup(inlineMarkdownToPango(raw));
   } catch {
@@ -65,7 +71,7 @@ export function renderMarkdownWidget(markdown: string): any {
       const topRow = new St.BoxLayout({ style_class: 'muta-md-code-header', x_expand: true });
       topRow.add_child(
         new St.Label({
-          text: block.lang || 'code',
+          text: block.lang || 'text',
           style_class: 'muta-md-code-lang',
           x_expand: true,
         })
@@ -75,7 +81,15 @@ export function renderMarkdownWidget(markdown: string): any {
       copyBtn.connect('clicked', () => {
         try {
           St.Clipboard.get_default().set_text(St.ClipboardType.CLIPBOARD, codeContent);
-          copyBtn.label = 'Copied!';
+          copyBtn.label = 'Copied ✓';
+          GLib.timeout_add(GLib.PRIORITY_DEFAULT, 1500, () => {
+            try {
+              if (!copyBtn.is_destroyed?.()) copyBtn.label = 'Copy';
+            } catch {
+              // Destroyed
+            }
+            return GLib.SOURCE_REMOVE;
+          });
         } catch {
           copyBtn.label = 'Err';
         }
@@ -88,8 +102,7 @@ export function renderMarkdownWidget(markdown: string): any {
         style_class: 'muta-md-code-text',
         x_expand: true,
       });
-      codeLabel.clutter_text.line_wrap = true;
-      codeLabel.clutter_text.ellipsize = 0;
+      configureWrappedLabel(codeLabel);
       codeBox.add_child(codeLabel);
       container.add_child(codeBox);
     } else if (block.type === 'table') {
@@ -99,9 +112,12 @@ export function renderMarkdownWidget(markdown: string): any {
         headRow.add_child(makeMarkupLabel(`**${h}**`, 'muta-md-table-cell'));
       }
       tbl.add_child(headRow);
-      for (const r of block.rows) {
-        const tr = new St.BoxLayout({ style_class: 'muta-md-table-row', x_expand: true });
-        for (const c of r) {
+      for (let rIdx = 0; rIdx < block.rows.length; rIdx++) {
+        const tr = new St.BoxLayout({
+          style_class: rIdx % 2 === 1 ? 'muta-md-table-row muta-md-table-row-alt' : 'muta-md-table-row',
+          x_expand: true,
+        });
+        for (const c of block.rows[rIdx]) {
           tr.add_child(makeMarkupLabel(c, 'muta-md-table-cell'));
         }
         tbl.add_child(tr);

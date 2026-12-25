@@ -153,6 +153,25 @@ export class DaemonClient {
     return Boolean(ok);
   }
 
+  async listAgentModels(refresh = false): Promise<{
+    driver: string;
+    current_model: string;
+    models: Array<{ id: string; label: string }>;
+    drivers: Array<{ name: string; label: string; available: boolean; hint: string; model: string }>;
+  }> {
+    const [raw] = await this._callAsync('ListAgentModels', new GLib.Variant('(b)', [refresh]), 20000);
+    return JSON.parse(raw);
+  }
+
+  async setAgentModel(modelId: string): Promise<boolean> {
+    const [ok] = await this._callAsync('SetAgentModel', new GLib.Variant('(s)', [modelId]));
+    return Boolean(ok);
+  }
+
+  async stopChat(): Promise<void> {
+    await this._callAsync('StopChat', null);
+  }
+
   async resetChatSession(): Promise<void> {
     await this._callAsync('ResetChatSession', null);
   }

@@ -140,75 +140,230 @@
   color: #cbd5e1;
 }
 
-.muta-chat-empty {
-  padding: 24px 12px;
-  color: #8aa0bc;
+/* Modern Chat UI */
+.muta-chat-welcome {
+  padding: 28px 6px 12px 6px;
+  spacing: 10px;
+}
+
+.muta-chat-welcome-title {
+  font-size: 16px;
+  font-weight: 700;
+  color: #7dd3fc;
+}
+
+.muta-chat-welcome-sub {
   font-size: 12px;
-  text-align: center;
-}
-
-.muta-chat-row {
-  padding: 2px 0;
-}
-
-.muta-chat-bubble-user {
-  background-color: rgba(37, 99, 235, 0.42);
-  border: 1px solid rgba(96, 165, 250, 0.55);
-  border-radius: 14px 14px 4px 14px;
-  padding: 8px 11px;
-  spacing: 3px;
-  max-width: 280px;
-}
-
-.muta-chat-bubble-ai {
-  background-color: rgba(30, 41, 59, 0.92);
-  border: 1px solid rgba(124, 196, 255, 0.28);
-  border-radius: 14px 14px 14px 4px;
-  padding: 8px 11px;
-  spacing: 3px;
-  max-width: 295px;
-}
-
-.muta-chat-bubble-sys {
-  background-color: rgba(255, 255, 255, 0.06);
-  border-radius: 10px;
-  padding: 5px 10px;
-  font-size: 11px;
   color: #94a3b8;
 }
 
+.muta-starter-list {
+  padding-top: 8px;
+  spacing: 6px;
+}
+
+.muta-starter-chip {
+  background-color: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(148, 163, 184, 0.18);
+  border-radius: 10px;
+  padding: 8px 11px;
+  text-align: left;
+}
+
+.muta-starter-chip:hover {
+  background-color: rgba(56, 189, 248, 0.14);
+  border-color: rgba(125, 211, 252, 0.45);
+}
+
+.muta-starter-label {
+  font-size: 11px;
+  color: #cbd5e1;
+}
+
+.muta-chat-stream {
+  spacing: 10px;
+  padding-bottom: 6px;
+}
+
+.muta-chat-user-row {
+  padding: 0;
+}
+
+.muta-chat-user-row-wide {
+  padding-left: 34px;
+}
+
+.muta-chat-bubble-user {
+  background-color: rgba(37, 99, 235, 0.36);
+  border: 1px solid rgba(96, 165, 250, 0.45);
+  border-radius: 16px 16px 4px 16px;
+  padding: 9px 13px;
+  spacing: 3px;
+}
+
+.muta-chat-user-text {
+  font-size: 12px;
+  color: #f8fafc;
+}
+
+.muta-chat-user-time {
+  font-size: 9px;
+  color: rgba(226, 232, 240, 0.72);
+}
+
+.muta-chat-card-ai {
+  background-color: rgba(255, 255, 255, 0.045);
+  border: 1px solid rgba(148, 163, 184, 0.16);
+  border-radius: 12px;
+  padding: 11px 13px;
+  spacing: 7px;
+}
+
+.muta-chat-ai-header {
+  spacing: 6px;
+  padding-bottom: 4px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+}
+
 .muta-chat-meta {
-  font-size: 10px;
-  color: #93c5fd;
+  font-size: 11px;
+  color: #7dd3fc;
   font-weight: 700;
 }
 
 .muta-chat-time {
   font-size: 9px;
-  color: #94a3b8;
+  color: #64748b;
 }
 
-.muta-chat-text {
-  font-size: 12px;
-  color: #f1f5f9;
-}
-
-.muta-chat-composer {
-  padding-top: 8px;
-  border-top: 1px solid rgba(255, 255, 255, 0.12);
-  spacing: 6px;
-}
-
-.muta-chat-context {
+.muta-chat-copy-btn {
+  background-color: rgba(255, 255, 255, 0.06);
+  border-radius: 5px;
+  padding: 1px 6px;
   font-size: 10px;
   color: #94a3b8;
 }
 
+.muta-chat-copy-btn:hover {
+  background-color: rgba(125, 211, 252, 0.2);
+  color: #f1f5f9;
+}
+
+.muta-chat-text {
+  font-size: 12px;
+  color: #e2e8f0;
+}
+
+.muta-chat-bubble-sys {
+  background-color: rgba(255, 255, 255, 0.05);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 8px;
+  padding: 6px 10px;
+}
+
+.muta-chat-bubble-err {
+  background-color: rgba(239, 68, 68, 0.14);
+  border: 1px solid rgba(248, 113, 113, 0.45);
+  border-radius: 8px;
+  padding: 7px 10px;
+}
+
+.muta-chat-sys-text {
+  font-size: 11px;
+  color: #cbd5e1;
+}
+
+.muta-chat-thinking {
+  background-color: rgba(56, 189, 248, 0.08);
+  border: 1px solid rgba(56, 189, 248, 0.3);
+  border-radius: 10px;
+  padding: 8px 11px;
+  spacing: 8px;
+}
+
+.muta-chat-thinking-icon {
+  font-size: 12px;
+  color: #38bdf8;
+}
+
+.muta-chat-thinking-text {
+  font-size: 11px;
+  color: #bae6fd;
+}
+
+.muta-chat-stop-btn {
+  background-color: rgba(239, 68, 68, 0.22);
+  border: 1px solid rgba(248, 113, 113, 0.55);
+  border-radius: 6px;
+  padding: 2px 8px;
+  font-size: 10px;
+  font-weight: 700;
+  color: #fecaca;
+}
+
+.muta-chat-stop-btn:hover {
+  background-color: rgba(239, 68, 68, 0.45);
+}
+
+/* Composer, Context Chips & Model Picker */
+.muta-chat-composer {
+  padding-top: 6px;
+  spacing: 6px;
+}
+
+.muta-chat-context-row {
+  spacing: 5px;
+}
+
+.muta-context-chip {
+  background-color: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 999px;
+  padding: 2px 8px;
+  spacing: 4px;
+}
+
+.muta-context-chip-label {
+  font-size: 10px;
+  color: #cbd5e1;
+}
+
+.muta-chip-dot-ai {
+  font-size: 9px;
+  color: #38bdf8;
+}
+
+.muta-chip-dot-shared {
+  font-size: 9px;
+  color: #fbbf24;
+}
+
+.muta-chip-dot-read {
+  font-size: 9px;
+  color: #60a5fa;
+}
+
+.muta-chat-context-muted {
+  font-size: 10px;
+  color: #64748b;
+}
+
+.muta-composer-card {
+  background-color: rgba(9, 13, 22, 0.94);
+  border: 1px solid rgba(148, 163, 184, 0.25);
+  border-radius: 14px;
+  padding: 7px 9px;
+  spacing: 6px;
+}
+
+.muta-composer-input-row {
+  spacing: 6px;
+}
+
 .muta-chat-entry {
-  background-color: rgba(10, 14, 22, 0.95);
-  border: 1px solid rgba(124, 196, 255, 0.3);
-  border-radius: 16px;
-  padding: 7px 12px;
+  background-color: transparent;
+  border: none;
+  padding: 4px 4px;
   color: #f8fafc;
   font-size: 12px;
 }
@@ -216,9 +371,10 @@
 .muta-chat-send {
   background-color: #2563eb;
   border: 1px solid #60a5fa;
-  border-radius: 16px;
-  padding: 7px 14px;
-  font-size: 12px;
+  border-radius: 999px;
+  width: 28px;
+  height: 28px;
+  font-size: 13px;
   font-weight: 700;
   color: #ffffff;
 }
@@ -227,16 +383,151 @@
   background-color: #3b82f6;
 }
 
-/* Markdown rendering inside AI chat bubbles */
+.muta-chat-send-stop {
+  background-color: rgba(220, 38, 38, 0.85);
+  border-color: #fca5a5;
+  font-size: 11px;
+}
+
+.muta-composer-bar {
+  padding-top: 4px;
+  border-top: 1px solid rgba(255, 255, 255, 0.07);
+  spacing: 6px;
+}
+
+.muta-model-pill {
+  background-color: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 999px;
+  padding: 3px 9px;
+  font-size: 10px;
+  font-weight: 600;
+  color: #bae6fd;
+}
+
+.muta-model-pill:hover {
+  background-color: rgba(56, 189, 248, 0.18);
+  border-color: rgba(125, 211, 252, 0.45);
+}
+
+.muta-composer-ghost-btn {
+  background-color: transparent;
+  border-radius: 6px;
+  padding: 3px 7px;
+  font-size: 10px;
+  color: #94a3b8;
+}
+
+.muta-composer-ghost-btn:hover {
+  background-color: rgba(255, 255, 255, 0.08);
+  color: #f1f5f9;
+}
+
+.muta-picker-panel {
+  background-color: rgba(12, 17, 29, 0.98);
+  border: 1px solid rgba(125, 211, 252, 0.32);
+  border-radius: 12px;
+  padding: 8px;
+  spacing: 6px;
+}
+
+.muta-picker-header {
+  spacing: 4px;
+}
+
+.muta-picker-title {
+  font-size: 11px;
+  font-weight: 700;
+  color: #93c5fd;
+}
+
+.muta-picker-icon-btn {
+  background-color: rgba(255, 255, 255, 0.07);
+  border-radius: 5px;
+  padding: 1px 6px;
+  font-size: 11px;
+  color: #cbd5e1;
+}
+
+.muta-picker-icon-btn:hover {
+  background-color: rgba(125, 211, 252, 0.22);
+}
+
+.muta-picker-drivers {
+  spacing: 4px;
+}
+
+.muta-picker-drv {
+  background-color: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 6px;
+  padding: 3px 5px;
+  font-size: 10px;
+  color: #e2e8f0;
+}
+
+.muta-picker-drv-active {
+  background-color: rgba(37, 99, 235, 0.4);
+  border-color: #60a5fa;
+  color: #ffffff;
+  font-weight: 700;
+}
+
+.muta-picker-drv-unavail {
+  color: #64748b;
+}
+
+.muta-picker-hint {
+  font-size: 10px;
+  color: #fbbf24;
+  background-color: rgba(245, 158, 11, 0.1);
+  border-radius: 6px;
+  padding: 5px 7px;
+}
+
+.muta-picker-scroll {
+  max-height: 195px;
+}
+
+.muta-picker-list {
+  spacing: 2px;
+}
+
+.muta-picker-item {
+  background-color: transparent;
+  border-radius: 6px;
+  padding: 5px 8px;
+}
+
+.muta-picker-item:hover {
+  background-color: rgba(255, 255, 255, 0.08);
+}
+
+.muta-picker-item-active {
+  background-color: rgba(56, 189, 248, 0.18);
+}
+
+.muta-picker-item-label {
+  font-size: 11px;
+  color: #e2e8f0;
+}
+
+.muta-picker-check {
+  font-size: 11px;
+  font-weight: 700;
+  color: #38bdf8;
+}
+
+/* Markdown rendering inside AI chat cards */
 .muta-md-root {
-  spacing: 5px;
+  spacing: 6px;
 }
 
 .muta-md-h1 {
   font-size: 14px;
   font-weight: 700;
   color: #93c5fd;
-  padding-top: 2px;
+  padding-top: 3px;
 }
 
 .muta-md-h2 {
@@ -254,14 +545,15 @@
 
 .muta-md-hr {
   height: 1px;
-  background-color: rgba(255, 255, 255, 0.16);
+  background-color: rgba(255, 255, 255, 0.14);
   margin: 4px 0;
 }
 
 .muta-md-quote {
-  border-left: 3px solid #60a5fa;
-  padding-left: 8px;
-  margin: 2px 0;
+  background-color: rgba(56, 189, 248, 0.06);
+  border-left: 3px solid #38bdf8;
+  border-radius: 0 6px 6px 0;
+  padding: 5px 9px;
 }
 
 .muta-md-quote-text {
@@ -271,7 +563,7 @@
 }
 
 .muta-md-list {
-  spacing: 3px;
+  spacing: 4px;
   padding-left: 2px;
 }
 
@@ -282,19 +574,19 @@
 .muta-md-list-marker {
   font-size: 12px;
   font-weight: 700;
-  color: #60a5fa;
+  color: #38bdf8;
 }
 
 .muta-md-code-box {
-  background-color: rgba(8, 12, 20, 0.96);
-  border: 1px solid rgba(148, 163, 184, 0.25);
-  border-radius: 8px;
-  padding: 6px 8px;
-  spacing: 4px;
+  background-color: rgba(7, 10, 18, 0.96);
+  border: 1px solid rgba(148, 163, 184, 0.22);
+  border-radius: 9px;
+  padding: 7px 10px;
+  spacing: 5px;
 }
 
 .muta-md-code-header {
-  padding-bottom: 3px;
+  padding-bottom: 4px;
   border-bottom: 1px solid rgba(255, 255, 255, 0.08);
 }
 
@@ -306,14 +598,15 @@
 
 .muta-md-copy-btn {
   background-color: rgba(255, 255, 255, 0.08);
-  border-radius: 4px;
-  padding: 1px 6px;
+  border-radius: 5px;
+  padding: 2px 7px;
   font-size: 10px;
   color: #cbd5e1;
 }
 
 .muta-md-copy-btn:hover {
-  background-color: rgba(96, 165, 250, 0.35);
+  background-color: rgba(56, 189, 248, 0.3);
+  color: #ffffff;
 }
 
 .muta-md-code-text {
@@ -323,21 +616,27 @@
 }
 
 .muta-md-table {
-  background-color: rgba(10, 15, 25, 0.65);
+  background-color: rgba(8, 12, 22, 0.72);
   border: 1px solid rgba(255, 255, 255, 0.12);
-  border-radius: 6px;
-  padding: 4px;
+  border-radius: 7px;
+  padding: 5px;
   spacing: 3px;
 }
 
 .muta-md-table-head {
   border-bottom: 1px solid rgba(255, 255, 255, 0.16);
-  padding-bottom: 3px;
+  padding-bottom: 4px;
   spacing: 6px;
 }
 
 .muta-md-table-row {
+  padding: 2px 3px;
+  border-radius: 4px;
   spacing: 6px;
+}
+
+.muta-md-table-row-alt {
+  background-color: rgba(255, 255, 255, 0.035);
 }
 
 .muta-md-table-cell {
