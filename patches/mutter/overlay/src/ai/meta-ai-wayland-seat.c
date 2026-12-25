@@ -1,13 +1,17 @@
 /*
  * Hybrid Wayland seat1 implementation for Muta AI Desktop.
  *
- * 1. Publishes a real second `wl_seat` global ("seat1") with pointer + keyboard
- *    capabilities so multi-seat-aware toolkits (GTK4, Qt, Firefox, etc.) receive
- *    completely independent focus and input from seat0 (even across 2 windows of
- *    the same process).
- * 2. For clients that do not bind seat1, falls back to per-client virtual routing
- *    through their existing pointer/keyboard resources on compositor->seat when
- *    targeting an OWNER_AI / OWNER_SHARED surface.
+ * Embeds a full, properly initialized `MetaWaylandSeat` (with native
+ * MetaWaylandPointer, MetaWaylandKeyboard, MetaWaylandDataDevice,
+ * MetaWaylandDataDevicePrimary, MetaWaylandTextInput, and MetaWaylandTabletSeat)
+ * as its first member so EVERY Wayland protocol handler in Mutter operates on
+ * seat1 safely with complete isolation from seat0.
+ *
+ * Hybrid routing:
+ * 1. If a client bound `seat1` (`wl_pointer` / `wl_keyboard`), events are
+ *    delivered through `ai_seat->base.pointer` / `ai_seat->base.keyboard`.
+ * 2. If a client only bound `seat0`, events fall back to per-client virtual
+ *    routing on `compositor->seat->pointer` / `compositor->seat->keyboard`.
  */
 
 #include "config.h"
@@ -31,13 +35,6 @@
 
 #define META_AI_WL_SEAT_VERSION 8
 
-typedef struct
-{
-  struct wl_client *client;
-  struct wl_list pointer_resources;
-  struct wl_list keyboard_resources;
-} AiSeatClient;
-
 struct _MetaAiWaylandSeat
 {
   /* MUST be first member: Mutter's Wayland protocol handlers cast
@@ -47,7 +44,6 @@ struct _MetaAiWaylandSeat
 
   MetaWaylandCompositor *compositor;
   struct wl_global *seat_global;
-  GHashTable *clients; /* struct wl_client * -> AiSeatClient * */
 
   MetaWaylandSurface *pointer_focus;
   struct wl_listener pointer_focus_destroy;
@@ -85,83 +81,18 @@ button_to_linux_code (uint32_t button)
 }
 
 static void
-ai_seat_client_free (gpointer data)
-{
-  AiSeatClient *ac = data;
-  g_free (ac);
-}
-
-static AiSeatClient *
-ensure_ai_seat_client (MetaAiWaylandSeat *ai_seat,
-                       struct wl_client  *client)
-{
-  AiSeatClient *ac = g_hash_table_lookup (ai_seat->clients, client);
-
-  if (!ac)
-    {
-      ac = g_new0 (AiSeatClient, 1);
-      ac->client = client;
-      wl_list_init (&ac->pointer_resources);
-      wl_list_init (&ac->keyboard_resources);
-      g_hash_table_insert (ai_seat->clients, client, ac);
-    }
-
-  return ac;
-}
-
-static void
 unbind_resource (struct wl_resource *resource)
 {
   wl_list_remove (wl_resource_get_link (resource));
 }
 
 static void
-ai_pointer_set_cursor (struct wl_client   *client,
-                       struct wl_resource *resource,
-                       uint32_t            serial,
-                       struct wl_resource *surface_resource,
-                       int32_t             hotspot_x,
-                       int32_t             hotspot_y)
-{
-  /* AI virtual cursor is drawn by Layer 2 shell overlay; ignore client cursor sets */
-}
-
-static void
-ai_pointer_release (struct wl_client   *client,
-                    struct wl_resource *resource)
-{
-  wl_resource_destroy (resource);
-}
-
-static const struct wl_pointer_interface ai_pointer_interface = {
-  .set_cursor = ai_pointer_set_cursor,
-  .release = ai_pointer_release,
-};
-
-static void
-ai_keyboard_release (struct wl_client   *client,
-                     struct wl_resource *resource)
-{
-  wl_resource_destroy (resource);
-}
-
-static const struct wl_keyboard_interface ai_keyboard_interface = {
-  .release = ai_keyboard_release,
-};
-
-static void
 ai_seat_get_pointer (struct wl_client   *client,
                      struct wl_resource *resource,
                      uint32_t            id)
 {
-  MetaAiWaylandSeat *ai_seat = wl_resource_get_user_data (resource);
-  AiSeatClient *ac = ensure_ai_seat_client (ai_seat, client);
-  struct wl_resource *ptr;
-
-  ptr = wl_resource_create (client, &wl_pointer_interface,
-                            wl_resource_get_version (resource), id);
-  wl_resource_set_implementation (ptr, &ai_pointer_interface, ai_seat, unbind_resource);
-  wl_list_insert (&ac->pointer_resources, wl_resource_get_link (ptr));
+  MetaWaylandSeat *seat = wl_resource_get_user_data (resource);
+  meta_wayland_pointer_create_new_resource (seat->pointer, client, resource, id);
 }
 
 static void
@@ -169,24 +100,8 @@ ai_seat_get_keyboard (struct wl_client   *client,
                       struct wl_resource *resource,
                       uint32_t            id)
 {
-  MetaAiWaylandSeat *ai_seat = wl_resource_get_user_data (resource);
-  AiSeatClient *ac = ensure_ai_seat_client (ai_seat, client);
-  struct wl_resource *kbd;
-
-  kbd = wl_resource_create (client, &wl_keyboard_interface,
-                            wl_resource_get_version (resource), id);
-  wl_resource_set_implementation (kbd, &ai_keyboard_interface, ai_seat, unbind_resource);
-  wl_list_insert (&ac->keyboard_resources, wl_resource_get_link (kbd));
-
-  /* Send the exact same XKB keymap as seat0 so keycodes match host layout */
-  if (ai_seat->compositor && ai_seat->compositor->seat &&
-      ai_seat->compositor->seat->keyboard)
-    {
-      meta_wayland_keyboard_send_keymap_to_resource (ai_seat->compositor->seat->keyboard, kbd);
-    }
-
-  if (wl_resource_get_version (kbd) >= WL_KEYBOARD_REPEAT_INFO_SINCE_VERSION)
-    wl_keyboard_send_repeat_info (kbd, 25, 400);
+  MetaWaylandSeat *seat = wl_resource_get_user_data (resource);
+  meta_wayland_keyboard_create_new_resource (seat->keyboard, client, resource, id);
 }
 
 static void
@@ -222,7 +137,7 @@ bind_ai_seat (struct wl_client *client,
   struct wl_resource *resource;
 
   resource = wl_resource_create (client, &wl_seat_interface, version, id);
-  wl_resource_set_implementation (resource, &ai_seat_interface, ai_seat, unbind_resource);
+  wl_resource_set_implementation (resource, &ai_seat_interface, &ai_seat->base, unbind_resource);
   wl_list_insert (&ai_seat->base.base_resource_list, wl_resource_get_link (resource));
 
   wl_seat_send_capabilities (resource,
@@ -254,17 +169,18 @@ on_keyboard_focus_destroyed (struct wl_listener *listener,
   wl_list_init (&ai_seat->keyboard_focus_destroy.link);
 }
 
-/* Returns the pointer resource list for this client:
- * prefers real seat1 resources, falls back to seat0 per-client resources (hybrid mode).
- */
+/* Hybrid pointer lookup: prefer client's seat1 pointer resources, else seat0 fallback. */
 static struct wl_list *
 resolve_pointer_resources (MetaAiWaylandSeat *ai_seat,
                            struct wl_client  *client)
 {
-  AiSeatClient *ac = g_hash_table_lookup (ai_seat->clients, client);
-
-  if (ac && !wl_list_empty (&ac->pointer_resources))
-    return &ac->pointer_resources;
+  if (ai_seat->base.pointer)
+    {
+      MetaWaylandPointerClient *pc =
+        meta_wayland_pointer_get_pointer_client (ai_seat->base.pointer, client);
+      if (pc && !wl_list_empty (&pc->pointer_resources))
+        return &pc->pointer_resources;
+    }
 
   if (ai_seat->compositor && ai_seat->compositor->seat &&
       ai_seat->compositor->seat->pointer)
@@ -340,21 +256,6 @@ ensure_pointer_focus (MetaAiWaylandSeat  *ai_seat,
     }
 }
 
-static gboolean
-client_has_seat1_keyboard (MetaAiWaylandSeat *ai_seat,
-                           struct wl_client  *client,
-                           struct wl_list   **out_list)
-{
-  AiSeatClient *ac = g_hash_table_lookup (ai_seat->clients, client);
-
-  if (ac && !wl_list_empty (&ac->keyboard_resources))
-    {
-      *out_list = &ac->keyboard_resources;
-      return TRUE;
-    }
-  return FALSE;
-}
-
 static void
 ensure_keyboard_focus (MetaAiWaylandSeat  *ai_seat,
                        MetaWaylandSurface *surface)
@@ -366,21 +267,13 @@ ensure_keyboard_focus (MetaAiWaylandSeat  *ai_seat,
 
   if (ai_seat->keyboard_focus && ai_seat->keyboard_focus->resource)
     {
-      struct wl_client *old_client = wl_resource_get_client (ai_seat->keyboard_focus->resource);
-      struct wl_list *old_list = NULL;
       uint32_t serial = wl_display_next_serial (display);
-
-      if (client_has_seat1_keyboard (ai_seat, old_client, &old_list))
-        {
-          struct wl_resource *res;
-          wl_resource_for_each (res, old_list)
-            wl_keyboard_send_leave (res, serial, ai_seat->keyboard_focus->resource);
-        }
-      else if (ai_seat->compositor->seat && ai_seat->compositor->seat->keyboard)
-        {
-          meta_wayland_keyboard_ai_send_leave (ai_seat->compositor->seat->keyboard,
-                                               ai_seat->keyboard_focus, serial);
-        }
+      if (ai_seat->base.keyboard)
+        meta_wayland_keyboard_ai_send_leave (ai_seat->base.keyboard,
+                                             ai_seat->keyboard_focus, serial);
+      if (ai_seat->compositor->seat && ai_seat->compositor->seat->keyboard)
+        meta_wayland_keyboard_ai_send_leave (ai_seat->compositor->seat->keyboard,
+                                             ai_seat->keyboard_focus, serial);
 
       wl_list_remove (&ai_seat->keyboard_focus_destroy.link);
       wl_list_init (&ai_seat->keyboard_focus_destroy.link);
@@ -389,31 +282,15 @@ ensure_keyboard_focus (MetaAiWaylandSeat  *ai_seat,
 
   if (surface && surface->resource)
     {
-      struct wl_client *client = wl_resource_get_client (surface->resource);
-      struct wl_list *list = NULL;
       uint32_t serial = wl_display_next_serial (display);
-      struct wl_array empty_keys;
 
-      wl_array_init (&empty_keys);
       ai_seat->keyboard_focus = surface;
       wl_resource_add_destroy_listener (surface->resource, &ai_seat->keyboard_focus_destroy);
 
-      if (client_has_seat1_keyboard (ai_seat, client, &list))
-        {
-          struct wl_resource *res;
-          wl_resource_for_each (res, list)
-            {
-              wl_keyboard_send_enter (res, serial, surface->resource, &empty_keys);
-              wl_keyboard_send_modifiers (res, serial, 0, 0, 0, 0);
-            }
-        }
-      else if (ai_seat->compositor->seat && ai_seat->compositor->seat->keyboard)
-        {
-          meta_wayland_keyboard_ai_send_enter (ai_seat->compositor->seat->keyboard,
-                                               surface, serial);
-        }
-
-      wl_array_release (&empty_keys);
+      if (ai_seat->base.keyboard)
+        meta_wayland_keyboard_ai_send_enter (ai_seat->base.keyboard, surface, serial);
+      if (ai_seat->compositor->seat && ai_seat->compositor->seat->keyboard)
+        meta_wayland_keyboard_ai_send_enter (ai_seat->compositor->seat->keyboard, surface, serial);
     }
 }
 
@@ -426,10 +303,6 @@ meta_ai_wayland_seat_new (MetaWaylandCompositor *compositor)
   ai_seat = g_new0 (MetaAiWaylandSeat, 1);
   ai_seat->compositor = compositor;
 
-  /* Initialize embedded MetaWaylandSeat so every Mutter Wayland protocol
-   * (wl_data_device, zwp_primary_selection_v1, zwp_text_input_v3, xdg_shell,
-   * tablet_manager, etc.) operates cleanly on seat1 with isolated state.
-   */
   seat = &ai_seat->base;
   seat->compositor = compositor;
   wl_list_init (&seat->base_resource_list);
@@ -444,11 +317,14 @@ meta_ai_wayland_seat_new (MetaWaylandCompositor *compositor)
   seat->pointer_warp = meta_wayland_pointer_warp_new (seat);
   meta_wayland_data_device_init (&seat->data_device, seat);
   meta_wayland_data_device_primary_init (&seat->primary_data_device, seat);
+
+  meta_wayland_pointer_enable (seat->pointer);
+  meta_wayland_keyboard_enable (seat->keyboard);
   seat->capabilities = WL_SEAT_CAPABILITY_POINTER | WL_SEAT_CAPABILITY_KEYBOARD;
+
   if (compositor && compositor->tablet_manager)
     seat->tablet_seat = meta_wayland_tablet_manager_ensure_seat (compositor->tablet_manager, seat);
 
-  ai_seat->clients = g_hash_table_new_full (NULL, NULL, NULL, ai_seat_client_free);
   ai_seat->pressed_buttons = g_array_new (FALSE, FALSE, sizeof (uint32_t));
   ai_seat->pressed_keys = g_array_new (FALSE, FALSE, sizeof (uint32_t));
 
@@ -478,9 +354,13 @@ meta_ai_wayland_seat_free (MetaAiWaylandSeat *ai_seat)
   meta_ai_wayland_seat_release_all (ai_seat);
 
   g_clear_pointer (&ai_seat->seat_global, wl_global_destroy);
-  g_clear_pointer (&ai_seat->clients, g_hash_table_destroy);
   g_clear_pointer (&ai_seat->pressed_buttons, g_array_unref);
   g_clear_pointer (&ai_seat->pressed_keys, g_array_unref);
+
+  if (ai_seat->base.pointer)
+    meta_wayland_pointer_disable (ai_seat->base.pointer);
+  if (ai_seat->base.keyboard)
+    meta_wayland_keyboard_disable (ai_seat->base.keyboard);
 
   g_clear_object (&ai_seat->base.pointer);
   g_clear_object (&ai_seat->base.keyboard);
@@ -613,24 +493,23 @@ meta_ai_wayland_seat_key_event (MetaAiWaylandSeat  *ai_seat,
                                 uint32_t            keyval,
                                 gboolean            pressed)
 {
-  struct wl_client *client;
-  struct wl_list *list = NULL;
   uint32_t keycode = 0;
   uint32_t serial;
+  uint32_t t;
 
   if (!ai_seat || !surface || !surface->resource)
     return FALSE;
 
-  if (!ai_seat->compositor->seat || !ai_seat->compositor->seat->keyboard)
+  if (!ai_seat->base.keyboard)
     return FALSE;
 
-  if (!meta_wayland_keyboard_find_keycode_for_keyval (ai_seat->compositor->seat->keyboard,
+  if (!meta_wayland_keyboard_find_keycode_for_keyval (ai_seat->base.keyboard,
                                                       keyval, &keycode))
     return FALSE;
 
   ensure_keyboard_focus (ai_seat, surface);
-  client = wl_resource_get_client (surface->resource);
   serial = wl_display_next_serial (ai_seat->compositor->wayland_display);
+  t = now_ms ();
 
   if (pressed)
     {
@@ -648,21 +527,16 @@ meta_ai_wayland_seat_key_event (MetaAiWaylandSeat  *ai_seat,
         }
     }
 
-  if (client_has_seat1_keyboard (ai_seat, client, &list))
-    {
-      struct wl_resource *res;
-      wl_resource_for_each (res, list)
-        {
-          wl_keyboard_send_key (res, serial, now_ms (), keycode,
-                                pressed ? WL_KEYBOARD_KEY_STATE_PRESSED
-                                        : WL_KEYBOARD_KEY_STATE_RELEASED);
-        }
-      return TRUE;
-    }
+  /* Prefer native seat1 wl_keyboard; fall back to seat0 per-client routing */
+  if (meta_wayland_keyboard_ai_send_key (ai_seat->base.keyboard,
+                                         surface, serial, t, keycode, pressed))
+    return TRUE;
 
-  /* Hybrid fallback: route key event directly to client's seat0 wl_keyboard resources */
-  return meta_wayland_keyboard_ai_send_key (ai_seat->compositor->seat->keyboard,
-                                            surface, serial, now_ms (), keycode, pressed);
+  if (ai_seat->compositor->seat && ai_seat->compositor->seat->keyboard)
+    return meta_wayland_keyboard_ai_send_key (ai_seat->compositor->seat->keyboard,
+                                              surface, serial, t, keycode, pressed);
+
+  return FALSE;
 }
 
 void
@@ -692,23 +566,19 @@ meta_ai_wayland_seat_release_all (MetaAiWaylandSeat *ai_seat)
 
   if (ai_seat->keyboard_focus && ai_seat->keyboard_focus->resource)
     {
-      struct wl_client *client = wl_resource_get_client (ai_seat->keyboard_focus->resource);
-      struct wl_list *list = NULL;
       for (guint i = 0; i < ai_seat->pressed_keys->len; i++)
         {
           uint32_t kc = g_array_index (ai_seat->pressed_keys, uint32_t, i);
           uint32_t serial = wl_display_next_serial (ai_seat->compositor->wayland_display);
-          if (client_has_seat1_keyboard (ai_seat, client, &list))
+          if (!ai_seat->base.keyboard ||
+              !meta_wayland_keyboard_ai_send_key (ai_seat->base.keyboard,
+                                                  ai_seat->keyboard_focus, serial,
+                                                  now_ms (), kc, FALSE))
             {
-              struct wl_resource *res;
-              wl_resource_for_each (res, list)
-                wl_keyboard_send_key (res, serial, now_ms (), kc, WL_KEYBOARD_KEY_STATE_RELEASED);
-            }
-          else if (ai_seat->compositor->seat && ai_seat->compositor->seat->keyboard)
-            {
-              meta_wayland_keyboard_ai_send_key (ai_seat->compositor->seat->keyboard,
-                                                 ai_seat->keyboard_focus, serial,
-                                                 now_ms (), kc, FALSE);
+              if (ai_seat->compositor->seat && ai_seat->compositor->seat->keyboard)
+                meta_wayland_keyboard_ai_send_key (ai_seat->compositor->seat->keyboard,
+                                                   ai_seat->keyboard_focus, serial,
+                                                   now_ms (), kc, FALSE);
             }
         }
     }
