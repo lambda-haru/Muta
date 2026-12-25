@@ -42,11 +42,18 @@ fi
 if [[ "$ACTION" == "all" || "$ACTION" == "compile" ]]; then
   echo "=== Compiling Mutter ==="
   meson compile -C "$BUILD_DIR"
+  echo "=== Compiling libmuta-gir-redirect.so ==="
+  gcc -shared -fPIC -O2 -Wall -Wextra \
+    -o "$BUILD_DIR/libmuta-gir-redirect.so" \
+    "$ROOT_DIR/scripts/muta-gir-redirect.c" -ldl
 fi
 
 if [[ "$ACTION" == "all" || "$ACTION" == "install" ]]; then
   echo "=== Installing Mutter to $PREFIX ==="
   meson install -C "$BUILD_DIR"
+  if [[ -f "$BUILD_DIR/libmuta-gir-redirect.so" ]]; then
+    install -m 755 "$BUILD_DIR/libmuta-gir-redirect.so" "$PREFIX/lib/x86_64-linux-gnu/libmuta-gir-redirect.so"
+  fi
   echo "=== Done ==="
   ls -la "$PREFIX/lib/x86_64-linux-gnu/mutter-18/" 2>/dev/null || ls -la "$PREFIX/lib/"
 fi
