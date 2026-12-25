@@ -18,11 +18,16 @@
 #include <string.h>
 #include <wayland-server.h>
 
+#include "wayland/meta-wayland-data-device.h"
+#include "wayland/meta-wayland-data-device-primary.h"
 #include "wayland/meta-wayland-keyboard.h"
 #include "wayland/meta-wayland-pointer.h"
 #include "wayland/meta-wayland-private.h"
 #include "wayland/meta-wayland-seat.h"
 #include "wayland/meta-wayland-surface-private.h"
+#include "wayland/meta-wayland-tablet-manager.h"
+#include "wayland/meta-wayland-tablet-seat.h"
+#include "wayland/meta-wayland-text-input.h"
 
 #define META_AI_WL_SEAT_VERSION 8
 
@@ -35,6 +40,11 @@ typedef struct
 
 struct _MetaAiWaylandSeat
 {
+  /* MUST be first member: Mutter's Wayland protocol handlers cast
+   * wl_resource_get_user_data(seat_resource) to (MetaWaylandSeat *).
+   */
+  MetaWaylandSeat base;
+
   MetaWaylandCompositor *compositor;
   struct wl_global *seat_global;
   GHashTable *clients; /* struct wl_client * -> AiSeatClient * */
@@ -212,7 +222,8 @@ bind_ai_seat (struct wl_client *client,
   struct wl_resource *resource;
 
   resource = wl_resource_create (client, &wl_seat_interface, version, id);
-  wl_resource_set_implementation (resource, &ai_seat_interface, ai_seat, NULL);
+  wl_resource_set_implementation (resource, &ai_seat_interface, ai_seat, unbind_resource);
+  wl_list_insert (&ai_seat->base.base_resource_list, wl_resource_get_link (resource));
 
   wl_seat_send_capabilities (resource,
                              WL_SEAT_CAPABILITY_POINTER |
@@ -410,9 +421,33 @@ MetaAiWaylandSeat *
 meta_ai_wayland_seat_new (MetaWaylandCompositor *compositor)
 {
   MetaAiWaylandSeat *ai_seat;
+  MetaWaylandSeat *seat;
 
   ai_seat = g_new0 (MetaAiWaylandSeat, 1);
   ai_seat->compositor = compositor;
+
+  /* Initialize embedded MetaWaylandSeat so every Mutter Wayland protocol
+   * (wl_data_device, zwp_primary_selection_v1, zwp_text_input_v3, xdg_shell,
+   * tablet_manager, etc.) operates cleanly on seat1 with isolated state.
+   */
+  seat = &ai_seat->base;
+  seat->compositor = compositor;
+  wl_list_init (&seat->base_resource_list);
+  seat->wl_display = compositor ? compositor->wayland_display : NULL;
+  if (compositor && compositor->seat)
+    seat->clutter_seat = compositor->seat->clutter_seat;
+
+  seat->pointer = g_object_new (META_TYPE_WAYLAND_POINTER, "seat", seat, NULL);
+  seat->keyboard = g_object_new (META_TYPE_WAYLAND_KEYBOARD, "seat", seat, NULL);
+  seat->touch = g_object_new (META_TYPE_WAYLAND_TOUCH, "seat", seat, NULL);
+  seat->text_input = meta_wayland_text_input_new (seat);
+  seat->pointer_warp = meta_wayland_pointer_warp_new (seat);
+  meta_wayland_data_device_init (&seat->data_device, seat);
+  meta_wayland_data_device_primary_init (&seat->primary_data_device, seat);
+  seat->capabilities = WL_SEAT_CAPABILITY_POINTER | WL_SEAT_CAPABILITY_KEYBOARD;
+  if (compositor && compositor->tablet_manager)
+    seat->tablet_seat = meta_wayland_tablet_manager_ensure_seat (compositor->tablet_manager, seat);
+
   ai_seat->clients = g_hash_table_new_full (NULL, NULL, NULL, ai_seat_client_free);
   ai_seat->pressed_buttons = g_array_new (FALSE, FALSE, sizeof (uint32_t));
   ai_seat->pressed_keys = g_array_new (FALSE, FALSE, sizeof (uint32_t));
@@ -446,6 +481,13 @@ meta_ai_wayland_seat_free (MetaAiWaylandSeat *ai_seat)
   g_clear_pointer (&ai_seat->clients, g_hash_table_destroy);
   g_clear_pointer (&ai_seat->pressed_buttons, g_array_unref);
   g_clear_pointer (&ai_seat->pressed_keys, g_array_unref);
+
+  g_clear_object (&ai_seat->base.pointer);
+  g_clear_object (&ai_seat->base.keyboard);
+  g_clear_object (&ai_seat->base.touch);
+  g_clear_pointer (&ai_seat->base.text_input, meta_wayland_text_input_destroy);
+  g_clear_pointer (&ai_seat->base.pointer_warp, meta_wayland_pointer_warp_destroy);
+
   g_free (ai_seat);
 }
 
