@@ -74,6 +74,7 @@ class ExecResult:
 def build_bwrap_argv(
     policy: PolicyConfig,
     *,
+    session_id: str = "default",
     initial_cwd: str | None = None,
     shell_cmd: list[str] | None = None,
 ) -> list[str]:
@@ -162,7 +163,9 @@ def build_bwrap_argv(
         "--setenv", "USER", user,
         "--setenv", "TERM", "xterm-256color",
         "--setenv", "MUTA_SANDBOX", "1",
+        "--setenv", "MUTA_SESSION_ID", session_id,
         "--setenv", "PS1", r"muta:\w\$ ",
+        "--setenv", "PROMPT_COMMAND", r'printf "\033]0;Muta Console (%s): %s\007" "${MUTA_SESSION_ID:-default}" "$PWD"',
     ])
 
     args.extend(shell_cmd or ["/bin/bash", "--norc", "--noprofile", "-i"])
@@ -223,7 +226,7 @@ class BwrapPtySession:
 
     def _start_process(self, policy: PolicyConfig, *, initial_cwd: str | None) -> None:
         if self.use_bwrap:
-            argv = build_bwrap_argv(policy, initial_cwd=initial_cwd)
+            argv = build_bwrap_argv(policy, session_id=self.session_id, initial_cwd=initial_cwd)
         else:
             argv = ["/bin/bash", "--norc", "--noprofile", "-i"]
 
@@ -338,14 +341,19 @@ class BwrapPtySession:
                 continue
             except OSError:
                 break
-            # Replay recent buffer so attached terminal sees context
+            # Replay recent buffer cleanly (strip internal __MUTA_ sentinel lines)
             _, recent = self.read_buffer(0)
             if recent:
-                try:
-                    conn.sendall(recent[-8192:].encode("utf-8", errors="replace"))
-                except OSError:
-                    conn.close()
-                    continue
+                visible_lines = [
+                    ln for ln in recent[-8192:].splitlines(keepends=True)
+                    if "__MUTA_" not in ln and "__muta_err=" not in ln and "enable-bracketed-paste" not in ln
+                ]
+                if visible_lines:
+                    try:
+                        conn.sendall("".join(visible_lines).encode("utf-8", errors="replace"))
+                    except OSError:
+                        conn.close()
+                        continue
             with self._clients_lock:
                 self._clients.append(conn)
             threading.Thread(

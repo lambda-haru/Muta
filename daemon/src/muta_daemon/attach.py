@@ -22,6 +22,9 @@ def main() -> int:
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     sock.connect(str(sock_path))
 
+    # Set a clean terminal/window title via OSC 0 (works in ptyxis/VTE and all terminals)
+    os.write(sys.stdout.fileno(), f"\x1b]0;Muta Console ({session_id})\x07".encode("utf-8"))
+
     stdin_fd = sys.stdin.fileno()
     is_tty = os.isatty(stdin_fd)
     old_settings = termios.tcgetattr(stdin_fd) if is_tty else None
