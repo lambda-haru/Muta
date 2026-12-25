@@ -104,6 +104,8 @@ class AgentDriver(ABC):
 
     def __init__(self) -> None:
         self.model: str = ""
+        self._session_id: str = ""
+        self._history_messages: list[dict[str, Any]] = []
 
     def is_available(self) -> bool:
         return True
@@ -113,6 +115,15 @@ class AgentDriver(ABC):
 
     def set_model(self, model_id: str) -> None:
         self.model = model_id.strip()
+
+    def set_session_context(
+        self,
+        session_id: str = "",
+        history_messages: list[dict[str, Any]] | None = None,
+    ) -> None:
+        """Bind driver to a specific persisted chat thread before submitting a turn."""
+        self._session_id = session_id.strip()
+        self._history_messages = list(history_messages or [])
 
     def list_models(self, refresh: bool = False) -> list[dict[str, str]]:
         return [{"id": "", "label": "Default"}]
@@ -170,6 +181,8 @@ class _SubprocessCliDriver(AgentDriver):
         self.stop()
         with self._lock:
             self._has_turn = False
+            self._session_id = ""
+            self._history_messages = []
 
     def stop(self) -> None:
         with self._lock:
@@ -183,6 +196,7 @@ class _SubprocessCliDriver(AgentDriver):
         on_message: EventCallback,
         *,
         timeout_sec: int = 135,
+        json_response: bool = False,
     ) -> None:
         with self._lock:
             self._cancelled = False
@@ -220,14 +234,37 @@ class _SubprocessCliDriver(AgentDriver):
                 if proc.returncode == 0:
                     with self._lock:
                         self._has_turn = True
-                if stdout.strip():
+                raw_out = stdout.strip()
+                if raw_out:
+                    reply_text = raw_out
+                    extra_meta: dict[str, Any] = {}
+                    if json_response:
+                        try:
+                            # Handle any leading non-JSON lines cleanly
+                            json_line = raw_out
+                            if not json_line.startswith("{"):
+                                brace = raw_out.find("{")
+                                if brace >= 0:
+                                    json_line = raw_out[brace:]
+                            parsed = json.loads(json_line)
+                            if isinstance(parsed, dict):
+                                if parsed.get("response"):
+                                    reply_text = str(parsed["response"]).strip()
+                                if parsed.get("conversation_id"):
+                                    cid = str(parsed["conversation_id"]).strip()
+                                    extra_meta["backend_session_id"] = cid
+                                    with self._lock:
+                                        self._session_id = cid
+                        except Exception:
+                            reply_text = raw_out
                     on_message(
                         "assistant",
-                        stdout.strip(),
+                        reply_text,
                         {
                             "driver": self.name,
                             "model": self.model or "auto",
                             "exit_code": str(proc.returncode),
+                            **extra_meta,
                         },
                     )
                 else:
@@ -399,7 +436,7 @@ class AgyCliDriver(_SubprocessCliDriver):
 
         prompt = _build_desktop_prompt(text, attached_window_ids)
         with self._lock:
-            continue_flag = self._has_turn
+            conv_id = self._session_id
 
         argv = [
             exe,
@@ -407,17 +444,19 @@ class AgyCliDriver(_SubprocessCliDriver):
             "--dangerously-skip-permissions",
             "--mode",
             self.mode,
+            "--output-format",
+            "json",
             "--print-timeout",
             "120s",
             "-p",
             prompt,
         ]
-        if continue_flag:
-            argv.append("-c")
+        if conv_id:
+            argv.extend(["--conversation", conv_id])
         if self.model:
             argv.extend(["--model", self.model])
 
-        self._run_subprocess(argv, on_message, timeout_sec=135)
+        self._run_subprocess(argv, on_message, timeout_sec=135, json_response=True)
 
 
 class CodexCliDriver(_SubprocessCliDriver):
@@ -572,6 +611,27 @@ class GeminiApiDriver(AgentDriver):
     def reset_session(self) -> None:
         with self._lock:
             self._history.clear()
+            self._session_id = ""
+            self._history_messages = []
+
+    def set_session_context(
+        self,
+        session_id: str = "",
+        history_messages: list[dict[str, Any]] | None = None,
+    ) -> None:
+        super().set_session_context(session_id, history_messages)
+        rebuilt: list[dict[str, Any]] = []
+        for m in history_messages or []:
+            role = m.get("role")
+            txt = str(m.get("text") or "").strip()
+            if not txt:
+                continue
+            if role == "user":
+                rebuilt.append({"role": "user", "parts": [{"text": txt}]})
+            elif role == "assistant":
+                rebuilt.append({"role": "model", "parts": [{"text": txt}]})
+        with self._lock:
+            self._history = rebuilt[-24:]
 
     def stop(self) -> None:
         with self._lock:

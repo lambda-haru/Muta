@@ -25,7 +25,12 @@ def test_mcp_to_daemon_over_real_dbus(tmp_path: Path) -> None:
     policy.set_allowed_dirs([(str(work), "rw")])
     audit = AuditLogger(tmp_path / "audit.jsonl")
 
-    daemon = MutaDaemonService(policy=policy, audit=audit, use_bwrap=False)
+    daemon = MutaDaemonService(
+        policy=policy,
+        audit=audit,
+        chat_store_path=tmp_path / "chats.json",
+        use_bwrap=False,
+    )
     daemon.start()
 
     thread = threading.Thread(target=loop.run, daemon=True)
@@ -151,6 +156,125 @@ def test_mcp_to_daemon_over_real_dbus(tmp_path: Path) -> None:
             None,
         )
         assert daemon.agents.active().get_model() == "gemini-2.5-pro"
+
+        # 10. Multi-thread persistent chat history & switching over D-Bus
+        conn.call_sync(
+            DAEMON_BUS_NAME,
+            "/org/muta/AiDesktop/Daemon",
+            DAEMON_BUS_NAME,
+            "SetAgentDriver",
+            GLib.Variant("(s)", ("mock",)),
+            None,
+            Gio.DBusCallFlags.NONE,
+            5000,
+            None,
+        )
+        (t1_raw,) = conn.call_sync(
+            DAEMON_BUS_NAME,
+            "/org/muta/AiDesktop/Daemon",
+            DAEMON_BUS_NAME,
+            "CreateChatThread",
+            None,
+            None,
+            Gio.DBusCallFlags.NONE,
+            5000,
+            None,
+        ).unpack()
+        t1 = json.loads(t1_raw)
+        conn.call_sync(
+            DAEMON_BUS_NAME,
+            "/org/muta/AiDesktop/Daemon",
+            DAEMON_BUS_NAME,
+            "SubmitChat",
+            GLib.Variant("(sat)", ("First thread hello", [])),
+            None,
+            Gio.DBusCallFlags.NONE,
+            5000,
+            None,
+        )
+        daemon.chats.set_backend_session_id(t1["id"], "agy-conv-uuid-1")
+
+        # Create second thread & send a message there
+        (t2_raw,) = conn.call_sync(
+            DAEMON_BUS_NAME,
+            "/org/muta/AiDesktop/Daemon",
+            DAEMON_BUS_NAME,
+            "CreateChatThread",
+            None,
+            None,
+            Gio.DBusCallFlags.NONE,
+            5000,
+            None,
+        ).unpack()
+        t2 = json.loads(t2_raw)
+        assert t2["id"] != t1["id"]
+        conn.call_sync(
+            DAEMON_BUS_NAME,
+            "/org/muta/AiDesktop/Daemon",
+            DAEMON_BUS_NAME,
+            "SubmitChat",
+            GLib.Variant("(sat)", ("Second thread question", [])),
+            None,
+            Gio.DBusCallFlags.NONE,
+            5000,
+            None,
+        )
+
+        # List threads shows both threads, switch back to t1 restores messages & backend_session_id
+        (list_raw,) = conn.call_sync(
+            DAEMON_BUS_NAME,
+            "/org/muta/AiDesktop/Daemon",
+            DAEMON_BUS_NAME,
+            "ListChatThreads",
+            None,
+            None,
+            Gio.DBusCallFlags.NONE,
+            5000,
+            None,
+        ).unpack()
+        listed = json.loads(list_raw)
+        assert len(listed["threads"]) == 2
+        assert listed["active_id"] == t2["id"]
+
+        (sel_raw,) = conn.call_sync(
+            DAEMON_BUS_NAME,
+            "/org/muta/AiDesktop/Daemon",
+            DAEMON_BUS_NAME,
+            "SelectChatThread",
+            GLib.Variant("(s)", (t1["id"],)),
+            None,
+            Gio.DBusCallFlags.NONE,
+            5000,
+            None,
+        ).unpack()
+        sel = json.loads(sel_raw)
+        assert sel["id"] == t1["id"]
+        assert sel["title"] == "First thread hello"
+        assert sel["backend_session_id"] == "agy-conv-uuid-1"
+        assert len(sel["messages"]) >= 2
+
+        # Delete second thread
+        (del_ok,) = conn.call_sync(
+            DAEMON_BUS_NAME,
+            "/org/muta/AiDesktop/Daemon",
+            DAEMON_BUS_NAME,
+            "DeleteChatThread",
+            GLib.Variant("(s)", (t2["id"],)),
+            None,
+            Gio.DBusCallFlags.NONE,
+            5000,
+            None,
+        ).unpack()
+        assert del_ok is True
+
+        # Verify persistence across ChatStore reload
+        from muta_daemon.chat_store import ChatStore
+
+        reloaded = ChatStore(path=tmp_path / "chats.json")
+        assert reloaded.active_id == t1["id"]
+        t1_reloaded = reloaded.get_thread(t1["id"])
+        assert t1_reloaded is not None
+        assert t1_reloaded["backend_session_id"] == "agy-conv-uuid-1"
     finally:
         daemon.stop()
         GLib.idle_add(loop.quit)

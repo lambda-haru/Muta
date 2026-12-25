@@ -176,6 +176,65 @@ export class DaemonClient {
     await this._callAsync('ResetChatSession', null);
   }
 
+  async listChatThreads(): Promise<{
+    active_id: string;
+    threads: Array<{
+      id: string;
+      title: string;
+      updated_at: number;
+      updated_label: string;
+      driver: string;
+      model: string;
+      has_backend_session: boolean;
+      message_count: number;
+      preview: string;
+    }>;
+  }> {
+    const [raw] = await this._callAsync('ListChatThreads', null);
+    return JSON.parse(raw);
+  }
+
+  async getChatThread(threadId = ''): Promise<{
+    id: string;
+    title: string;
+    driver: string;
+    model: string;
+    backend_session_id: string;
+    messages: Array<{ role: string; text: string; timestamp?: string; meta?: Record<string, string> }>;
+  }> {
+    const [raw] = await this._callAsync('GetChatThread', new GLib.Variant('(s)', [threadId]));
+    return JSON.parse(raw);
+  }
+
+  async createChatThread(): Promise<{
+    id: string;
+    title: string;
+    driver: string;
+    model: string;
+    backend_session_id: string;
+    messages: Array<{ role: string; text: string; timestamp?: string; meta?: Record<string, string> }>;
+  }> {
+    const [raw] = await this._callAsync('CreateChatThread', null);
+    return JSON.parse(raw);
+  }
+
+  async selectChatThread(threadId: string): Promise<{
+    id: string;
+    title: string;
+    driver: string;
+    model: string;
+    backend_session_id: string;
+    messages: Array<{ role: string; text: string; timestamp?: string; meta?: Record<string, string> }>;
+  }> {
+    const [raw] = await this._callAsync('SelectChatThread', new GLib.Variant('(s)', [threadId]));
+    return JSON.parse(raw);
+  }
+
+  async deleteChatThread(threadId: string): Promise<boolean> {
+    const [ok] = await this._callAsync('DeleteChatThread', new GLib.Variant('(s)', [threadId]));
+    return Boolean(ok);
+  }
+
   async resolveApproval(
     reqId: string,
     approved: boolean,

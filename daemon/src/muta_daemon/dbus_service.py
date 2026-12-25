@@ -6,6 +6,7 @@ import json
 import threading
 import time
 import uuid
+from pathlib import Path
 from typing import Any
 
 from gi.repository import Gio, GLib
@@ -14,6 +15,7 @@ from .a11y import A11yService
 from .agent_driver import AgentDriverRegistry
 from .audit import AuditLogger
 from .capture import CaptureService, FallbackMockCaptureBackend, RawFrame
+from .chat_store import ChatStore
 from .compositor_client import COMPOSITOR_BUS_NAME, COMPOSITOR_IFACE, COMPOSITOR_OBJ_PATH, CompositorClient
 from .console import ConsoleManager
 from .errors import (
@@ -149,6 +151,24 @@ DAEMON_INTROSPECTION_XML = f"""
     </method>
     <method name='StopChat'/>
     <method name='ResetChatSession'/>
+    <method name='ListChatThreads'>
+      <arg type='s' name='threads_json' direction='out'/>
+    </method>
+    <method name='GetChatThread'>
+      <arg type='s' name='thread_id' direction='in'/>
+      <arg type='s' name='thread_json' direction='out'/>
+    </method>
+    <method name='CreateChatThread'>
+      <arg type='s' name='thread_json' direction='out'/>
+    </method>
+    <method name='SelectChatThread'>
+      <arg type='s' name='thread_id' direction='in'/>
+      <arg type='s' name='thread_json' direction='out'/>
+    </method>
+    <method name='DeleteChatThread'>
+      <arg type='s' name='thread_id' direction='in'/>
+      <arg type='b' name='ok' direction='out'/>
+    </method>
     <method name='RequestApproval'>
       <arg type='s' name='category' direction='in'/>
       <arg type='s' name='summary' direction='in'/>
@@ -229,10 +249,12 @@ class MutaDaemonService:
         *,
         policy: PolicyEngine | None = None,
         audit: AuditLogger | None = None,
+        chat_store_path: Path | None = None,
         use_bwrap: bool = True,
     ) -> None:
         self.policy = policy or PolicyEngine()
         self.audit = audit or AuditLogger()
+        self.chats = ChatStore(path=chat_store_path)
         self.console = ConsoleManager(self.policy, self.audit, use_bwrap=use_bwrap)
         self.a11y = A11yService()
         self.agents = AgentDriverRegistry()
@@ -619,7 +641,38 @@ class MutaDaemonService:
 
         if method == "SubmitChat":
             text, attached = str(args[0]), [int(x) for x in args[1]]
-            self.agents.active().submit(text, attached, self._emit_chat_message)
+            drv = self.agents.active()
+            thread = self.chats.ensure_active(driver=self.agents.active_name, model=drv.get_model())
+            thread_id = thread.id
+            prior_messages = list(thread.messages)
+            backend_sid = thread.backend_session_id
+            self.chats.append_message(
+                thread_id,
+                "user",
+                text,
+                {"thread_id": thread_id},
+                driver=self.agents.active_name,
+                model=drv.get_model(),
+            )
+            drv.set_session_context(backend_sid, prior_messages)
+
+            def _on_thread_msg(role: str, msg_text: str, meta: dict[str, Any]) -> None:
+                enriched = {**meta, "thread_id": thread_id}
+                bsid = str(enriched.get("backend_session_id") or "").strip()
+                if bsid:
+                    self.chats.set_backend_session_id(thread_id, bsid)
+                if not (role == "system" and enriched.get("status") == "running"):
+                    self.chats.append_message(
+                        thread_id,
+                        role,
+                        msg_text,
+                        enriched,
+                        driver=str(enriched.get("driver") or self.agents.active_name),
+                        model=str(enriched.get("model") or drv.get_model()),
+                    )
+                self._emit_chat_message(role, msg_text, enriched)
+
+            drv.submit(text, attached, _on_thread_msg)
             return None
 
         if method == "SetAgentDriver":
@@ -649,8 +702,45 @@ class MutaDaemonService:
             return None
 
         if method == "ResetChatSession":
-            self.agents.active().reset_session()
+            drv = self.agents.active()
+            drv.reset_session()
+            self.chats.create_thread(driver=self.agents.active_name, model=drv.get_model())
             return None
+
+        if method == "ListChatThreads":
+            return GLib.Variant("(s)", (json.dumps(self.chats.list_threads(), ensure_ascii=False),))
+
+        if method == "GetChatThread":
+            tid = str(args[0]).strip() or None
+            thread_dict = self.chats.get_thread(tid)
+            if thread_dict is None:
+                drv = self.agents.active()
+                thread_dict = self.chats.ensure_active(
+                    driver=self.agents.active_name, model=drv.get_model()
+                ).to_dict()
+            return GLib.Variant("(s)", (json.dumps(thread_dict, ensure_ascii=False),))
+
+        if method == "CreateChatThread":
+            drv = self.agents.active()
+            drv.reset_session()
+            thread = self.chats.create_thread(driver=self.agents.active_name, model=drv.get_model())
+            return GLib.Variant("(s)", (json.dumps(thread.to_dict(), ensure_ascii=False),))
+
+        if method == "SelectChatThread":
+            tid = str(args[0]).strip()
+            drv = self.agents.active()
+            drv.stop()
+            thread_dict = self.chats.select_thread(tid)
+            drv.set_session_context(
+                str(thread_dict.get("backend_session_id") or ""),
+                list(thread_dict.get("messages") or []),
+            )
+            return GLib.Variant("(s)", (json.dumps(thread_dict, ensure_ascii=False),))
+
+        if method == "DeleteChatThread":
+            tid = str(args[0]).strip()
+            ok = self.chats.delete_thread(tid)
+            return GLib.Variant("(b)", (ok,))
 
         if method == "RequestApproval":
             category, summary, detail, timeout_ms = str(args[0]), str(args[1]), dict(args[2]), int(args[3])

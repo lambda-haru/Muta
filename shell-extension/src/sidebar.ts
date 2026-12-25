@@ -65,6 +65,20 @@ export class MutaSidebar {
   private _thinkingLabel: any = null;
   private _approvals: ApprovalRequest[] = [];
   private _chatLog: ChatMessage[] = [];
+  private _activeThreadId = '';
+  private _activeThreadTitle = '新しいチャット';
+  private _chatThreads: Array<{
+    id: string;
+    title: string;
+    updated_at: number;
+    updated_label: string;
+    driver: string;
+    model: string;
+    has_backend_session: boolean;
+    message_count: number;
+    preview: string;
+  }> = [];
+  private _historyOpen = false;
   private _consoleLog = '';
   private _monitorsChangedId = 0;
   private _stageCaptureId = 0;
@@ -408,6 +422,17 @@ export class MutaSidebar {
   }
 
   appendChatMessage(role: string, text: string, meta: Record<string, string> = {}): void {
+    const incomingThread = meta.thread_id || '';
+    if (incomingThread && this._activeThreadId && incomingThread !== this._activeThreadId) {
+      if (role !== 'user' && meta.status !== 'running') {
+        this._refreshChatThreads();
+      }
+      return;
+    }
+    if (incomingThread && !this._activeThreadId) {
+      this._activeThreadId = incomingThread;
+    }
+
     if (role === 'system' && meta.status === 'running') {
       this._startThinking(text);
       return;
@@ -419,12 +444,67 @@ export class MutaSidebar {
     const hh = String(now.getHours()).padStart(2, '0');
     const mm = String(now.getMinutes()).padStart(2, '0');
     this._chatLog.push({ role, text, meta, timestamp: `${hh}:${mm}` });
-    if (this._chatLog.length > 100) {
+    if (this._chatLog.length > 200) {
       this._chatLog.shift();
     }
+    if (this._activeTab === 'chat' && !this._historyOpen) {
+      this.render();
+    }
+  }
+
+  private _applyLoadedThread(thread: {
+    id: string;
+    title: string;
+    messages: Array<{ role: string; text: string; timestamp?: string; meta?: Record<string, string> }>;
+  }): void {
+    this._activeThreadId = thread.id || '';
+    this._activeThreadTitle = thread.title || '新しいチャット';
+    this._chatLog = (thread.messages || []).map((m) => ({
+      role: m.role,
+      text: m.text,
+      timestamp: m.timestamp || '',
+      meta: m.meta || {},
+    }));
     if (this._activeTab === 'chat') {
       this.render();
     }
+  }
+
+  private _loadActiveChatThread(): void {
+    this._daemon
+      .getChatThread('')
+      .then((t) => this._applyLoadedThread(t))
+      .catch(() => {});
+  }
+
+  private _refreshChatThreads(): void {
+    this._daemon
+      .listChatThreads()
+      .then((res) => {
+        if (res.active_id) this._activeThreadId = res.active_id;
+        this._chatThreads = Array.isArray(res.threads) ? res.threads : [];
+        if (this._activeTab === 'chat' && this._historyOpen) {
+          this.render();
+        }
+      })
+      .catch(() => {});
+  }
+
+  private _startNewChatThread(): void {
+    this._stopThinking();
+    this._historyOpen = false;
+    this._pickerOpen = false;
+    this._daemon
+      .createChatThread()
+      .then((t) => {
+        this._applyLoadedThread(t);
+        this._refreshChatThreads();
+      })
+      .catch(() => {
+        this._chatLog = [];
+        this._activeThreadTitle = '新しいチャット';
+        this.render();
+      });
   }
 
   render(): void {
@@ -433,7 +513,7 @@ export class MutaSidebar {
     this._updateHeaderLabels();
 
     if (this._footerBox) {
-      this._footerBox.visible = this._activeTab === 'chat';
+      this._footerBox.visible = this._activeTab === 'chat' && !this._historyOpen;
     }
 
     if (this._activeTab === 'windows') {
@@ -454,7 +534,12 @@ export class MutaSidebar {
       this._chatEntry.set_text('');
     }
     this._pickerOpen = false;
+    this._historyOpen = false;
     this._renderModelPicker();
+    if (this._activeThreadTitle === '新しいチャット') {
+      const oneLine = text.replace(/\s+/g, ' ');
+      this._activeThreadTitle = oneLine.length <= 42 ? oneLine : `${oneLine.slice(0, 41)}…`;
+    }
     this.appendChatMessage('user', text);
     const aiIds = this._compositor
       .getManagedWindows()
@@ -868,15 +953,6 @@ export class MutaSidebar {
     });
     bar.add_child(this._chatEffortBtn);
     bar.add_child(new St.Widget({ x_expand: true }));
-
-    const newChatBtn = new St.Button({ label: '+ New', style_class: 'muta-composer-ghost-btn' });
-    newChatBtn.connect('clicked', () => {
-      this._stopThinking();
-      this._chatLog = [];
-      this._daemon.resetChatSession().catch(() => {});
-      this.render();
-    });
-    bar.add_child(newChatBtn);
 
     card.add_child(bar);
     this._footerBox.add_child(card);
@@ -1359,6 +1435,46 @@ export class MutaSidebar {
     this._renderChatContextChips();
     this._updateChatComposerControls();
 
+    // Compact 1-line Chat top bar: History toggle | Current Thread Title | New Chat
+    const topBar = new St.BoxLayout({ style_class: 'muta-chat-topbar', x_expand: true });
+    const histBtn = new St.Button({
+      label: this._historyOpen ? '← 戻る' : '☰ 履歴',
+      style_class: this._historyOpen ? 'muta-chat-topbtn muta-chat-topbtn-active' : 'muta-chat-topbtn',
+    });
+    histBtn.connect('clicked', () => {
+      this._historyOpen = !this._historyOpen;
+      if (this._historyOpen) {
+        this._pickerOpen = false;
+        this._refreshChatThreads();
+      }
+      this.render();
+    });
+    topBar.add_child(histBtn);
+
+    const titleText = this._historyOpen
+      ? `チャット履歴 (${this._chatThreads.length})`
+      : this._activeThreadTitle.length > 22
+        ? `${this._activeThreadTitle.slice(0, 21)}…`
+        : this._activeThreadTitle;
+    topBar.add_child(
+      new St.Label({
+        text: titleText,
+        style_class: 'muta-chat-top-title',
+        x_expand: true,
+        y_align: Clutter.ActorAlign.CENTER,
+      })
+    );
+
+    const newBtn = new St.Button({ label: '+ 新規', style_class: 'muta-chat-topbtn' });
+    newBtn.connect('clicked', () => this._startNewChatThread());
+    topBar.add_child(newBtn);
+    this._bodyBox.add_child(topBar);
+
+    if (this._historyOpen) {
+      this._renderChatHistoryView();
+      return;
+    }
+
     if (this._chatLog.length === 0 && !this._isThinking) {
       const welcome = new St.BoxLayout({
         vertical: true,
@@ -1537,6 +1653,104 @@ export class MutaSidebar {
     this._scrollBodyToBottom();
   }
 
+  private _renderChatHistoryView(): void {
+    if (this._chatThreads.length === 0) {
+      const empty = new St.Label({
+        text: '保存されたチャット履歴はまだありません。',
+        style_class: 'muta-chat-welcome-sub',
+        x_expand: true,
+      });
+      empty.clutter_text.line_wrap = true;
+      empty.clutter_text.line_wrap_mode = 2;
+      empty.clutter_text.ellipsize = 0;
+      this._bodyBox.add_child(empty);
+      return;
+    }
+
+    const list = new St.BoxLayout({ vertical: true, style_class: 'muta-history-list', x_expand: true });
+    for (const t of this._chatThreads) {
+      const isActive = t.id === this._activeThreadId;
+      const card = new St.BoxLayout({
+        vertical: true,
+        style_class: isActive ? 'muta-history-card muta-history-card-active' : 'muta-history-card',
+        x_expand: true,
+        reactive: true,
+        track_hover: true,
+      });
+
+      const head = new St.BoxLayout({ style_class: 'muta-history-head', x_expand: true });
+      const titleBtn = new St.Button({ style_class: 'muta-history-select-btn', x_expand: true });
+      const titleRow = new St.BoxLayout({ style_class: 'muta-history-title-row', x_expand: true });
+      if (isActive) {
+        titleRow.add_child(new St.Label({ text: '●', style_class: 'muta-chip-dot-ai' }));
+      }
+      const titleLbl = new St.Label({
+        text: t.title || '新しいチャット',
+        style_class: 'muta-history-title',
+        x_expand: true,
+      });
+      titleLbl.clutter_text.line_wrap = false;
+      titleRow.add_child(titleLbl);
+      titleBtn.set_child(titleRow);
+      titleBtn.connect('clicked', () => {
+        this._stopThinking();
+        this._daemon
+          .selectChatThread(t.id)
+          .then((loaded) => {
+            this._historyOpen = false;
+            this._applyLoadedThread(loaded);
+          })
+          .catch((e) => logError(e, 'Muta: selectChatThread failed'));
+      });
+      head.add_child(titleBtn);
+
+      const delBtn = new St.Button({ label: '×', style_class: 'muta-history-del-btn' });
+      delBtn.connect('clicked', () => {
+        this._daemon
+          .deleteChatThread(t.id)
+          .then(() => {
+            this._refreshChatThreads();
+            if (t.id === this._activeThreadId) {
+              this._loadActiveChatThread();
+            }
+          })
+          .catch((e) => logError(e, 'Muta: deleteChatThread failed'));
+      });
+      head.add_child(delBtn);
+      card.add_child(head);
+
+      if (t.preview) {
+        const prevBtn = new St.Button({ style_class: 'muta-history-select-btn', x_expand: true });
+        const prevLbl = new St.Label({
+          text: t.preview,
+          style_class: 'muta-history-preview',
+          x_expand: true,
+        });
+        prevLbl.clutter_text.line_wrap = true;
+        prevLbl.clutter_text.line_wrap_mode = 2;
+        prevLbl.clutter_text.ellipsize = 0;
+        prevBtn.set_child(prevLbl);
+        prevBtn.connect('clicked', () => {
+          this._stopThinking();
+          this._daemon
+            .selectChatThread(t.id)
+            .then((loaded) => {
+              this._historyOpen = false;
+              this._applyLoadedThread(loaded);
+            })
+            .catch((e) => logError(e, 'Muta: selectChatThread failed'));
+        });
+        card.add_child(prevBtn);
+      }
+
+      const metaLine = `${t.updated_label} · ${t.message_count}件 · ${t.driver}${t.has_backend_session ? ' · 文脈継続可' : ''}`;
+      card.add_child(new St.Label({ text: metaLine, style_class: 'muta-history-meta' }));
+      list.add_child(card);
+    }
+
+    this._bodyBox.add_child(list);
+  }
+
   private _refreshPolicy(): void {
     this._daemon
       .getPolicy()
@@ -1546,5 +1760,7 @@ export class MutaSidebar {
         this._updateHeaderLabels();
       });
     this._loadAgentModels(false);
+    this._loadActiveChatThread();
+    this._refreshChatThreads();
   }
 }

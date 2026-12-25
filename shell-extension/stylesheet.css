@@ -141,6 +141,106 @@
 }
 
 /* Modern Chat UI */
+.muta-chat-topbar {
+  padding-bottom: 6px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  spacing: 6px;
+}
+
+.muta-chat-topbtn {
+  background-color: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 7px;
+  padding: 3px 8px;
+  font-size: 10px;
+  font-weight: 600;
+  color: #cbd5e1;
+}
+
+.muta-chat-topbtn:hover {
+  background-color: rgba(56, 189, 248, 0.18);
+  border-color: rgba(125, 211, 252, 0.4);
+  color: #ffffff;
+}
+
+.muta-chat-topbtn-active {
+  background-color: rgba(37, 99, 235, 0.35);
+  border-color: #60a5fa;
+  color: #ffffff;
+}
+
+.muta-chat-top-title {
+  font-size: 11px;
+  color: #94a3b8;
+  text-align: center;
+}
+
+.muta-history-list {
+  spacing: 7px;
+  padding-top: 4px;
+}
+
+.muta-history-card {
+  background-color: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(148, 163, 184, 0.16);
+  border-radius: 10px;
+  padding: 8px 10px;
+  spacing: 4px;
+}
+
+.muta-history-card:hover {
+  background-color: rgba(56, 189, 248, 0.09);
+  border-color: rgba(125, 211, 252, 0.35);
+}
+
+.muta-history-card-active {
+  background-color: rgba(37, 99, 235, 0.16);
+  border-color: rgba(96, 165, 250, 0.55);
+}
+
+.muta-history-head {
+  spacing: 6px;
+}
+
+.muta-history-select-btn {
+  background-color: transparent;
+  padding: 0;
+  text-align: left;
+}
+
+.muta-history-title-row {
+  spacing: 5px;
+}
+
+.muta-history-title {
+  font-size: 12px;
+  font-weight: 700;
+  color: #e2e8f0;
+}
+
+.muta-history-preview {
+  font-size: 11px;
+  color: #94a3b8;
+}
+
+.muta-history-meta {
+  font-size: 9px;
+  color: #64748b;
+}
+
+.muta-history-del-btn {
+  background-color: transparent;
+  border-radius: 5px;
+  padding: 1px 6px;
+  font-size: 12px;
+  color: #64748b;
+}
+
+.muta-history-del-btn:hover {
+  background-color: rgba(239, 68, 68, 0.25);
+  color: #fecaca;
+}
+
 .muta-chat-welcome {
   padding: 28px 6px 12px 6px;
   spacing: 10px;
