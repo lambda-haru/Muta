@@ -59,6 +59,8 @@ export class MutaSidebar {
   private _chatTopTitle: any = null;
   private _footerBox: any = null;
   private _chatEntry: any = null;
+  private _consoleFooter: any = null;
+  private _consoleEntry: any = null;
   private _chatContextBox: any = null;
   private _chatPickerBox: any = null;
   private _chatModelBtn: any = null;
@@ -169,6 +171,7 @@ export class MutaSidebar {
     this._root.add_child(this._bodyScroll);
 
     this._buildChatFooter();
+    this._buildConsoleFooter();
 
     // Thin right-edge hover handle to summon Overlay sidebar when retracted
     this._edgeTrigger = new St.Widget({
@@ -224,9 +227,23 @@ export class MutaSidebar {
       if (this._isPointInsideActor(this._root, ex, ey)) {
         return Clutter.EVENT_PROPAGATE;
       }
-      // Let top-bar Muta button handle its own toggle without double-toggling
+      // Let top-bar Muta button and panel (e.g. IME switcher) handle clicks without closing
       if (this._indicatorActor && this._isPointInsideActor(this._indicatorActor, ex, ey)) {
         return Clutter.EVENT_PROPAGATE;
+      }
+      if (Main.panel && this._isPointInsideActor(Main.panel, ex, ey)) {
+        return Clutter.EVENT_PROPAGATE;
+      }
+      // Do not dismiss Overlay when clicking an IBus/IME candidate popup while typing in sidebar
+      if (this._hasFocusedTextInput()) {
+        let cur: any = event.get_source?.() ?? null;
+        while (cur) {
+          const cls = typeof cur.get_style_class_name === 'function' ? (cur.get_style_class_name() || '') : '';
+          if (cls.includes('candidate-popup') || cls.includes('popup-menu')) {
+            return Clutter.EVENT_PROPAGATE;
+          }
+          cur = cur.get_parent?.() ?? null;
+        }
       }
       this.hideOverlay();
       return Clutter.EVENT_PROPAGATE;
@@ -313,6 +330,9 @@ export class MutaSidebar {
 
   hideOverlay(): void {
     this._cancelAutoHide();
+    if (this._hasFocusedTextInput()) {
+      global.stage.set_key_focus(null);
+    }
     const changed = this._visible;
     this._visible = false;
     if (changed) {
@@ -555,6 +575,9 @@ export class MutaSidebar {
     }
     if (this._footerBox) {
       this._footerBox.visible = this._activeTab === 'chat' && !this._historyOpen;
+    }
+    if (this._consoleFooter) {
+      this._consoleFooter.visible = this._activeTab === 'console';
     }
 
     if (this._activeTab === 'windows') {
@@ -935,6 +958,11 @@ export class MutaSidebar {
       style_class: 'muta-chat-entry',
       x_expand: true,
       can_focus: true,
+      reactive: true,
+    });
+    this._chatEntry.connect('button-press-event', () => {
+      this._chatEntry.grab_key_focus();
+      return Clutter.EVENT_PROPAGATE;
     });
 
     const onSubmitOrStop = () => {
@@ -998,6 +1026,53 @@ export class MutaSidebar {
     card.add_child(bar);
     this._footerBox.add_child(card);
     this._root.add_child(this._footerBox);
+  }
+
+  private _buildConsoleFooter(): void {
+    this._consoleFooter = new St.BoxLayout({
+      style_class: 'muta-chat-composer',
+      visible: false,
+      x_expand: true,
+    });
+    const inputRow = new St.BoxLayout({ style_class: 'muta-tabs', x_expand: true });
+    this._consoleEntry = new St.Entry({
+      hint_text: 'Enter shell command...',
+      style_class: 'muta-entry',
+      x_expand: true,
+      can_focus: true,
+      reactive: true,
+    });
+    this._consoleEntry.connect('button-press-event', () => {
+      this._consoleEntry.grab_key_focus();
+      return Clutter.EVENT_PROPAGATE;
+    });
+    const runCmd = () => {
+      const cmd = this._consoleEntry.get_text().trim();
+      if (!cmd) return;
+      this._consoleEntry.set_text('');
+      this._consoleLog += `$ ${cmd}\n`;
+      this.render();
+      this._daemon
+        .consoleExec('default', cmd)
+        .then((res) => {
+          if (res.stdout) this._consoleLog += `${res.stdout}\n`;
+          if (res.stderr) this._consoleLog += `[stderr] ${res.stderr}\n`;
+          this._consoleLog += `[exit=${res.exitCode} cwd=${res.cwd}]\n`;
+          this.render();
+        })
+        .catch((err) => {
+          this._consoleLog += `[error] ${err}\n`;
+          this.render();
+        });
+    };
+    this._consoleEntry.clutter_text.connect('activate', runCmd);
+    const runBtn = new St.Button({ label: 'Run', style_class: 'muta-btn muta-btn-active' });
+    runBtn.connect('clicked', runCmd);
+
+    inputRow.add_child(this._consoleEntry);
+    inputRow.add_child(runBtn);
+    this._consoleFooter.add_child(inputRow);
+    this._root.add_child(this._consoleFooter);
   }
 
   private _scrollBodyToBottom(): void {
@@ -1860,7 +1935,7 @@ export class MutaSidebar {
     header.add_child(
       new St.Label({ text: 'Dedicated bwrap Console', style_class: 'muta-section-title', x_expand: true })
     );
-    const openTermBtn = new St.Button({ label: '端末で開く (ptyxis)', style_class: 'muta-btn muta-btn-active' });
+    const openTermBtn = new St.Button({ label: '端末で開く', style_class: 'muta-btn muta-btn-active' });
     openTermBtn.connect('clicked', () => {
       this._daemon.consoleOpenExternalTerminal('default').catch((e) => {
         this._consoleLog += `\n[error] ${e}\n`;
@@ -1871,45 +1946,13 @@ export class MutaSidebar {
     this._bodyBox.add_child(header);
 
     const logLabel = new St.Label({
-      text: this._consoleLog || '(Ready. Run a command below or open in ptyxis.)',
+      text: this._consoleLog || '(Ready. Run a command below or open in external terminal.)',
       style_class: 'muta-console-log',
       x_expand: true,
     });
     logLabel.clutter_text.line_wrap = true;
     this._bodyBox.add_child(logLabel);
-
-    const inputRow = new St.BoxLayout({ style_class: 'muta-tabs' });
-    const entry = new St.Entry({
-      hint_text: 'Enter shell command...',
-      style_class: 'muta-entry',
-      x_expand: true,
-    });
-    const runCmd = () => {
-      const cmd = entry.get_text().trim();
-      if (!cmd) return;
-      entry.set_text('');
-      this._consoleLog += `$ ${cmd}\n`;
-      this.render();
-      this._daemon
-        .consoleExec('default', cmd)
-        .then((res) => {
-          if (res.stdout) this._consoleLog += `${res.stdout}\n`;
-          if (res.stderr) this._consoleLog += `[stderr] ${res.stderr}\n`;
-          this._consoleLog += `[exit=${res.exitCode} cwd=${res.cwd}]\n`;
-          this.render();
-        })
-        .catch((err) => {
-          this._consoleLog += `[error] ${err}\n`;
-          this.render();
-        });
-    };
-    entry.clutter_text.connect('activate', runCmd);
-    const runBtn = new St.Button({ label: 'Run', style_class: 'muta-btn muta-btn-active' });
-    runBtn.connect('clicked', runCmd);
-
-    inputRow.add_child(entry);
-    inputRow.add_child(runBtn);
-    this._bodyBox.add_child(inputRow);
+    this._scrollBodyToBottom();
   }
 
   private _buildChatTopBar(): void {

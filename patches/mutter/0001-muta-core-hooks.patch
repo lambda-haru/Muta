@@ -61,6 +61,38 @@ index 273a583..d4e782e 100644
  /**
   * meta_display_clear_mouse_mode:
   * @display: a #MetaDisplay
+diff --git a/src/core/events.c b/src/core/events.c
+index 1b65460..07ca251 100644
+--- a/src/core/events.c
++++ b/src/core/events.c
+@@ -42,6 +42,10 @@
+ #define IS_KEY_EVENT(et) ((et) == CLUTTER_KEY_PRESS || \
+                           (et) == CLUTTER_KEY_RELEASE)
+ 
++#define IS_IM_EVENT(et) ((et) == CLUTTER_IM_COMMIT || \
++                         (et) == CLUTTER_IM_DELETE || \
++                         (et) == CLUTTER_IM_PREEDIT)
++
+ static ClutterStage *
+ stage_from_display (MetaDisplay *display)
+ {
+@@ -257,12 +261,13 @@ meta_display_handle_event (MetaDisplay        *display,
+       meta_keybindings_process_event (display, window, event))
+     return CLUTTER_EVENT_STOP;
+ 
+-  /* Do not pass keyboard events to Wayland if key focus is not on the
+-   * stage in normal mode (e.g. during keynav in the panel)
++  /* Do not pass keyboard or IM events to Wayland if key focus is not on the
++   * stage in normal mode (e.g. during keynav in the panel or typing in a Shell St.Entry)
+    */
+   if (!has_grab)
+     {
+-      if (IS_KEY_EVENT (event_type) && !stage_has_key_focus (display))
++      if ((IS_KEY_EVENT (event_type) || IS_IM_EVENT (event_type)) &&
++          !stage_has_key_focus (display))
+         return CLUTTER_EVENT_PROPAGATE;
+     }
+ 
 diff --git a/src/core/window-private.h b/src/core/window-private.h
 index 75b8807..2a7e12c 100644
 --- a/src/core/window-private.h
@@ -846,7 +878,7 @@ index fa6abe3..f4f4d3e 100644
        event_type == CLUTTER_TOUCH_BEGIN)
      {
 diff --git a/src/wayland/meta-wayland-text-input.c b/src/wayland/meta-wayland-text-input.c
-index aac1b88..7d172af 100644
+index aac1b88..cf24bfa 100644
 --- a/src/wayland/meta-wayland-text-input.c
 +++ b/src/wayland/meta-wayland-text-input.c
 @@ -20,6 +20,7 @@
@@ -857,7 +889,140 @@ index aac1b88..7d172af 100644
  
  #include <wayland-server.h>
  
-@@ -971,3 +972,63 @@ meta_wayland_text_input_handle_event (MetaWaylandTextInput *text_input,
+@@ -118,6 +119,29 @@ backend_from_text_input (MetaWaylandTextInput *text_input)
+   return meta_context_get_backend (context);
+ }
+ 
++static gboolean
++is_ai_text_input (MetaWaylandTextInput *text_input)
++{
++  if (!text_input || !text_input->seat || !text_input->seat->compositor)
++    return FALSE;
++
++  return text_input->seat != text_input->seat->compositor->seat;
++}
++
++static gboolean
++stage_key_focus_is_shell_actor (MetaWaylandTextInput *text_input)
++{
++  MetaBackend *backend = backend_from_text_input (text_input);
++  ClutterStage *stage = CLUTTER_STAGE (meta_backend_get_stage (backend));
++  ClutterActor *key_focus;
++
++  if (!stage)
++    return FALSE;
++
++  key_focus = clutter_stage_get_key_focus (stage);
++  return key_focus != NULL && key_focus != CLUTTER_ACTOR (stage);
++}
++
+ static void
+ meta_wayland_text_input_focus_request_surrounding (ClutterInputFocus *focus)
+ {
+@@ -381,6 +405,9 @@ move_resources_for_client (struct wl_list *destination,
+ static void
+ reset_text_input_focus (MetaWaylandTextInput *text_input)
+ {
++  if (is_ai_text_input (text_input))
++    return;
++
+   if (wl_list_empty (&text_input->focus_resource_list))
+     {
+       ClutterInputFocus *focus = text_input->input_focus;
+@@ -683,6 +710,22 @@ text_input_commit_state (struct wl_client   *client,
+   if (!client_matches_focus (text_input, client))
+     return;
+ 
++  /* AI seat1 text-input injects UTF-8 directly via zwp_text_input_v3 and must
++   * never touch the human seat0's global ClutterInputMethod (IBus).
++   */
++  if (is_ai_text_input (text_input))
++    {
++      if (text_input->pending_state & META_WAYLAND_PENDING_STATE_SURROUNDING_TEXT)
++        {
++          g_free (text_input->surrounding.text);
++          text_input->surrounding.text = g_steal_pointer (&text_input->pending_surrounding.text);
++          text_input->surrounding.cursor = text_input->pending_surrounding.cursor;
++          text_input->surrounding.anchor = text_input->pending_surrounding.anchor;
++        }
++      text_input->pending_state = META_WAYLAND_PENDING_STATE_NONE;
++      return;
++    }
++
+   input_method = clutter_backend_get_input_method (clutter_backend);
+ 
+   if (input_method &&
+@@ -690,12 +733,18 @@ text_input_commit_state (struct wl_client   *client,
+     {
+       if (text_input->enabled)
+         {
+-          if (!clutter_input_focus_is_focused (focus))
+-            clutter_input_method_focus_in (input_method, focus);
+-          else
+-            enable_panel = TRUE;
++          /* Do not steal ClutterInputMethod (IBus) while a GNOME Shell widget
++           * (e.g., sidebar Chat/Console St.Entry) holds Clutter stage key focus.
++           */
++          if (!stage_key_focus_is_shell_actor (text_input))
++            {
++              if (!clutter_input_focus_is_focused (focus))
++                clutter_input_method_focus_in (input_method, focus);
++              else
++                enable_panel = TRUE;
+ 
+-          clutter_input_focus_set_can_show_preedit (focus, TRUE);
++              clutter_input_focus_set_can_show_preedit (focus, TRUE);
++            }
+         }
+       else if (clutter_input_focus_is_focused (focus))
+         {
+@@ -899,10 +948,34 @@ meta_wayland_text_input_update (MetaWaylandTextInput *text_input,
+ {
+   ClutterEventType event_type;
+ 
+-  if (!text_input->surface ||
+-      !clutter_input_focus_is_focused (text_input->input_focus))
++  if (!text_input->surface || is_ai_text_input (text_input))
++    return FALSE;
++
++  /* Never intercept IME keys while a GNOME Shell actor (e.g. St.Entry) holds key focus */
++  if (stage_key_focus_is_shell_actor (text_input))
+     return FALSE;
+ 
++  /* If focus returned from a GNOME Shell St.Entry to an already-focused Wayland window
++   * whose text-input is still enabled, transparently restore ClutterInputMethod focus.
++   */
++  if (!clutter_input_focus_is_focused (text_input->input_focus))
++    {
++      if (text_input->enabled)
++        {
++          MetaBackend *backend = backend_from_text_input (text_input);
++          ClutterBackend *clutter_backend = meta_backend_get_clutter_backend (backend);
++          ClutterInputMethod *input_method = clutter_backend_get_input_method (clutter_backend);
++
++          if (input_method)
++            {
++              clutter_input_method_focus_in (input_method, text_input->input_focus);
++              clutter_input_focus_set_can_show_preedit (text_input->input_focus, TRUE);
++            }
++        }
++      if (!clutter_input_focus_is_focused (text_input->input_focus))
++        return FALSE;
++    }
++
+   event_type = clutter_event_type (event);
+ 
+   if (event_type == CLUTTER_KEY_PRESS ||
+@@ -928,6 +1001,8 @@ meta_wayland_text_input_handle_event (MetaWaylandTextInput *text_input,
+   gboolean retval;
+ 
+   if (!text_input->surface ||
++      is_ai_text_input (text_input) ||
++      stage_key_focus_is_shell_actor (text_input) ||
+       !clutter_input_focus_is_focused (text_input->input_focus))
+     return FALSE;
+ 
+@@ -971,3 +1046,63 @@ meta_wayland_text_input_handle_event (MetaWaylandTextInput *text_input,
  
    return retval;
  }
