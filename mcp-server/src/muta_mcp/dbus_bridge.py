@@ -1,0 +1,310 @@
+"""Gio.DBus bridge connecting Layer 4 MCP server to Layer 3 Daemon and Layer 2 Compositor."""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+
+from gi.repository import Gio, GLib
+
+DAEMON_BUS = "org.muta.AiDesktop.Daemon"
+DAEMON_PATH = "/org/muta/AiDesktop/Daemon"
+DAEMON_IFACE = "org.muta.AiDesktop.Daemon"
+
+COMPOSITOR_BUS = "org.muta.AiDesktop.Compositor"
+COMPOSITOR_PATH = "/org/muta/AiDesktop/Compositor"
+COMPOSITOR_IFACE = "org.muta.AiDesktop.Compositor"
+
+
+class MutaBridgeError(RuntimeError):
+    """Structured error carrying Muta protocol error codes."""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(f"{code}: {message}")
+        self.code = code
+        self.message = message
+
+
+def _parse_dbus_error(exc: GLib.Error) -> MutaBridgeError:
+    msg = exc.message or str(exc)
+    prefix = "org.muta.AiDesktop.Error."
+    if prefix in msg:
+        after = msg.split(prefix, 1)[1]
+        code = after.split(":", 1)[0].strip()
+        detail = after.split(":", 1)[1].strip() if ":" in after else msg
+        return MutaBridgeError(code, detail)
+    return MutaBridgeError("ERR_BACKEND_UNAVAILABLE", msg)
+
+
+class MutaDBusBridge:
+    """Synchronous Gio.DBus client for Daemon and Compositor services."""
+
+    def __init__(self, connection: Gio.DBusConnection | None = None) -> None:
+        self._conn = connection
+
+    def _conn_sync(self) -> Gio.DBusConnection:
+        if self._conn is None:
+            self._conn = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        return self._conn
+
+    def _has_owner(self, bus_name: str) -> bool:
+        try:
+            res = self._conn_sync().call_sync(
+                "org.freedesktop.DBus",
+                "/org/freedesktop/DBus",
+                "org.freedesktop.DBus",
+                "NameHasOwner",
+                GLib.Variant("(s)", (bus_name,)),
+                GLib.VariantType("(b)"),
+                Gio.DBusCallFlags.NONE,
+                1000,
+                None,
+            )
+            return bool(res.unpack()[0])
+        except Exception:
+            return False
+
+    def _call(
+        self,
+        bus: str,
+        path: str,
+        iface: str,
+        method: str,
+        params: GLib.Variant | None = None,
+        timeout_ms: int = 35000,
+    ) -> tuple[Any, ...]:
+        try:
+            res = self._conn_sync().call_sync(
+                bus,
+                path,
+                iface,
+                method,
+                params,
+                None,
+                Gio.DBusCallFlags.NONE,
+                timeout_ms,
+                None,
+            )
+            return res.unpack() if res is not None else ()
+        except GLib.Error as exc:
+            raise _parse_dbus_error(exc) from exc
+
+    # --- Daemon methods ---
+    def get_policy(self) -> dict[str, Any]:
+        (raw,) = self._call(DAEMON_BUS, DAEMON_PATH, DAEMON_IFACE, "GetPolicy")
+        return json.loads(raw)
+
+    def get_allowed_dirs(self) -> list[dict[str, str]]:
+        (dirs,) = self._call(DAEMON_BUS, DAEMON_PATH, DAEMON_IFACE, "GetAllowedDirs")
+        return [{"path": p, "mode": m} for p, m in dirs]
+
+    def evaluate_permission(self, action: str, context: dict[str, Any]) -> tuple[str, str]:
+        vctx = {k: _to_variant(v) for k, v in context.items()}
+        decision, reason = self._call(
+            DAEMON_BUS,
+            DAEMON_PATH,
+            DAEMON_IFACE,
+            "EvaluatePermission",
+            GLib.Variant("(sa{sv})", (action, vctx)),
+        )
+        return str(decision), str(reason)
+
+    def get_a11y_snapshot(
+        self,
+        window_id: int,
+        *,
+        diff_from: str | None = None,
+        max_depth: int = 12,
+        max_nodes: int = 400,
+        meta_hint: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        opts: dict[str, GLib.Variant] = {
+            "max_depth": GLib.Variant("u", max_depth),
+            "max_nodes": GLib.Variant("u", max_nodes),
+        }
+        if diff_from:
+            opts["diff_from"] = GLib.Variant("s", diff_from)
+        if meta_hint:
+            for k in ("pid", "title", "app_id"):
+                if k in meta_hint and meta_hint[k] is not None:
+                    opts[k] = _to_variant(meta_hint[k])
+
+        snap_id, tree_json, truncated = self._call(
+            DAEMON_BUS,
+            DAEMON_PATH,
+            DAEMON_IFACE,
+            "GetA11ySnapshot",
+            GLib.Variant("(ta{sv})", (window_id, opts)),
+        )
+        data = json.loads(tree_json)
+        data.setdefault("snapshot_id", snap_id)
+        data.setdefault("truncated", truncated)
+        return data
+
+    def invoke_a11y_action(
+        self, window_id: int, snapshot_id: str, ref_id: str, action: str, value: str = ""
+    ) -> bool:
+        (handled,) = self._call(
+            DAEMON_BUS,
+            DAEMON_PATH,
+            DAEMON_IFACE,
+            "InvokeA11yAction",
+            GLib.Variant("(tssss)", (window_id, snapshot_id, ref_id, action, value)),
+        )
+        return bool(handled)
+
+    def list_a11y_windows(self) -> list[dict[str, Any]]:
+        (raw,) = self._call(DAEMON_BUS, DAEMON_PATH, DAEMON_IFACE, "ListA11yWindows")
+        return json.loads(raw)
+
+    def capture_window_png(
+        self, window_id: int, *, overlay_som: bool = False, crop: dict[str, int] | None = None
+    ) -> dict[str, Any]:
+        vcrop = {k: GLib.Variant("i", int(v)) for k, v in (crop or {}).items()}
+        (raw,) = self._call(
+            DAEMON_BUS,
+            DAEMON_PATH,
+            DAEMON_IFACE,
+            "CaptureWindowPng",
+            GLib.Variant("(tba{sv})", (window_id, overlay_som, vcrop)),
+        )
+        return json.loads(raw)
+
+    def console_exec(self, session_id: str, command: str, timeout_ms: int = 30000) -> dict[str, Any]:
+        exit_code, stdout, stderr, cwd, timed_out = self._call(
+            DAEMON_BUS,
+            DAEMON_PATH,
+            DAEMON_IFACE,
+            "ConsoleExec",
+            GLib.Variant("(ssu)", (session_id, command, timeout_ms)),
+            timeout_ms=max(timeout_ms + 5000, 10000),
+        )
+        return {
+            "exit_code": int(exit_code),
+            "stdout": str(stdout),
+            "stderr": str(stderr),
+            "cwd": str(cwd),
+            "timed_out": bool(timed_out),
+        }
+
+    def console_send_input(self, session_id: str, data: str) -> None:
+        self._call(
+            DAEMON_BUS,
+            DAEMON_PATH,
+            DAEMON_IFACE,
+            "ConsoleSendInput",
+            GLib.Variant("(ss)", (session_id, data)),
+        )
+
+    def console_read_buffer(self, session_id: str, since_seq: int = 0) -> dict[str, Any]:
+        next_seq, text = self._call(
+            DAEMON_BUS,
+            DAEMON_PATH,
+            DAEMON_IFACE,
+            "ConsoleReadBuffer",
+            GLib.Variant("(su)", (session_id, since_seq)),
+        )
+        return {"next_seq": int(next_seq), "text": str(text)}
+
+    def console_list_sessions(self) -> list[dict[str, Any]]:
+        (raw,) = self._call(DAEMON_BUS, DAEMON_PATH, DAEMON_IFACE, "ConsoleListSessions")
+        return json.loads(raw)
+
+    def request_approval(
+        self, category: str, summary: str, detail: dict[str, Any] | None = None, timeout_ms: int = 60000
+    ) -> dict[str, Any]:
+        vdetail = {k: _to_variant(v) for k, v in (detail or {}).items()}
+        approved, opts_json = self._call(
+            DAEMON_BUS,
+            DAEMON_PATH,
+            DAEMON_IFACE,
+            "RequestApproval",
+            GLib.Variant("(ssa{sv}u)", (category, summary, vdetail, timeout_ms)),
+            timeout_ms=timeout_ms + 5000,
+        )
+        return {"approved": bool(approved), "options": json.loads(opts_json or "{}")}
+
+    # --- Compositor methods (Layer 2) ---
+    def compositor_available(self) -> bool:
+        return self._has_owner(COMPOSITOR_BUS)
+
+    def list_windows(self) -> list[dict[str, Any]]:
+        if self.compositor_available():
+            (wins,) = self._call(COMPOSITOR_BUS, COMPOSITOR_PATH, COMPOSITOR_IFACE, "ListWindows")
+            return list(wins)
+        # Fallback to AT-SPI2 enumeration when Layer 2 shell extension is not yet active
+        return self.list_a11y_windows()
+
+    def inject_pointer_move(self, window_id: int, rel_x: float, rel_y: float) -> None:
+        self._call(
+            COMPOSITOR_BUS,
+            COMPOSITOR_PATH,
+            COMPOSITOR_IFACE,
+            "InjectPointerMove",
+            GLib.Variant("(tdd)", (window_id, float(rel_x), float(rel_y))),
+        )
+
+    def inject_pointer_button(self, window_id: int, button: int, pressed: bool) -> None:
+        self._call(
+            COMPOSITOR_BUS,
+            COMPOSITOR_PATH,
+            COMPOSITOR_IFACE,
+            "InjectPointerButton",
+            GLib.Variant("(tub)", (window_id, int(button), bool(pressed))),
+        )
+
+    def inject_pointer_scroll(self, window_id: int, dx: float, dy: float) -> None:
+        self._call(
+            COMPOSITOR_BUS,
+            COMPOSITOR_PATH,
+            COMPOSITOR_IFACE,
+            "InjectPointerScroll",
+            GLib.Variant("(tdd)", (window_id, float(dx), float(dy))),
+        )
+
+    def inject_key_event(self, window_id: int, keyval: int, pressed: bool) -> None:
+        self._call(
+            COMPOSITOR_BUS,
+            COMPOSITOR_PATH,
+            COMPOSITOR_IFACE,
+            "InjectKeyEvent",
+            GLib.Variant("(tub)", (window_id, int(keyval), bool(pressed))),
+        )
+
+    def commit_text(self, window_id: int, text: str) -> None:
+        self._call(
+            COMPOSITOR_BUS,
+            COMPOSITOR_PATH,
+            COMPOSITOR_IFACE,
+            "CommitText",
+            GLib.Variant("(ts)", (window_id, text)),
+        )
+
+    def get_clipboard(self, mime: str = "text/plain;charset=utf-8") -> bytes:
+        (data,) = self._call(
+            COMPOSITOR_BUS,
+            COMPOSITOR_PATH,
+            COMPOSITOR_IFACE,
+            "GetClipboard",
+            GLib.Variant("(s)", (mime,)),
+        )
+        return bytes(data)
+
+    def set_clipboard(self, mime: str, data: bytes) -> None:
+        self._call(
+            COMPOSITOR_BUS,
+            COMPOSITOR_PATH,
+            COMPOSITOR_IFACE,
+            "SetClipboard",
+            GLib.Variant("(say)", (mime, list(data))),
+        )
+
+
+def _to_variant(val: Any) -> GLib.Variant:
+    if isinstance(val, bool):
+        return GLib.Variant("b", val)
+    if isinstance(val, int):
+        return GLib.Variant("x", val)
+    if isinstance(val, float):
+        return GLib.Variant("d", val)
+    return GLib.Variant("s", str(val))

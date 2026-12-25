@@ -1,0 +1,143 @@
+"""Pluggable window capture, crop/zoom, and Set-of-Mark (SoM) overlay renderer.
+
+Backends:
+1. CompositorMemfdBackend (Step 3.4): Zero-copy RGBA capture via Layer 1/2 D-Bus UNIX FD.
+2. FallbackMockBackend (Step 1-2): Placeholder/test image generator so MCP vision tools
+   and SoM overlays are fully testable before Mutter memfd capture is wired up.
+"""
+
+from __future__ import annotations
+
+import base64
+import io
+import mmap
+import os
+from dataclasses import dataclass
+from typing import Protocol
+
+from PIL import Image, ImageDraw
+
+from .a11y import INTERACTIVE_ROLES, SnapshotRecord
+from .errors import ERR_INVALID_ARGUMENT, MutaError
+
+
+@dataclass
+class RawFrame:
+    image: Image.Image
+    width: int
+    height: int
+    source: str
+
+
+class CaptureBackend(Protocol):
+    def capture(self, window_id: int, crop: dict | None = None) -> RawFrame: ...
+
+
+class FallbackMockCaptureBackend:
+    """Deterministic placeholder capture backend for Step 1-2 prototyping and tests."""
+
+    def __init__(self, width: int = 800, height: int = 600) -> None:
+        self.width = width
+        self.height = height
+
+    def capture(self, window_id: int, crop: dict | None = None) -> RawFrame:
+        img = Image.new("RGBA", (self.width, self.height), (28, 32, 40, 255))
+        draw = ImageDraw.Draw(img)
+        draw.rectangle([4, 4, self.width - 5, self.height - 5], outline=(90, 160, 255, 255), width=2)
+        draw.text((16, 16), f"Muta Fallback Capture (window_id={window_id})", fill=(230, 236, 245, 255))
+        draw.text(
+            (16, 40),
+            "Step 1-2 placeholder (switches to Mutter memfd zero-copy in Step 3.4)",
+            fill=(150, 170, 195, 255),
+        )
+        if crop:
+            img = _crop_image(img, crop)
+        return RawFrame(image=img, width=img.width, height=img.height, source="fallback_mock")
+
+
+def decode_memfd_rgba(fd: int, width: int, height: int, stride: int) -> Image.Image:
+    """Decode raw RGBA pixels from a Mutter memfd UNIX FD into a PIL Image."""
+    size = stride * height
+    try:
+        with mmap.mmap(fd, size, access=mmap.ACCESS_READ) as mm:
+            raw = bytes(mm[:size])
+        return Image.frombuffer("RGBA", (width, height), raw, "raw", "RGBA", stride, 1).copy()
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def _crop_image(img: Image.Image, crop: dict) -> Image.Image:
+    x = int(crop.get("x", 0))
+    y = int(crop.get("y", 0))
+    w = int(crop.get("width", img.width - x))
+    h = int(crop.get("height", img.height - y))
+    if w <= 0 or h <= 0:
+        raise MutaError(ERR_INVALID_ARGUMENT, f"Invalid crop dimensions: width={w}, height={h}")
+    x0 = max(0, min(x, img.width - 1))
+    y0 = max(0, min(y, img.height - 1))
+    x1 = max(x0 + 1, min(x + w, img.width))
+    y1 = max(y0 + 1, min(y + h, img.height))
+    return img.crop((x0, y0, x1, y1))
+
+
+def apply_som_overlay(img: Image.Image, snapshot: SnapshotRecord | None) -> Image.Image:
+    """Draw Set-of-Mark (SoM) bounding boxes and `ref` labels over interactive A11y nodes."""
+    if snapshot is None or not snapshot.nodes_by_ref:
+        return img
+
+    out = img.copy()
+    draw = ImageDraw.Draw(out)
+
+    for ref, node in snapshot.nodes_by_ref.items():
+        if node.role.lower() not in INTERACTIVE_ROLES and not node.actions:
+            continue
+        x, y, w, h = node.bounds
+        if w <= 1 or h <= 1:
+            continue
+        x0, y0, x1, y1 = x, y, x + w, y + h
+        draw.rectangle([x0, y0, x1, y1], outline=(255, 95, 64, 255), width=2)
+        tag_w = max(24, len(ref) * 7 + 6)
+        tag_h = 14
+        ty0 = max(0, y0 - tag_h)
+        draw.rectangle([x0, ty0, x0 + tag_w, ty0 + tag_h], fill=(255, 95, 64, 235))
+        draw.text((x0 + 3, ty0 + 2), ref, fill=(255, 255, 255, 255))
+
+    return out
+
+
+class CaptureService:
+    """High-level capture service handling PNG encoding, zoom, and SoM overlays."""
+
+    def __init__(self, backend: CaptureBackend | None = None) -> None:
+        self.backend: CaptureBackend = backend or FallbackMockCaptureBackend()
+
+    def set_backend(self, backend: CaptureBackend) -> None:
+        self.backend = backend
+
+    def capture_png_b64(
+        self,
+        window_id: int,
+        *,
+        crop: dict | None = None,
+        overlay_som: bool = False,
+        snapshot: SnapshotRecord | None = None,
+    ) -> dict:
+        frame = self.backend.capture(window_id, crop=crop)
+        img = frame.image
+        if overlay_som and crop is None:
+            img = apply_som_overlay(img, snapshot)
+
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+        return {
+            "window_id": window_id,
+            "width": img.width,
+            "height": img.height,
+            "source": frame.source,
+            "mime_type": "image/png",
+            "data_base64": b64,
+        }

@@ -1,0 +1,522 @@
+"""Layer 3 D-Bus service (`org.muta.AiDesktop.Daemon`) built on Gio.DBus + GLib MainLoop."""
+
+from __future__ import annotations
+
+import json
+import threading
+import time
+import uuid
+from typing import Any
+
+from gi.repository import Gio, GLib
+
+from .a11y import A11yService
+from .agent_driver import AgentDriverRegistry
+from .audit import AuditLogger
+from .capture import CaptureService, FallbackMockCaptureBackend
+from .compositor_client import COMPOSITOR_BUS_NAME, COMPOSITOR_IFACE, COMPOSITOR_OBJ_PATH, CompositorClient
+from .console import ConsoleManager
+from .errors import MutaError
+from .policy import PolicyEngine
+
+DAEMON_BUS_NAME = "org.muta.AiDesktop.Daemon"
+DAEMON_OBJ_PATH = "/org/muta/AiDesktop/Daemon"
+DAEMON_IFACE = "org.muta.AiDesktop.Daemon"
+
+DAEMON_INTROSPECTION_XML = f"""
+<node>
+  <interface name='{DAEMON_IFACE}'>
+    <!-- Flexible Policy Management -->
+    <method name='GetPolicy'>
+      <arg type='s' name='policy_json' direction='out'/>
+    </method>
+    <method name='UpdatePolicy'>
+      <arg type='s' name='policy_json' direction='in'/>
+      <arg type='b' name='ok' direction='out'/>
+    </method>
+    <method name='SetPolicyProfile'>
+      <arg type='s' name='profile' direction='in'/>
+      <arg type='b' name='ok' direction='out'/>
+    </method>
+    <method name='EvaluatePermission'>
+      <arg type='s' name='action' direction='in'/>
+      <arg type='a{{sv}}' name='context' direction='in'/>
+      <arg type='s' name='decision' direction='out'/>
+      <arg type='s' name='reason' direction='out'/>
+    </method>
+    <method name='GetAllowedDirs'>
+      <arg type='a(ss)' name='dirs' direction='out'/>
+    </method>
+    <method name='SetAllowedDirs'>
+      <arg type='a(ss)' name='dirs' direction='in'/>
+      <arg type='b' name='ok' direction='out'/>
+    </method>
+
+    <!-- AT-SPI2 Accessibility -->
+    <method name='GetA11ySnapshot'>
+      <arg type='t' name='window_id' direction='in'/>
+      <arg type='a{{sv}}' name='opts' direction='in'/>
+      <arg type='s' name='snapshot_id' direction='out'/>
+      <arg type='s' name='tree_json' direction='out'/>
+      <arg type='b' name='truncated' direction='out'/>
+    </method>
+    <method name='InvokeA11yAction'>
+      <arg type='t' name='window_id' direction='in'/>
+      <arg type='s' name='snapshot_id' direction='in'/>
+      <arg type='s' name='ref_id' direction='in'/>
+      <arg type='s' name='action' direction='in'/>
+      <arg type='s' name='value' direction='in'/>
+      <arg type='b' name='handled' direction='out'/>
+    </method>
+    <method name='ListA11yWindows'>
+      <arg type='s' name='windows_json' direction='out'/>
+    </method>
+
+    <!-- Capture / Zoom / SoM -->
+    <method name='CaptureWindowPng'>
+      <arg type='t' name='window_id' direction='in'/>
+      <arg type='b' name='overlay_som' direction='in'/>
+      <arg type='a{{sv}}' name='crop' direction='in'/>
+      <arg type='s' name='result_json' direction='out'/>
+    </method>
+
+    <!-- Dedicated Console (bwrap + PTY) -->
+    <method name='ConsoleExec'>
+      <arg type='s' name='session_id' direction='in'/>
+      <arg type='s' name='command' direction='in'/>
+      <arg type='u' name='timeout_ms' direction='in'/>
+      <arg type='i' name='exit_code' direction='out'/>
+      <arg type='s' name='stdout' direction='out'/>
+      <arg type='s' name='stderr' direction='out'/>
+      <arg type='s' name='cwd' direction='out'/>
+      <arg type='b' name='timed_out' direction='out'/>
+    </method>
+    <method name='ConsoleSendInput'>
+      <arg type='s' name='session_id' direction='in'/>
+      <arg type='s' name='data' direction='in'/>
+    </method>
+    <method name='ConsoleReadBuffer'>
+      <arg type='s' name='session_id' direction='in'/>
+      <arg type='u' name='since_seq' direction='in'/>
+      <arg type='u' name='next_seq' direction='out'/>
+      <arg type='s' name='text' direction='out'/>
+    </method>
+    <method name='ConsoleListSessions'>
+      <arg type='s' name='sessions_json' direction='out'/>
+    </method>
+    <method name='ConsoleOpenExternalTerminal'>
+      <arg type='s' name='session_id' direction='in'/>
+      <arg type='b' name='ok' direction='out'/>
+    </method>
+
+    <!-- Agent / Chat / Approval / Audit -->
+    <method name='SubmitChat'>
+      <arg type='s' name='text' direction='in'/>
+      <arg type='at' name='attached_window_ids' direction='in'/>
+    </method>
+    <method name='SetAgentDriver'>
+      <arg type='s' name='driver_name' direction='in'/>
+      <arg type='b' name='ok' direction='out'/>
+    </method>
+    <method name='RequestApproval'>
+      <arg type='s' name='category' direction='in'/>
+      <arg type='s' name='summary' direction='in'/>
+      <arg type='a{{sv}}' name='detail' direction='in'/>
+      <arg type='u' name='timeout_ms' direction='in'/>
+      <arg type='b' name='approved' direction='out'/>
+      <arg type='s' name='options_json' direction='out'/>
+    </method>
+    <method name='ResolveApproval'>
+      <arg type='s' name='req_id' direction='in'/>
+      <arg type='b' name='approved' direction='in'/>
+      <arg type='s' name='options_json' direction='in'/>
+    </method>
+    <method name='GetAuditTail'>
+      <arg type='u' name='limit' direction='in'/>
+      <arg type='s' name='entries_json' direction='out'/>
+    </method>
+
+    <!-- Power & Watchdog (Step 4 hooks) -->
+    <method name='SetClamshellMode'>
+      <arg type='b' name='enabled' direction='in'/>
+    </method>
+    <method name='SetDisplayPowerSave'>
+      <arg type='b' name='off' direction='in'/>
+    </method>
+    <method name='RegisterAgent'>
+      <arg type='s' name='agent_name' direction='in'/>
+      <arg type='s' name='lease_id' direction='out'/>
+    </method>
+    <method name='Heartbeat'>
+      <arg type='s' name='lease_id' direction='in'/>
+    </method>
+
+    <signal name='PolicyChanged'>
+      <arg type='s' name='policy_json'/>
+    </signal>
+    <signal name='ChatMessagePosted'>
+      <arg type='s' name='role'/>
+      <arg type='s' name='text'/>
+      <arg type='s' name='meta_json'/>
+    </signal>
+  </interface>
+</node>
+"""
+
+
+class PendingApproval:
+    def __init__(self, req_id: str) -> None:
+        self.req_id = req_id
+        self.event = threading.Event()
+        self.approved = False
+        self.options: dict[str, Any] = {}
+
+
+class MutaDaemonService:
+    """Core Layer 3 daemon object exposed over Session D-Bus."""
+
+    def __init__(
+        self,
+        *,
+        policy: PolicyEngine | None = None,
+        audit: AuditLogger | None = None,
+        use_bwrap: bool = True,
+    ) -> None:
+        self.policy = policy or PolicyEngine()
+        self.audit = audit or AuditLogger()
+        self.console = ConsoleManager(self.policy, self.audit, use_bwrap=use_bwrap)
+        self.a11y = A11yService()
+        self.capture = CaptureService(FallbackMockCaptureBackend())
+        self.agents = AgentDriverRegistry()
+        self.compositor = CompositorClient()
+
+        self._conn: Gio.DBusConnection | None = None
+        self._reg_id: int = 0
+        self._owner_id: int = 0
+        self._signal_sub_ids: list[int] = []
+        self._leases: dict[str, dict[str, Any]] = {}
+        self._pending_approvals: dict[str, PendingApproval] = {}
+        self._approval_lock = threading.Lock()
+        self._clamshell_enabled = False
+        self._display_power_save = False
+
+        self.policy.add_listener(self._emit_policy_changed)
+
+    def start(self, connection: Gio.DBusConnection | None = None) -> None:
+        if connection is not None:
+            self._register_on_connection(connection)
+            return
+
+        self._owner_id = Gio.bus_own_name(
+            Gio.BusType.SESSION,
+            DAEMON_BUS_NAME,
+            Gio.BusNameOwnerFlags.REPLACE,
+            self._on_bus_acquired,
+            self._on_name_acquired,
+            self._on_name_lost,
+        )
+
+    def stop(self) -> None:
+        self.console.close_all()
+        if self._conn is not None:
+            for sub_id in self._signal_sub_ids:
+                self._conn.signal_unsubscribe(sub_id)
+            self._signal_sub_ids.clear()
+            if self._reg_id:
+                self._conn.unregister_object(self._reg_id)
+                self._reg_id = 0
+        if self._owner_id:
+            Gio.bus_unown_name(self._owner_id)
+            self._owner_id = 0
+
+    def _on_bus_acquired(self, conn: Gio.DBusConnection, _name: str) -> None:
+        self._register_on_connection(conn)
+
+    def _on_name_acquired(self, _conn: Gio.DBusConnection, name: str) -> None:
+        self.audit.log("daemon", "start", "allow", actor="system", detail={"bus_name": name})
+
+    def _on_name_lost(self, _conn: Gio.DBusConnection, name: str) -> None:
+        self.audit.log("daemon", "name_lost", "deny", actor="system", detail={"bus_name": name})
+
+    def _register_on_connection(self, conn: Gio.DBusConnection) -> None:
+        self._conn = conn
+        self.compositor = CompositorClient(conn)
+        node_info = Gio.DBusNodeInfo.new_for_xml(DAEMON_INTROSPECTION_XML)
+        self._reg_id = conn.register_object(
+            DAEMON_OBJ_PATH,
+            node_info.interfaces[0],
+            self._handle_method_call,
+            None,
+            None,
+        )
+        # Subscribe to Layer 2 Compositor signals (UserChatSubmitted, ApprovalResolved)
+        self._signal_sub_ids.append(
+            conn.signal_subscribe(
+                COMPOSITOR_BUS_NAME,
+                COMPOSITOR_IFACE,
+                "UserChatSubmitted",
+                COMPOSITOR_OBJ_PATH,
+                None,
+                Gio.DBusSignalFlags.NONE,
+                self._on_compositor_chat_submitted,
+            )
+        )
+        self._signal_sub_ids.append(
+            conn.signal_subscribe(
+                COMPOSITOR_BUS_NAME,
+                COMPOSITOR_IFACE,
+                "ApprovalResolved",
+                COMPOSITOR_OBJ_PATH,
+                None,
+                Gio.DBusSignalFlags.NONE,
+                self._on_compositor_approval_resolved,
+            )
+        )
+
+    def _emit_policy_changed(self, cfg: Any) -> None:
+        if self._conn is None:
+            return
+        payload = json.dumps(cfg.to_dict(), ensure_ascii=False)
+        try:
+            self._conn.emit_signal(
+                None,
+                DAEMON_OBJ_PATH,
+                DAEMON_IFACE,
+                "PolicyChanged",
+                GLib.Variant("(s)", (payload,)),
+            )
+        except Exception:
+            pass
+
+    def _emit_chat_message(self, role: str, text: str, meta: dict[str, Any]) -> None:
+        if self._conn is not None:
+            try:
+                self._conn.emit_signal(
+                    None,
+                    DAEMON_OBJ_PATH,
+                    DAEMON_IFACE,
+                    "ChatMessagePosted",
+                    GLib.Variant("(sss)", (role, text, json.dumps(meta, ensure_ascii=False))),
+                )
+            except Exception:
+                pass
+        # Also push directly to Layer 2 sidebar if running
+        try:
+            self.compositor.post_chat_message(role, text, meta)
+        except Exception:
+            pass
+
+    def _on_compositor_chat_submitted(
+        self, _conn: Any, _sender: str, _path: str, _iface: str, _sig: str, params: GLib.Variant
+    ) -> None:
+        text, attached_ids = params.unpack()
+        self.agents.active().submit(str(text), [int(x) for x in attached_ids], self._emit_chat_message)
+
+    def _on_compositor_approval_resolved(
+        self, _conn: Any, _sender: str, _path: str, _iface: str, _sig: str, params: GLib.Variant
+    ) -> None:
+        req_id, approved, options = params.unpack()
+        self._resolve_approval(str(req_id), bool(approved), dict(options))
+
+    def _resolve_approval(self, req_id: str, approved: bool, options: dict[str, Any]) -> None:
+        with self._approval_lock:
+            pending = self._pending_approvals.get(req_id)
+        if pending is not None:
+            pending.approved = approved
+            pending.options = options
+            pending.event.set()
+        self.audit.log(
+            "approval",
+            "resolved",
+            "allow" if approved else "deny",
+            actor="user",
+            detail={"req_id": req_id, "options": options},
+        )
+
+    def _handle_method_call(
+        self,
+        _conn: Gio.DBusConnection,
+        sender: str,
+        _obj_path: str,
+        _iface_name: str,
+        method_name: str,
+        params: GLib.Variant,
+        invocation: Gio.DBusMethodInvocation,
+    ) -> None:
+        # Dispatch potentially blocking calls on worker threads so GLib MainLoop stays responsive
+        blocking_methods = {
+            "ConsoleExec",
+            "RequestApproval",
+            "GetA11ySnapshot",
+            "CaptureWindowPng",
+        }
+        if method_name in blocking_methods:
+            threading.Thread(
+                target=self._invoke_and_reply,
+                args=(method_name, params, sender, invocation),
+                daemon=True,
+            ).start()
+        else:
+            self._invoke_and_reply(method_name, params, sender, invocation)
+
+    def _invoke_and_reply(
+        self,
+        method_name: str,
+        params: GLib.Variant,
+        sender: str,
+        invocation: Gio.DBusMethodInvocation,
+    ) -> None:
+        try:
+            result = self._dispatch(method_name, params.unpack() if params else (), sender)
+            invocation.return_value(result)
+        except MutaError as exc:
+            invocation.return_dbus_error(f"org.muta.AiDesktop.Error.{exc.code}", exc.message)
+        except Exception as exc:
+            invocation.return_dbus_error("org.muta.AiDesktop.Error.INTERNAL", str(exc))
+
+    def _dispatch(self, method: str, args: tuple[Any, ...], sender: str) -> GLib.Variant | None:
+        if method == "GetPolicy":
+            return GLib.Variant("(s)", (json.dumps(self.policy.config.to_dict(), ensure_ascii=False),))
+
+        if method == "UpdatePolicy":
+            data = json.loads(args[0])
+            self.policy.update_from_dict(data)
+            self.audit.log("policy", "update", "allow", actor="user")
+            return GLib.Variant("(b)", (True,))
+
+        if method == "SetPolicyProfile":
+            self.policy.set_profile(args[0])
+            self.audit.log("policy", "set_profile", "allow", actor="user", detail={"profile": args[0]})
+            return GLib.Variant("(b)", (True,))
+
+        if method == "EvaluatePermission":
+            action, ctx = args[0], dict(args[1])
+            ev = self.policy.evaluate(action, ctx)
+            return GLib.Variant("(ss)", (ev.decision, ev.reason))
+
+        if method == "GetAllowedDirs":
+            dirs = self.policy.get_allowed_dirs()
+            return GLib.Variant("(a(ss))", (dirs,))
+
+        if method == "SetAllowedDirs":
+            dirs = [(str(p), str(m)) for p, m in args[0]]
+            self.policy.set_allowed_dirs(dirs)  # type: ignore[arg-type]
+            self.audit.log("policy", "set_allowed_dirs", "allow", actor="user", detail={"dirs": dirs})
+            return GLib.Variant("(b)", (True,))
+
+        if method == "GetA11ySnapshot":
+            window_id = int(args[0])
+            opts = dict(args[1])
+            snap_id, tree_json, truncated = self.a11y.get_snapshot(
+                window_id,
+                pid=int(opts["pid"]) if "pid" in opts else None,
+                title=str(opts["title"]) if "title" in opts else None,
+                app_id=str(opts["app_id"]) if "app_id" in opts else None,
+                diff_from=str(opts["diff_from"]) if opts.get("diff_from") else None,
+                max_depth=int(opts.get("max_depth", 12)),
+                max_nodes=int(opts.get("max_nodes", 400)),
+            )
+            return GLib.Variant("(ssb)", (snap_id, tree_json, truncated))
+
+        if method == "InvokeA11yAction":
+            window_id, snap_id, ref_id, action, value = args
+            handled = self.a11y.invoke_action(int(window_id), str(snap_id), str(ref_id), str(action), str(value))
+            return GLib.Variant("(b)", (handled,))
+
+        if method == "ListA11yWindows":
+            wins = self.a11y.list_atspi_windows()
+            return GLib.Variant("(s)", (json.dumps(wins, ensure_ascii=False),))
+
+        if method == "CaptureWindowPng":
+            window_id = int(args[0])
+            overlay_som = bool(args[1])
+            crop = dict(args[2]) or None
+            snap = self.a11y.get_latest_snapshot(window_id) if overlay_som else None
+            payload = self.capture.capture_png_b64(window_id, crop=crop, overlay_som=overlay_som, snapshot=snap)
+            return GLib.Variant("(s)", (json.dumps(payload, ensure_ascii=False),))
+
+        if method == "ConsoleExec":
+            session_id, command, timeout_ms = str(args[0]), str(args[1]), int(args[2])
+            res = self.console.exec(session_id, command, timeout_ms=timeout_ms)
+            return GLib.Variant(
+                "(isssb)",
+                (res.exit_code, res.stdout, res.stderr, res.cwd, res.timed_out),
+            )
+
+        if method == "ConsoleSendInput":
+            self.console.send_input(str(args[0]), str(args[1]))
+            return None
+
+        if method == "ConsoleReadBuffer":
+            next_seq, text = self.console.read_buffer(str(args[0]), int(args[1]))
+            return GLib.Variant("(us)", (next_seq, text))
+
+        if method == "ConsoleListSessions":
+            return GLib.Variant("(s)", (json.dumps(self.console.list_sessions(), ensure_ascii=False),))
+
+        if method == "ConsoleOpenExternalTerminal":
+            ok = self.console.open_external_terminal(str(args[0]))
+            return GLib.Variant("(b)", (ok,))
+
+        if method == "SubmitChat":
+            text, attached = str(args[0]), [int(x) for x in args[1]]
+            self.agents.active().submit(text, attached, self._emit_chat_message)
+            return None
+
+        if method == "SetAgentDriver":
+            self.agents.set_active(str(args[0]))
+            return GLib.Variant("(b)", (True,))
+
+        if method == "RequestApproval":
+            category, summary, detail, timeout_ms = str(args[0]), str(args[1]), dict(args[2]), int(args[3])
+            req_id = f"req_{uuid.uuid4().hex[:10]}"
+            pending = PendingApproval(req_id)
+            with self._approval_lock:
+                self._pending_approvals[req_id] = pending
+            self.audit.log("approval", "requested", "ask", detail={"req_id": req_id, "category": category, "summary": summary})
+            if self.compositor.is_available():
+                self.compositor.show_approval_request(req_id, category, summary, detail)
+            wait_sec = max(1.0, (timeout_ms or 60000) / 1000.0)
+            pending.event.wait(timeout=wait_sec)
+            with self._approval_lock:
+                self._pending_approvals.pop(req_id, None)
+            return GLib.Variant("(bs)", (pending.approved, json.dumps(pending.options, ensure_ascii=False)))
+
+        if method == "ResolveApproval":
+            req_id, approved, opts_json = str(args[0]), bool(args[1]), str(args[2])
+            opts = json.loads(opts_json) if opts_json else {}
+            self._resolve_approval(req_id, approved, opts)
+            return None
+
+        if method == "GetAuditTail":
+            entries = self.audit.tail(limit=int(args[0]))
+            return GLib.Variant("(s)", (json.dumps(entries, ensure_ascii=False),))
+
+        if method == "SetClamshellMode":
+            self._clamshell_enabled = bool(args[0])
+            self.audit.log("power", "clamshell_mode", "allow", actor="user", detail={"enabled": self._clamshell_enabled})
+            return None
+
+        if method == "SetDisplayPowerSave":
+            self._display_power_save = bool(args[0])
+            self.audit.log("power", "display_power_save", "allow", actor="user", detail={"off": self._display_power_save})
+            return None
+
+        if method == "RegisterAgent":
+            agent_name = str(args[0])
+            lease_id = f"lease_{uuid.uuid4().hex[:10]}"
+            self._leases[lease_id] = {
+                "agent_name": agent_name,
+                "sender": sender,
+                "last_seen": time.monotonic(),
+            }
+            self.audit.log("agent", "register", "allow", detail={"agent_name": agent_name, "lease_id": lease_id})
+            return GLib.Variant("(s)", (lease_id,))
+
+        if method == "Heartbeat":
+            lease_id = str(args[0])
+            if lease_id in self._leases:
+                self._leases[lease_id]["last_seen"] = time.monotonic()
+            return None
+
+        raise ValueError(f"Unknown D-Bus method: {method}")

@@ -1,0 +1,78 @@
+"""End-to-end tests of Layer 4 MCP tools & resources over a real Session D-Bus + Layer 3 Daemon."""
+
+from __future__ import annotations
+
+import json
+import threading
+import time
+from pathlib import Path
+
+from gi.repository import Gio, GLib
+
+from muta_daemon.audit import AuditLogger
+from muta_daemon.dbus_service import DAEMON_BUS_NAME, MutaDaemonService
+from muta_daemon.policy import PolicyEngine
+from muta_mcp import server as mcp_server
+from muta_mcp.dbus_bridge import MutaDBusBridge
+
+
+def test_mcp_to_daemon_over_real_dbus(tmp_path: Path) -> None:
+    """Starts MutaDaemonService on the private test session bus and calls MCP tools."""
+    loop = GLib.MainLoop()
+    policy = PolicyEngine(tmp_path / "policy.toml")
+    work = tmp_path / "work"
+    work.mkdir()
+    policy.set_allowed_dirs([(str(work), "rw")])
+    audit = AuditLogger(tmp_path / "audit.jsonl")
+
+    daemon = MutaDaemonService(policy=policy, audit=audit, use_bwrap=False)
+    daemon.start()
+
+    thread = threading.Thread(target=loop.run, daemon=True)
+    thread.start()
+
+    try:
+        bridge = MutaDBusBridge()
+        # Wait for bus name acquisition
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and not bridge._has_owner(DAEMON_BUS_NAME):
+            time.sleep(0.05)
+        assert bridge._has_owner(DAEMON_BUS_NAME), "Daemon failed to acquire Session D-Bus name"
+
+        mcp_server.set_bridge(bridge)
+
+        # 1. Policy resources
+        dirs = json.loads(mcp_server.resource_policy_dirs())
+        assert dirs == [{"path": str(work), "mode": "rw"}]
+        pol = json.loads(mcp_server.resource_policy_current())
+        assert pol["profile"] == "balanced"
+
+        # 2. Console exec tool over D-Bus
+        exec_res = json.loads(mcp_server.console_exec("echo muta_e2e_ok", session_id="e2e"))
+        assert exec_res["exit_code"] == 0
+        assert "muta_e2e_ok" in exec_res["stdout"]
+
+        # 3. Denied command returns unified error code
+        denied = json.loads(mcp_server.console_exec("rm -rf /", session_id="e2e"))
+        assert denied["error_code"] == "ERR_PERMISSION_DENIED"
+
+        # 4. Sessions resource reflects active PTY session
+        sessions = json.loads(mcp_server.resource_console_sessions())
+        assert any(s["session_id"] == "e2e" and s["alive"] for s in sessions)
+
+        # 5. Vision capture & zoom tools return ImageContent PNG
+        img_full = mcp_server.desktop_capture_window(1234, overlay_som=False)
+        assert img_full.mime_type == "image/png"
+        assert len(img_full.data) > 100
+
+        img_zoom = mcp_server.desktop_zoom_region(1234, 10, 10, 100, 80)
+        assert img_zoom.mime_type == "image/png"
+
+        # 6. AT-SPI2 tree tool returns structured JSON (with vision fallback if no live window)
+        a11y = json.loads(mcp_server.desktop_get_a11y_tree(1234))
+        assert "snapshot_id" in a11y
+        assert "fallback_to_vision" in a11y
+    finally:
+        daemon.stop()
+        GLib.idle_add(loop.quit)
+        thread.join(timeout=3.0)

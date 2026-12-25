@@ -1,0 +1,3 @@
+"""Muta Layer 3 system daemon."""
+
+__version__ = "0.1.0"

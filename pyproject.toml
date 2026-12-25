@@ -1,0 +1,7 @@
+[tool.uv.workspace]
+members = ["daemon", "mcp-server"]
+
+[dependency-groups]
+dev = [
+  "pytest>=8.3",
+]
