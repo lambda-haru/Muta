@@ -717,11 +717,20 @@ class ConsoleManager:
             return sess.read_buffer(since_seq)
 
     def open_external_terminal(self, session_id: str = "default", wayland_display: str = "") -> bool:
-        """Spawn ptyxis (Ubuntu 26.04 default terminal) attached to the live PTY."""
+        """Spawn an installed terminal emulator attached to the live PTY."""
         sess = self.get_or_create(session_id or "default")
-        term = shutil.which("ptyxis") or shutil.which("kgx") or shutil.which("gnome-terminal")
+        term = (
+            shutil.which("ptyxis")
+            or shutil.which("kgx")
+            or shutil.which("gnome-terminal")
+            or shutil.which("alacritty")
+            or shutil.which("kitty")
+            or shutil.which("foot")
+            or shutil.which("konsole")
+            or shutil.which("xterm")
+        )
         if not term:
-            raise MutaError(ERR_BACKEND_UNAVAILABLE, "No supported terminal emulator (ptyxis) found")
+            raise MutaError(ERR_BACKEND_UNAVAILABLE, "No supported terminal emulator found in PATH")
 
         venv_attach = Path(sys.executable).parent / "muta-attach"
         if venv_attach.exists():

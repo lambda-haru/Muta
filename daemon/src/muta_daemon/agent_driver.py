@@ -70,12 +70,17 @@ def _mcp_server_binary() -> str:
 
 
 def _clean_agent_env() -> dict[str, str]:
-    """Strip devkit-only LD_PRELOAD/GSettings vars while preserving DBUS_SESSION_BUS_ADDRESS."""
+    """Strip devkit-only LD_PRELOAD/GSettings vars while preserving DBUS_SESSION_BUS_ADDRESS and venv PATH."""
     env = os.environ.copy()
     for var in ("LD_PRELOAD", "LD_LIBRARY_PATH", "GI_TYPELIB_PATH", "GSETTINGS_BACKEND"):
         env.pop(var, None)
     if env.get("XDG_CONFIG_HOME", "").startswith("/tmp/muta-devkit"):
         env["XDG_CONFIG_HOME"] = str(Path.home() / ".config")
+    # Ensure `muta-mcp` from the active virtualenv is resolvable via PATH without hardcoding repo paths
+    mcp_dir = str(Path(_mcp_server_binary()).parent)
+    cur_path = env.get("PATH", "")
+    if mcp_dir and mcp_dir not in cur_path.split(os.pathsep):
+        env["PATH"] = f"{mcp_dir}{os.pathsep}{cur_path}" if cur_path else mcp_dir
     return env
 
 

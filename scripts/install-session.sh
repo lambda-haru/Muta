@@ -1,28 +1,48 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Installs the dedicated Muta GDM Wayland session (isolated from stock Ubuntu session)
+# Installs the dedicated Muta GDM Wayland session (isolated from stock GNOME session)
 # and ~/.config/xdg-desktop-portal/Muta-portals.conf.
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PREFIX="${MUTA_PREFIX:-/opt/muta}"
 
+MUTTER_LIBDIR="$(find "$PREFIX/lib" "$PREFIX/lib64" -maxdepth 2 -type d -name 'mutter-*' 2>/dev/null | head -n1 || true)"
+if [[ -n "$MUTTER_LIBDIR" ]]; then
+  LIBDIR="$(dirname "$MUTTER_LIBDIR")"
+else
+  LIBDIR="$PREFIX/lib"
+  MUTTER_LIBDIR="$LIBDIR"
+fi
+
+if [[ -f /usr/share/gnome-session/sessions/ubuntu.session ]]; then
+  SESSION_NAME="ubuntu"
+  DESKTOP_NAMES="Muta:ubuntu:GNOME"
+  SHELL_MODE="ubuntu"
+else
+  SESSION_NAME="gnome"
+  DESKTOP_NAMES="Muta:GNOME"
+  SHELL_MODE=""
+fi
+
 echo "=== Installing Muta dedicated session launcher into $PREFIX/bin/muta-session ==="
 cat > "$PREFIX/bin/muta-session" <<EOF
 #!/usr/bin/env bash
 export MUTA_PREFIX="$PREFIX"
-export PATH="$PREFIX/bin:\$PATH"
-export LD_LIBRARY_PATH="$PREFIX/lib/x86_64-linux-gnu:$PREFIX/lib/x86_64-linux-gnu/mutter-18\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}"
-export GI_TYPELIB_PATH="$PREFIX/lib/x86_64-linux-gnu/mutter-18:$PREFIX/lib/x86_64-linux-gnu/girepository-1.0\${GI_TYPELIB_PATH:+:\$GI_TYPELIB_PATH}"
+export PATH="$ROOT_DIR/.venv/bin:$PREFIX/bin:\$PATH"
+export LD_LIBRARY_PATH="$LIBDIR:$MUTTER_LIBDIR\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}"
+export GI_TYPELIB_PATH="$MUTTER_LIBDIR:$LIBDIR/girepository-1.0\${GI_TYPELIB_PATH:+:\$GI_TYPELIB_PATH}"
 export XDG_DATA_DIRS="$PREFIX/share:\${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
-export XDG_CURRENT_DESKTOP="Muta:ubuntu:GNOME"
-export GNOME_SHELL_SESSION_MODE="ubuntu"
+export XDG_CURRENT_DESKTOP="$DESKTOP_NAMES"
+${SHELL_MODE:+export GNOME_SHELL_SESSION_MODE="$SHELL_MODE"}
 export ACCESSIBILITY_ENABLED=1
 export GNOME_ACCESSIBILITY=1
 
 env -u LD_PRELOAD "$ROOT_DIR/.venv/bin/muta-daemon" &
-export LD_PRELOAD="$PREFIX/lib/x86_64-linux-gnu/libmuta-gir-redirect.so\${LD_PRELOAD:+:\$LD_PRELOAD}"
-exec gnome-session --session=ubuntu
+if [[ -f "$LIBDIR/libmuta-gir-redirect.so" ]]; then
+  export LD_PRELOAD="$LIBDIR/libmuta-gir-redirect.so\${LD_PRELOAD:+:\$LD_PRELOAD}"
+fi
+exec gnome-session --session=$SESSION_NAME
 EOF
 chmod +x "$PREFIX/bin/muta-session"
 

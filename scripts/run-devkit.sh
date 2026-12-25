@@ -2,22 +2,35 @@
 set -euo pipefail
 
 MODE="${1:-mutter}"
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PREFIX="${MUTA_PREFIX:-/opt/muta}"
-LIBDIR="$PREFIX/lib/x86_64-linux-gnu"
-MUTTER_LIBDIR="$LIBDIR/mutter-18"
+
+# Dynamically detect installed libdir and mutter-<api> directory across architectures/distros
+MUTTER_LIBDIR="$(find "$PREFIX/lib" "$PREFIX/lib64" -maxdepth 2 -type d -name 'mutter-*' 2>/dev/null | head -n1 || true)"
+if [[ -n "$MUTTER_LIBDIR" ]]; then
+  LIBDIR="$(dirname "$MUTTER_LIBDIR")"
+else
+  LIBDIR="$PREFIX/lib"
+  MUTTER_LIBDIR="$LIBDIR"
+fi
 
 export MUTA_PREFIX="$PREFIX"
-export PATH="$PREFIX/bin:$PATH"
+export PATH="$ROOT_DIR/.venv/bin:$PREFIX/bin:$PATH"
 export LD_LIBRARY_PATH="$LIBDIR:$MUTTER_LIBDIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export GI_TYPELIB_PATH="$MUTTER_LIBDIR:$LIBDIR/girepository-1.0${GI_TYPELIB_PATH:+:$GI_TYPELIB_PATH}"
 export XDG_DATA_DIRS="$PREFIX/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
-export XDG_CURRENT_DESKTOP="Muta:ubuntu:GNOME"
-export GNOME_SHELL_SESSION_MODE="ubuntu"
+BASE_DESKTOP="${XDG_CURRENT_DESKTOP:-GNOME}"
+case ":$BASE_DESKTOP:" in
+  *:Muta:*) export XDG_CURRENT_DESKTOP="$BASE_DESKTOP" ;;
+  *) export XDG_CURRENT_DESKTOP="Muta:$BASE_DESKTOP" ;;
+esac
+if [[ -z "${GNOME_SHELL_SESSION_MODE:-}" && -f /usr/share/gnome-shell/modes/ubuntu.json && "$BASE_DESKTOP" == *ubuntu* ]]; then
+  export GNOME_SHELL_SESSION_MODE="ubuntu"
+fi
 export ACCESSIBILITY_ENABLED=1
 export GNOME_ACCESSIBILITY=1
 export MUTA_DEVKIT=1
 
-ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 GIR_REDIRECT_SO="$LIBDIR/libmuta-gir-redirect.so"
 
 case "$MODE" in
@@ -35,36 +48,51 @@ case "$MODE" in
   full)
     DEVKIT_CFG="/tmp/muta-devkit-config"
     mkdir -p "$DEVKIT_CFG/glib-2.0/settings"
-    # Preserve XDG user-dirs (e.g. ~/Desktop or ~/デスクトップ) so ding@rastersoft.com finds desktop files
+    # Preserve host XDG user-dirs so desktop/file-manager paths match the user's real session
     cp -f "$HOME/.config/user-dirs.dirs" "$DEVKIT_CFG/user-dirs.dirs" 2>/dev/null || true
     cp -f "$HOME/.config/user-dirs.locale" "$DEVKIT_CFG/user-dirs.locale" 2>/dev/null || true
 
-    # Read host wallpaper & appearance so --devkit mirrors the user's real Ubuntu desktop
-    PIC_URI="$(gsettings get org.gnome.desktop.background picture-uri 2>/dev/null || echo "'file:///usr/share/backgrounds/warty-final-ubuntu.png'")"
-    PIC_URI_DARK="$(gsettings get org.gnome.desktop.background picture-uri-dark 2>/dev/null || echo "'file:///usr/share/backgrounds/ubuntu-wallpaper-d.png'")"
-    COLOR_SCHEME="$(gsettings get org.gnome.desktop.interface color-scheme 2>/dev/null || echo "'default'")"
-    GTK_THEME="$(gsettings get org.gnome.desktop.interface gtk-theme 2>/dev/null || echo "'Yaru'")"
-    ICON_THEME="$(gsettings get org.gnome.desktop.interface icon-theme 2>/dev/null || echo "'Yaru'")"
+    # Mirror the host session's actual appearance and enabled GNOME Shell extensions dynamically
+    PIC_URI="$(gsettings get org.gnome.desktop.background picture-uri 2>/dev/null || true)"
+    PIC_URI_DARK="$(gsettings get org.gnome.desktop.background picture-uri-dark 2>/dev/null || true)"
+    COLOR_SCHEME="$(gsettings get org.gnome.desktop.interface color-scheme 2>/dev/null || true)"
+    GTK_THEME="$(gsettings get org.gnome.desktop.interface gtk-theme 2>/dev/null || true)"
+    ICON_THEME="$(gsettings get org.gnome.desktop.interface icon-theme 2>/dev/null || true)"
+    HOST_EXTS="$(gsettings get org.gnome.shell enabled-extensions 2>/dev/null || echo '[]')"
+    ENABLED_EXTS="$(python3 -c '
+import ast, sys
+raw = sys.argv[1].strip()
+if raw.startswith("@as "):
+    raw = raw[4:].strip()
+try:
+    exts = list(ast.literal_eval(raw))
+except Exception:
+    exts = []
+if "muta@muta.local" not in exts:
+    exts.append("muta@muta.local")
+print(repr(exts))
+' "$HOST_EXTS" 2>/dev/null || echo "['muta@muta.local']")"
 
-    # Pre-seed isolated keyfile GSettings (Ubuntu desktop icons + dock + Muta extension)
-    cat > "$DEVKIT_CFG/glib-2.0/settings/keyfile" <<EOF
-[org/gnome/desktop/background]
-picture-uri=$PIC_URI
-picture-uri-dark=$PIC_URI_DARK
+    KEYFILE="$DEVKIT_CFG/glib-2.0/settings/keyfile"
+    {
+      echo "[org/gnome/desktop/background]"
+      [[ -n "$PIC_URI" ]] && echo "picture-uri=$PIC_URI"
+      [[ -n "$PIC_URI_DARK" ]] && echo "picture-uri-dark=$PIC_URI_DARK"
+      echo ""
+      echo "[org/gnome/desktop/interface]"
+      [[ -n "$COLOR_SCHEME" ]] && echo "color-scheme=$COLOR_SCHEME"
+      [[ -n "$GTK_THEME" ]] && echo "gtk-theme=$GTK_THEME"
+      [[ -n "$ICON_THEME" ]] && echo "icon-theme=$ICON_THEME"
+      echo "toolkit-accessibility=true"
+      echo ""
+      echo "[org/gnome/shell]"
+      echo "disable-user-extensions=false"
+      echo "enabled-extensions=$ENABLED_EXTS"
+    } > "$KEYFILE"
 
-[org/gnome/desktop/interface]
-color-scheme=$COLOR_SCHEME
-gtk-theme=$GTK_THEME
-icon-theme=$ICON_THEME
-toolkit-accessibility=true
-
-[org/gnome/shell]
-disable-user-extensions=false
-enabled-extensions=['ubuntu-dock@ubuntu.com', 'ding@rastersoft.com', 'ubuntu-appindicators@ubuntu.com', 'muta@muta.local']
-EOF
     export GSETTINGS_BACKEND="keyfile"
     export XDG_CONFIG_HOME="$DEVKIT_CFG"
-    echo "Starting Muta full devkit stack (muta-daemon + Ubuntu GNOME Shell with muta@muta.local)..."
+    echo "Starting Muta full devkit stack (muta-daemon + GNOME Shell with muta@muta.local)..."
     exec dbus-run-session -- bash -c '
       set -e
       ROOT_DIR="'"$ROOT_DIR"'"

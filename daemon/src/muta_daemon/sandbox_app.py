@@ -17,6 +17,7 @@ Supports:
 from __future__ import annotations
 
 import fnmatch
+import gettext
 import os
 import re
 import shutil
@@ -28,6 +29,13 @@ import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote, urlparse
+
+try:
+    from gi.repository import Gio, GLib
+except Exception:  # pragma: no cover
+    Gio = None
+    GLib = None
 
 from .audit import AuditLogger
 from .errors import ERR_BACKEND_UNAVAILABLE, ERR_INVALID_ARGUMENT, MutaError
@@ -170,16 +178,56 @@ def _read_proc_cwd(pid: int) -> str | None:
     return None
 
 
+# Official Freedesktop xdg-user-dirs specification keys and fallback English basenames
+_XDG_DIR_SPECS: tuple[tuple[str, str, str], ...] = (
+    ("DESKTOP", "DIRECTORY_DESKTOP", "Desktop"),
+    ("DOWNLOAD", "DIRECTORY_DOWNLOAD", "Downloads"),
+    ("DOCUMENTS", "DIRECTORY_DOCUMENTS", "Documents"),
+    ("MUSIC", "DIRECTORY_MUSIC", "Music"),
+    ("PICTURES", "DIRECTORY_PICTURES", "Pictures"),
+    ("VIDEOS", "DIRECTORY_VIDEOS", "Videos"),
+    ("PUBLICSHARE", "DIRECTORY_PUBLIC_SHARE", "Public"),
+    ("TEMPLATES", "DIRECTORY_TEMPLATES", "Templates"),
+)
+
+
+def _dgettext_variants(word: str) -> set[str]:
+    """Query system gettext catalogs for the active locale's translations of a Freedesktop/GNOME label."""
+    out = {word}
+    for domain in ("nautilus", "xdg-user-dirs", "gtk40", "gnome-shell"):
+        try:
+            tr = gettext.dgettext(domain, word)
+            if tr:
+                out.add(tr)
+        except Exception:
+            pass
+    return out
+
+
 def _load_xdg_user_dirs(home: Path) -> dict[str, Path]:
-    """Read XDG user directories from ~/.config/user-dirs.dirs with sensible defaults."""
-    dirs: dict[str, Path] = {
-        "DESKTOP": home / "Desktop",
-        "DOWNLOAD": home / "Downloads",
-        "DOCUMENTS": home / "Documents",
-        "MUSIC": home / "Music",
-        "PICTURES": home / "Pictures",
-        "VIDEOS": home / "Videos",
-    }
+    """Discover XDG user directories dynamically via GLib, user-dirs.dirs, and Freedesktop defaults."""
+    dirs: dict[str, Path] = {}
+
+    # 1. Query GLib's live XDG user-dir table (works only if it points inside the active home)
+    if GLib is not None:
+        for key, glib_attr, _ in _XDG_DIR_SPECS:
+            enum_val = getattr(GLib.UserDirectory, glib_attr, None)
+            if enum_val is None:
+                continue
+            try:
+                raw = GLib.get_user_special_dir(enum_val)
+            except Exception:
+                raw = None
+            if raw:
+                p = Path(raw)
+                if p.is_dir():
+                    try:
+                        p.resolve().relative_to(home.resolve())
+                        dirs[key] = p
+                    except ValueError:
+                        pass
+
+    # 2. Parse $HOME/.config/user-dirs.dirs directly (handles redirected XDG_CONFIG_HOME)
     cfg = home / ".config" / "user-dirs.dirs"
     try:
         if cfg.is_file():
@@ -192,58 +240,132 @@ def _load_xdg_user_dirs(home: Path) -> dict[str, Path]:
                 if not (k.startswith("XDG_") and k.endswith("_DIR")):
                     continue
                 key = k[4:-4]
-                val = v.strip().strip('"').strip("'")
-                val = val.replace("$HOME", str(home))
+                val = v.strip().strip('"').strip("'").replace("$HOME", str(home))
                 p = Path(os.path.expanduser(val))
                 if p.is_dir():
                     dirs[key] = p
     except OSError:
         pass
+
+    # 3. Freedesktop default directory names under $HOME when present on disk
+    for key, _, default_name in _XDG_DIR_SPECS:
+        if key not in dirs:
+            cand = home / default_name
+            if cand.is_dir():
+                dirs[key] = cand
+
     return dirs
 
 
-def _localized_aliases(home: Path) -> dict[str, Path]:
-    """Map English/Japanese Nautilus display names to real local directories."""
+def _load_gtk_bookmarks(home: Path) -> list[tuple[str, Path]]:
+    """Read user bookmarks from standard GTK/Nautilus bookmarks file."""
+    out: list[tuple[str, Path]] = []
+    for rel in (".config/gtk-3.0/bookmarks", ".gtk-bookmarks"):
+        bf = home / rel
+        if not bf.is_file():
+            continue
+        try:
+            for line in bf.read_text(encoding="utf-8", errors="ignore").splitlines():
+                line = line.strip()
+                if not line or not line.startswith("file://"):
+                    continue
+                parts = line.split(None, 1)
+                parsed = urlparse(parts[0])
+                p = Path(unquote(parsed.path))
+                if p.is_dir():
+                    label = parts[1].strip() if len(parts) > 1 else p.name
+                    out.append((label, p))
+        except OSError:
+            pass
+    return out
+
+
+def _load_active_mounts() -> list[tuple[str, Path]]:
+    """Query Gio.VolumeMonitor for active mounted filesystems and their display labels."""
+    if Gio is None:
+        return []
+    out: list[tuple[str, Path]] = []
+    try:
+        vm = Gio.VolumeMonitor.get()
+        for mount in vm.get_mounts():
+            root = mount.get_root()
+            if root is None:
+                continue
+            mpath = root.get_path()
+            if not mpath:
+                continue
+            p = Path(mpath)
+            if p.is_dir():
+                name = (mount.get_name() or p.name or "").strip()
+                if name:
+                    out.append((name, p))
+    except Exception:
+        pass
+    return out
+
+
+def _gio_display_name(path: Path) -> str | None:
+    if Gio is None:
+        return None
+    try:
+        info = Gio.File.new_for_path(str(path)).query_info(
+            "standard::display-name", Gio.FileQueryInfoFlags.NONE, None
+        )
+        return info.get_display_name() if info else None
+    except Exception:
+        return None
+
+
+def _dynamic_root_aliases(home: Path) -> dict[str, Path]:
+    """Build a locale- and environment-agnostic map of Nautilus display labels -> local paths."""
+    mapping: dict[str, Path] = {}
+
+    # 1. Home directory & root filesystem (localized dynamically via system gettext)
+    for label in _dgettext_variants("Home") | {home.name}:
+        mapping[label.lower()] = home
+    for label in _dgettext_variants("Computer") | _dgettext_variants("File System") | {"/"}:
+        mapping[label.lower()] = Path("/")
+
+    # 2. XDG user directories (localized dynamically via Gio & gettext)
     xdg = _load_xdg_user_dirs(home)
-    pic_dir = xdg.get("PICTURES", home / "Pictures")
-    vid_dir = xdg.get("VIDEOS", home / "Videos")
-    mapping: dict[str, Path] = {
-        "ホーム": home,
-        "home": home,
-        home.name.lower(): home,
-        "デスクトップ": xdg.get("DESKTOP", home / "Desktop"),
-        "desktop": xdg.get("DESKTOP", home / "Desktop"),
-        "ダウンロード": xdg.get("DOWNLOAD", home / "Downloads"),
-        "downloads": xdg.get("DOWNLOAD", home / "Downloads"),
-        "ドキュメント": xdg.get("DOCUMENTS", home / "Documents"),
-        "documents": xdg.get("DOCUMENTS", home / "Documents"),
-        "ビデオ": vid_dir,
-        "videos": vid_dir,
-        "ピクチャ": pic_dir,
-        "画像": pic_dir,
-        "pictures": pic_dir,
-        "ミュージック": xdg.get("MUSIC", home / "Music"),
-        "音楽": xdg.get("MUSIC", home / "Music"),
-        "music": xdg.get("MUSIC", home / "Music"),
-        "screencasts": vid_dir / "Screencasts",
-        "スクリーンキャスト": vid_dir / "Screencasts",
-        "screenshots": pic_dir / "Screenshots",
-        "スクリーンショット": pic_dir / "Screenshots",
-    }
+    spec_en = {key: en for key, _, en in _XDG_DIR_SPECS}
+    for key, path in xdg.items():
+        if not path.is_dir():
+            continue
+        labels = {path.name}
+        en_name = spec_en.get(key)
+        if en_name:
+            labels |= _dgettext_variants(en_name)
+        disp = _gio_display_name(path)
+        if disp:
+            labels.add(disp)
+        for lbl in labels:
+            mapping.setdefault(lbl.lower(), path)
+
+    # 3. GTK/Nautilus bookmarks
+    for label, path in _load_gtk_bookmarks(home):
+        if label:
+            mapping.setdefault(label.lower(), path)
+        mapping.setdefault(path.name.lower(), path)
+
+    # 4. Active mounted volumes (USB drives, secondary disks, etc.)
+    for label, path in _load_active_mounts():
+        mapping.setdefault(label.lower(), path)
+
     return mapping
 
 
 def _resolve_child_segment(cur: Path, seg: str, aliases: dict[str, Path]) -> Path | None:
-    """Resolve one Nautilus path-bar segment under `cur`, handling localized & ellipsized names."""
+    """Resolve one Nautilus path-bar segment under `cur` (exact, locale-translated, or ellipsized)."""
     if not seg or seg in ("/", "…", "...", "›", ">"):
         return None
 
-    # 1. Exact child directory
+    # 1. Exact child directory on disk
     direct = cur / seg
     if direct.is_dir():
         return direct
 
-    # 2. Localized alias that sits directly under `cur` (e.g. "ピクチャ" -> ~/Pictures, "スクリーンショット" -> ~/Pictures/Screenshots)
+    # 2. Dynamic alias that is a direct child of `cur`
     alias_path = aliases.get(seg.lower())
     if alias_path is not None and alias_path.is_dir():
         try:
@@ -252,7 +374,7 @@ def _resolve_child_segment(cur: Path, seg: str, aliases: dict[str, Path]) -> Pat
         except OSError:
             pass
 
-    # 3. Ellipsized breadcrumb segment (e.g. "金2... —" or "long…name") or case-insensitive match
+    # 3. Inspect real subdirectories of `cur` (case-insensitive, gettext display name, or ellipsized)
     try:
         entries = [e for e in cur.iterdir() if e.is_dir()]
     except OSError:
@@ -262,9 +384,10 @@ def _resolve_child_segment(cur: Path, seg: str, aliases: dict[str, Path]) -> Pat
     for e in entries:
         if e.name.lower() == low:
             return e
+        if any(tr.lower() == low for tr in _dgettext_variants(e.name)):
+            return e
 
     if "…" in seg or "..." in seg:
-        # Split on ellipsis and match prefix/suffix against real subdirectories
         parts = re.split(r"…|\.\.\.", seg)
         prefix = parts[0].strip()
         suffix = parts[-1].strip(" —–-") if len(parts) > 1 else ""
@@ -304,38 +427,23 @@ def _extract_path_from_title(title: str) -> str | None:
         if Path(cand).is_dir():
             return str(Path(cand).resolve())
 
-    # Pattern 3: Japanese/English well-known folder titles in Nautilus (XDG-aware)
-    aliases = _localized_aliases(home)
+    # Pattern 3: dynamic root / XDG / bookmark / mount label match (any locale)
+    aliases = _dynamic_root_aliases(home)
     low = t.lower()
     if low in aliases and aliases[low].is_dir():
         return str(aliases[low].resolve())
 
-    # Pattern 4: direct child of $HOME or common/XDG top-level dirs matching window title
+    # Pattern 4: direct child of $HOME, any XDG user dir, or any GTK bookmark
     xdg = _load_xdg_user_dirs(home)
-    search_bases: list[Path] = []
-    for base in (
-        home,
-        xdg.get("PICTURES", home / "Pictures"),
-        xdg.get("DESKTOP", home / "Desktop"),
-        xdg.get("VIDEOS", home / "Videos"),
-        xdg.get("DOCUMENTS", home / "Documents"),
-        xdg.get("DOWNLOAD", home / "Downloads"),
-        xdg.get("MUSIC", home / "Music"),
-        home / "Pictures",
-        home / "Desktop",
-        home / "Videos",
-        home / "Documents",
-        home / "Downloads",
-        home / "Music",
-        home / "repos",
-    ):
-        if base not in search_bases:
+    search_bases: list[Path] = [home]
+    for base in (*xdg.values(), *(p for _, p in _load_gtk_bookmarks(home))):
+        if base not in search_bases and base.is_dir():
             search_bases.append(base)
 
     for base in search_bases:
-        cand_path = base / t
-        if cand_path.is_dir():
-            return str(cand_path.resolve())
+        resolved = _resolve_child_segment(base, t, aliases)
+        if resolved is not None and resolved.is_dir():
+            return str(resolved.resolve())
 
     return None
 
@@ -360,13 +468,7 @@ def _reconstruct_nautilus_path_from_tree(tree: dict[str, Any], title: str) -> st
         return None
 
     home = Path.home()
-    aliases = _localized_aliases(home)
-    root_triggers: dict[str, Path] = {
-        **aliases,
-        "/": Path("/"),
-        "コンピュータ": Path("/"),
-        "computer": Path("/"),
-    }
+    aliases = _dynamic_root_aliases(home)
 
     title_clean = (title or "").strip()
     title_low = title_clean.lower()
@@ -376,6 +478,8 @@ def _reconstruct_nautilus_path_from_tree(tree: dict[str, Any], title: str) -> st
         if not title_clean:
             return False
         if p.name == title_clean or p.name.lower() == title_low:
+            return True
+        if any(tr.lower() == title_low for tr in _dgettext_variants(p.name)):
             return True
         if title_alias is not None:
             try:
@@ -389,13 +493,12 @@ def _reconstruct_nautilus_path_from_tree(tree: dict[str, Any], title: str) -> st
     best_score = (-1, -1, -1)  # (matches_title, steps_matched, depth)
 
     for idx, seg in enumerate(segments):
-        start_dir = root_triggers.get(seg.lower())
+        start_dir = aliases.get(seg.lower())
         if start_dir is None or not start_dir.is_dir():
             continue
 
         cur = start_dir
         steps = 0
-        # Walk subsequent pathbar segments; skip '/' separators and stop cleanly on non-path UI labels
         for nxt in segments[idx + 1 : idx + 18]:
             if nxt in ("/", "›", ">"):
                 continue
@@ -405,14 +508,9 @@ def _reconstruct_nautilus_path_from_tree(tree: dict[str, Any], title: str) -> st
             if resolved is not None:
                 cur = resolved
                 steps += 1
-            elif steps > 0:
-                break
             else:
-                # Allow skipping at most non-matching noise only if we haven't started matching;
-                # actually in a real pathbar the very next non-separator token is the child dir!
                 break
 
-        # Accept if we stepped into at least one child OR the root itself matches the window title
         if steps > 0 or _matches_title(cur):
             score = (1 if _matches_title(cur) else 0, steps, len(cur.resolve().parts))
             if score > best_score:
@@ -661,7 +759,17 @@ def build_sandbox_gui_bwrap_argv(
             title_tag = f"[Muta Sandbox {dir_mode.upper()}] "
             inner_cmd = ["dbus-run-session", "--", ptyxis, "--standalone", "--title-prefix", title_tag]
         else:
-            term = shutil.which("gnome-terminal") or shutil.which("xterm") or "/usr/bin/xterm"
+            term = (
+                shutil.which("kgx")
+                or shutil.which("gnome-terminal")
+                or shutil.which("alacritty")
+                or shutil.which("kitty")
+                or shutil.which("foot")
+                or shutil.which("konsole")
+                or shutil.which("xterm")
+            )
+            if not term:
+                raise MutaError(ERR_BACKEND_UNAVAILABLE, "No supported terminal emulator found in PATH")
             inner_cmd = ["dbus-run-session", "--", term]
 
     args.extend(["--", *inner_cmd])

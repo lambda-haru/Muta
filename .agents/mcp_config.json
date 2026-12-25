@@ -1,7 +1,7 @@
 {
   "mcpServers": {
     "muta-desktop": {
-      "command": "/home/haruhiro/repos/Multi/Muta/.venv/bin/muta-mcp",
+      "command": "muta-mcp",
       "args": []
     }
   }

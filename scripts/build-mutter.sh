@@ -51,9 +51,12 @@ fi
 if [[ "$ACTION" == "all" || "$ACTION" == "install" ]]; then
   echo "=== Installing Mutter to $PREFIX ==="
   meson install -C "$BUILD_DIR"
+  MUTTER_LIBDIR="$(find "$PREFIX/lib" "$PREFIX/lib64" -maxdepth 2 -type d -name 'mutter-*' 2>/dev/null | head -n1 || true)"
+  LIBDIR="${MUTTER_LIBDIR:+$(dirname "$MUTTER_LIBDIR")}"
+  LIBDIR="${LIBDIR:-$PREFIX/lib}"
   if [[ -f "$BUILD_DIR/libmuta-gir-redirect.so" ]]; then
-    install -m 755 "$BUILD_DIR/libmuta-gir-redirect.so" "$PREFIX/lib/x86_64-linux-gnu/libmuta-gir-redirect.so"
+    install -m 755 "$BUILD_DIR/libmuta-gir-redirect.so" "$LIBDIR/libmuta-gir-redirect.so"
   fi
   echo "=== Done ==="
-  ls -la "$PREFIX/lib/x86_64-linux-gnu/mutter-18/" 2>/dev/null || ls -la "$PREFIX/lib/"
+  ls -la "${MUTTER_LIBDIR:-$LIBDIR}" 2>/dev/null || true
 fi

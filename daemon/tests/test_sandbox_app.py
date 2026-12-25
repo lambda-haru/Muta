@@ -120,35 +120,50 @@ def test_build_sandbox_gui_bwrap_masks_sensitive_home_dirs(monkeypatch, tmp_path
 def test_extract_path_from_terminal_title(tmp_path: Path) -> None:
     sub = tmp_path / "work"
     sub.mkdir()
-    assert _extract_path_from_title(f"haruhiro@ubuntu:{sub}") == str(sub.resolve())
+    assert _extract_path_from_title(f"user@host:{sub}") == str(sub.resolve())
 
 
-def test_nautilus_pictures_screenshots_detection(monkeypatch, tmp_path: Path) -> None:
+def test_nautilus_portable_detection_xdg_bookmarks_and_locales(monkeypatch, tmp_path: Path) -> None:
+    from muta_daemon import sandbox_app
     from muta_daemon.sandbox_app import _reconstruct_nautilus_path_from_tree
 
     fake_home = tmp_path / "home"
     shots = fake_home / "Pictures" / "Screenshots"
-    nested = fake_home / "Desktop" / "課題" / "金2講義ノート" / "7.4-7.6"
+    custom_proj = tmp_path / "external_volume" / "projects" / "alpha"
+    nested = fake_home / "Desktop" / "course" / "week02-lecture-notes" / "7.4-7.6"
     shots.mkdir(parents=True)
+    custom_proj.mkdir(parents=True)
     nested.mkdir(parents=True)
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
 
-    # 1. Title fallback recognizes Screenshots & スクリーンショット under ~/Pictures
-    assert _extract_path_from_title("Screenshots") == str(shots.resolve())
-    assert _extract_path_from_title("スクリーンショット") == str(shots.resolve())
+    # Simulate an arbitrary non-English locale (e.g., German) via gettext catalog without hardcoding
+    fake_catalog = {"Home": {"Home", "Persönlicher Ordner"}, "Pictures": {"Pictures", "Bilder"}}
+    monkeypatch.setattr(
+        sandbox_app,
+        "_dgettext_variants",
+        lambda w: fake_catalog.get(w, {w}),
+    )
 
-    # 2. AT-SPI2 pathbar with sidebar "ホーム" first + duplicate button/label tokens + localized "ピクチャ"
-    tree_jp_root = {
+    # Write a standard GTK bookmark pointing to an external directory
+    bm_file = fake_home / ".config" / "gtk-3.0" / "bookmarks"
+    bm_file.parent.mkdir(parents=True, exist_ok=True)
+    bm_file.write_text(f"file://{custom_proj.parent} MyProjects\n", encoding="utf-8")
+
+    # 1. Title fallback finds subdirectory under any XDG user dir or GTK bookmark
+    assert _extract_path_from_title("Screenshots") == str(shots.resolve())
+    assert _extract_path_from_title("alpha") == str(custom_proj.resolve())
+
+    # 2. AT-SPI2 pathbar starting from a localized XDG root ("Bilder") with duplicate button/label tokens
+    tree_localized_root = {
         "role": "frame",
         "name": "Screenshots",
         "children": [
-            {"role": "label", "name": "ホーム"},
-            {"role": "label", "name": "最近"},
-            {"role": "label", "name": "お気に入り"},
+            {"role": "label", "name": "Persönlicher Ordner"},
+            {"role": "label", "name": "Recent"},
             {
                 "role": "toggle button",
-                "name": "ピクチャ",
-                "children": [{"role": "label", "name": "ピクチャ"}],
+                "name": "Bilder",
+                "children": [{"role": "label", "name": "Bilder"}],
             },
             {"role": "label", "name": "/"},
             {
@@ -158,29 +173,40 @@ def test_nautilus_pictures_screenshots_detection(monkeypatch, tmp_path: Path) ->
             },
         ],
     }
-    assert _reconstruct_nautilus_path_from_tree(tree_jp_root, "Screenshots") == str(shots.resolve())
+    assert _reconstruct_nautilus_path_from_tree(tree_localized_root, "Screenshots") == str(shots.resolve())
 
-    # 3. AT-SPI2 pathbar starting with "ホーム" + duplicate button/label tokens + Pictures -> Screenshots
+    # 3. AT-SPI2 pathbar starting from localized Home + duplicate button/label tokens
     tree_home_root = {
         "role": "frame",
         "name": "Screenshots",
         "children": [
-            {"role": "push button", "name": "ホーム", "children": [{"role": "label", "name": "ホーム"}]},
+            {"role": "push button", "name": "Persönlicher Ordner", "children": [{"role": "label", "name": "Persönlicher Ordner"}]},
             {"role": "push button", "name": "Pictures", "children": [{"role": "label", "name": "Pictures"}]},
             {"role": "push button", "name": "Screenshots", "children": [{"role": "label", "name": "Screenshots"}]},
         ],
     }
     assert _reconstruct_nautilus_path_from_tree(tree_home_root, "Screenshots") == str(shots.resolve())
 
-    # 4. Ellipsized intermediate breadcrumb segment ("金2...") still resolves full path
+    # 4. AT-SPI2 pathbar starting from a GTK bookmark label ("MyProjects")
+    tree_bookmark = {
+        "role": "frame",
+        "name": "alpha",
+        "children": [
+            {"role": "toggle button", "name": "MyProjects"},
+            {"role": "toggle button", "name": "alpha"},
+        ],
+    }
+    assert _reconstruct_nautilus_path_from_tree(tree_bookmark, "alpha") == str(custom_proj.resolve())
+
+    # 5. Ellipsized intermediate breadcrumb segment resolves full path on disk
     tree_ellipsized = {
         "role": "frame",
         "name": "7.4-7.6",
         "children": [
-            {"role": "push button", "name": "ホーム"},
+            {"role": "push button", "name": "Home"},
             {"role": "push button", "name": "Desktop"},
-            {"role": "push button", "name": "課題"},
-            {"role": "push button", "name": "金2..."},
+            {"role": "push button", "name": "course"},
+            {"role": "push button", "name": "week02..."},
             {"role": "push button", "name": "7.4-7.6"},
         ],
     }

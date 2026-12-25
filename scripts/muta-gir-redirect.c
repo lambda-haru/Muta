@@ -25,13 +25,14 @@ maybe_redirect_mutter_dir (const char *directory, char *buf, size_t buf_size)
   const char *prefix;
   const char *needle = "/mutter-";
   const char *pos;
-  const char *lib_marker = "/usr/lib/";
   const char *rel;
 
   if (!directory)
     return directory;
 
-  if (strncmp (directory, lib_marker, strlen (lib_marker)) != 0)
+  /* Match both /usr/lib/... (Debian/Ubuntu/Arch) and /usr/lib64/... (Fedora/RHEL/openSUSE) */
+  if (strncmp (directory, "/usr/lib/", 9) != 0 &&
+      strncmp (directory, "/usr/lib64/", 11) != 0)
     return directory;
 
   pos = strstr (directory, needle);
@@ -42,7 +43,7 @@ maybe_redirect_mutter_dir (const char *directory, char *buf, size_t buf_size)
   if (!prefix || prefix[0] == '\0')
     prefix = "/opt/muta";
 
-  /* Keep the exact multiarch/mutter-<api> suffix (e.g. x86_64-linux-gnu/mutter-18) */
+  /* Keep the exact libdir/multiarch/mutter-<api> suffix */
   rel = directory + strlen ("/usr/");
   if (snprintf (buf, buf_size, "%s/%s", prefix, rel) >= (int) buf_size)
     return directory;
