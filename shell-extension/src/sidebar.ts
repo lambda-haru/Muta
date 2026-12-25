@@ -37,6 +37,7 @@ export class MutaSidebar {
   private _chatContextBox: any = null;
   private _chatPickerBox: any = null;
   private _chatModelBtn: any = null;
+  private _chatEffortBtn: any = null;
   private _chatSendBtn: any = null;
   private _approvalBox: any = null;
   private _tabButtons = new Map<SidebarTab, any>();
@@ -49,9 +50,11 @@ export class MutaSidebar {
 
   private _policy: PolicyConfig | null = null;
   private _activeDriver = 'agy';
-  private _availableDrivers: string[] = ['agy', 'codex', 'claude', 'gemini-cli', 'gemini-api', 'mock'];
+  private _availableDrivers: string[] = ['agy', 'codex', 'claude', 'gemini-api', 'mock'];
   private _activeModel = '';
-  private _availableModels: Array<{ id: string; label: string }> = [{ id: '', label: 'Auto (Default)' }];
+  private _availableModels: Array<{ id: string; label: string; base?: string; effort?: string }> = [
+    { id: '', label: 'Auto (Default)', base: 'Auto (Default)', effort: '' },
+  ];
   private _driverInfos: Array<{ name: string; label: string; available: boolean; hint: string; model: string }> = [];
   private _pickerOpen = false;
   private _modelsLoading = false;
@@ -463,16 +466,80 @@ export class MutaSidebar {
     });
   }
 
-  private _currentModelLabel(): string {
+  private _groupModels(): Array<{
+    base: string;
+    variants: Array<{ id: string; label: string; effort: string }>;
+  }> {
+    const groups: Array<{ base: string; variants: Array<{ id: string; label: string; effort: string }> }> = [];
+    const byBase = new Map<string, Array<{ id: string; label: string; effort: string }>>();
+    for (const m of this._availableModels) {
+      const base = (m.base || m.label).trim();
+      const effort = (m.effort || '').trim();
+      let list = byBase.get(base);
+      if (!list) {
+        list = [];
+        byBase.set(base, list);
+        groups.push({ base, variants: list });
+      }
+      list.push({ id: m.id, label: m.label, effort });
+    }
+    return groups;
+  }
+
+  private _activeModelEntry(): { id: string; label: string; base: string; effort: string } {
     const found = this._availableModels.find((m) => m.id === this._activeModel);
-    const modelName = found ? found.label : this._activeModel || 'Auto';
-    const shortModel = modelName.length > 22 ? `${modelName.slice(0, 21)}…` : modelName;
-    return `✦ ${shortModel} · ${this._activeDriver} ${this._pickerOpen ? '▴' : '▾'}`;
+    if (found) {
+      return {
+        id: found.id,
+        label: found.label,
+        base: found.base || found.label,
+        effort: found.effort || '',
+      };
+    }
+    const fallbackName = this._activeModel || 'Auto';
+    return { id: this._activeModel, label: fallbackName, base: fallbackName, effort: '' };
+  }
+
+  private _activeEffortVariants(): Array<{ id: string; label: string; effort: string }> {
+    const cur = this._activeModelEntry();
+    const grp = this._groupModels().find((g) => g.base === cur.base);
+    if (!grp) return [];
+    const withEffort = grp.variants.filter((v) => v.effort.length > 0);
+    return withEffort.length > 1 ? withEffort : [];
+  }
+
+  private _selectModelId(modelId: string, closePicker = false): void {
+    this._daemon
+      .setAgentModel(modelId)
+      .then(() => {
+        this._activeModel = modelId;
+        if (closePicker) this._pickerOpen = false;
+        this._updateChatComposerControls();
+        this._renderModelPicker();
+      })
+      .catch((e) => logError(e, 'Muta: setAgentModel failed'));
+  }
+
+  private _currentModelLabel(): string {
+    const cur = this._activeModelEntry();
+    const baseName = cur.base === 'Auto (Default)' ? `Auto · ${this._activeDriver}` : cur.base;
+    const shortModel = baseName.length > 18 ? `${baseName.slice(0, 17)}…` : baseName;
+    return `✦ ${shortModel} ${this._pickerOpen ? '▴' : '▾'}`;
   }
 
   private _updateChatComposerControls(): void {
     if (this._chatModelBtn && !this._chatModelBtn.is_destroyed?.()) {
       this._chatModelBtn.label = this._currentModelLabel();
+    }
+    if (this._chatEffortBtn && !this._chatEffortBtn.is_destroyed?.()) {
+      const variants = this._activeEffortVariants();
+      const cur = this._activeModelEntry();
+      if (variants.length > 1 && cur.effort) {
+        this._chatEffortBtn.visible = true;
+        this._chatEffortBtn.label = `⚡ ${cur.effort}`;
+      } else {
+        this._chatEffortBtn.visible = false;
+      }
     }
     if (this._chatSendBtn && !this._chatSendBtn.is_destroyed?.()) {
       this._chatSendBtn.label = this._isThinking ? '■' : '↑';
@@ -627,15 +694,18 @@ export class MutaSidebar {
       this._chatPickerBox.add_child(hintLbl);
     }
 
-    // 3. Scrollable Model List
+    // 3. Base Model List (grouped, separated from Thinking Level)
+    const groups = this._groupModels();
+    const activeEntry = this._activeModelEntry();
+
     const scroll = new St.ScrollView({
       style_class: 'muta-picker-scroll',
       x_expand: true,
       overlay_scrollbars: true,
     });
     const listBox = new St.BoxLayout({ vertical: true, style_class: 'muta-picker-list', x_expand: true });
-    for (const m of this._availableModels) {
-      const selected = m.id === this._activeModel;
+    for (const grp of groups) {
+      const selected = grp.base === activeEntry.base;
       const itemBtn = new St.Button({
         style_class: selected ? 'muta-picker-item muta-picker-item-active' : 'muta-picker-item',
         x_expand: true,
@@ -643,7 +713,7 @@ export class MutaSidebar {
       const itemRow = new St.BoxLayout({ x_expand: true });
       itemRow.add_child(
         new St.Label({
-          text: m.label,
+          text: grp.base,
           style_class: 'muta-picker-item-label',
           x_expand: true,
         })
@@ -653,20 +723,53 @@ export class MutaSidebar {
       }
       itemBtn.set_child(itemRow);
       itemBtn.connect('clicked', () => {
-        this._daemon
-          .setAgentModel(m.id)
-          .then(() => {
-            this._activeModel = m.id;
-            this._pickerOpen = false;
-            this._updateChatComposerControls();
-            this._renderModelPicker();
-          })
-          .catch((e) => logError(e, 'Muta: setAgentModel failed'));
+        // Preserve current thinking level if supported by the newly selected base model
+        const matchSameEffort = activeEntry.effort
+          ? grp.variants.find((v) => v.effort.toLowerCase() === activeEntry.effort.toLowerCase())
+          : undefined;
+        const preferred =
+          matchSameEffort ||
+          grp.variants.find((v) => v.effort === 'High') ||
+          grp.variants.find((v) => v.effort === 'Medium') ||
+          grp.variants[0];
+        if (preferred) {
+          const hasMultipleEfforts = grp.variants.filter((v) => v.effort.length > 0).length > 1;
+          // Keep picker open if user may also want to adjust thinking level; close if single-variant
+          this._selectModelId(preferred.id, !hasMultipleEfforts);
+        }
       });
       listBox.add_child(itemBtn);
     }
     scroll.set_child(listBox);
     this._chatPickerBox.add_child(scroll);
+
+    // 4. Dedicated Thinking Level segmented selector for the active base model
+    const effortVariants = this._activeEffortVariants();
+    if (effortVariants.length > 1) {
+      const effSection = new St.BoxLayout({
+        vertical: true,
+        style_class: 'muta-picker-effort-box',
+        x_expand: true,
+      });
+      effSection.add_child(
+        new St.Label({ text: 'Thinking Level', style_class: 'muta-picker-sublabel' })
+      );
+      const effRow = new St.BoxLayout({ style_class: 'muta-tabs', x_expand: true });
+      for (const v of effortVariants) {
+        const isEffActive = v.id === this._activeModel;
+        const eBtn = new St.Button({
+          label: v.effort,
+          style_class: isEffActive
+            ? 'muta-effort-seg muta-effort-seg-active'
+            : 'muta-effort-seg',
+          x_expand: true,
+        });
+        eBtn.connect('clicked', () => this._selectModelId(v.id, false));
+        effRow.add_child(eBtn);
+      }
+      effSection.add_child(effRow);
+      this._chatPickerBox.add_child(effSection);
+    }
   }
 
   private _buildChatFooter(): void {
@@ -749,6 +852,21 @@ export class MutaSidebar {
       }
     });
     bar.add_child(this._chatModelBtn);
+
+    // Quick Thinking Level cycle pill right next to the model pill
+    this._chatEffortBtn = new St.Button({
+      label: '⚡ High',
+      style_class: 'muta-effort-pill',
+      visible: false,
+    });
+    this._chatEffortBtn.connect('clicked', () => {
+      const variants = this._activeEffortVariants();
+      if (variants.length <= 1) return;
+      const idx = variants.findIndex((v) => v.id === this._activeModel);
+      const next = variants[(idx + 1) % variants.length];
+      if (next) this._selectModelId(next.id, false);
+    });
+    bar.add_child(this._chatEffortBtn);
     bar.add_child(new St.Widget({ x_expand: true }));
 
     const newChatBtn = new St.Button({ label: '+ New', style_class: 'muta-composer-ghost-btn' });

@@ -4,7 +4,6 @@ Supports:
 - `agy`: Google Antigravity CLI (`~/.local/bin/agy`) with dynamic `agy models` & MCP
 - `codex`: OpenAI Codex CLI (`codex exec`) with inline `muta-desktop` MCP config
 - `claude`: Claude Code CLI (`claude -p`) with `.agents/mcp_config.json`
-- `gemini-cli`: Google Gemini CLI (`gemini -p`)
 - `gemini-api`: Direct Gemini REST API (`GEMINI_API_KEY`) with native Muta tool calling
 - `mock`: Offline deterministic echo driver for testing without credentials
 """
@@ -28,6 +27,33 @@ from typing import Any
 EventCallback = Callable[[str, str, dict[str, Any]], None]
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[a-zA-Z]")
+_EFFORT_SUFFIX_RE = re.compile(r"\s*\((None|Low|Medium|High|XHigh|Max)\)\s*$", re.IGNORECASE)
+_EFFORT_ORDER = {"none": 0, "low": 1, "medium": 2, "high": 3, "xhigh": 4, "max": 5}
+
+
+def _split_model_effort(label: str) -> tuple[str, str]:
+    """Split 'Gemini Helium (Low)' -> ('Gemini Helium', 'Low'); non-effort labels keep ('Orchestrator (Neon)', '')."""
+    m = _EFFORT_SUFFIX_RE.search(label)
+    if not m:
+        return label.strip(), ""
+    base = label[: m.start()].strip()
+    raw_eff = m.group(1)
+    norm = {"none": "None", "low": "Low", "medium": "Medium", "high": "High", "xhigh": "XHigh", "max": "Max"}
+    return base, norm.get(raw_eff.lower(), raw_eff)
+
+
+def _enrich_models(items: list[dict[str, str]]) -> list[dict[str, str]]:
+    out: list[dict[str, str]] = []
+    for item in items:
+        label = item["label"]
+        base, effort = _split_model_effort(label)
+        out.append({
+            "id": item["id"],
+            "label": label,
+            "base": item.get("base", base),
+            "effort": item.get("effort", effort),
+        })
+    return out
 
 
 def _default_project_root() -> str:
@@ -114,7 +140,7 @@ class MockAgentDriver(AgentDriver):
     label = "Mock (Offline)"
 
     def list_models(self, refresh: bool = False) -> list[dict[str, str]]:
-        return [{"id": "mock-echo", "label": "Mock Echo"}]
+        return _enrich_models([{"id": "mock-echo", "label": "Mock Echo"}])
 
     def submit(
         self,
@@ -238,16 +264,32 @@ class AgyCliDriver(_SubprocessCliDriver):
     label = "Antigravity (agy)"
     setup_hint = "Install via `curl -fsSL https://antigravity.google/cli/install.sh | bash` and run `agy login`."
 
-    _FALLBACK_MODELS: list[dict[str, str]] = [
+    _FALLBACK_MODELS: list[dict[str, str]] = _enrich_models([
         {"id": "", "label": "Auto (Default)"},
-        {"id": "gemini-4-neon-high", "label": "Gemini Neon (High)"},
+        {"id": "gemini-4-neon-low", "label": "Gemini Neon (Low)"},
         {"id": "gemini-4-neon-medium", "label": "Gemini Neon (Medium)"},
-        {"id": "gemini-helium-high", "label": "Gemini Helium (High)"},
-        {"id": "gemini-helium-medium", "label": "Gemini Helium (Medium)"},
+        {"id": "gemini-4-neon-high", "label": "Gemini Neon (High)"},
+        {"id": "gemini-4-neon-xhigh", "label": "Gemini Neon (XHigh)"},
+        {"id": "gemini-4-carbon-low", "label": "Gemini Carbon (Low)"},
+        {"id": "gemini-4-carbon-medium", "label": "Gemini Carbon (Medium)"},
         {"id": "gemini-4-carbon-high", "label": "Gemini Carbon (High)"},
-        {"id": "claude-sonnet-5-5-medium", "label": "Claude Sonnet 5.5 (Medium)"},
+        {"id": "gemini-helium-low", "label": "Gemini Helium (Low)"},
+        {"id": "gemini-helium-medium", "label": "Gemini Helium (Medium)"},
+        {"id": "gemini-helium-high", "label": "Gemini Helium (High)"},
+        {"id": "gemini-helium-xhigh", "label": "Gemini Helium (XHigh)"},
+        {"id": "gemini-4-hydrogen-low", "label": "Gemini Hydrogen (Low)"},
+        {"id": "gemini-4-hydrogen-medium", "label": "Gemini Hydrogen (Medium)"},
+        {"id": "gemini-4-hydrogen-high", "label": "Gemini Hydrogen (High)"},
+        {"id": "gemini-4-hydrogen-xhigh", "label": "Gemini Hydrogen (XHigh)"},
+        {"id": "gemini-pro-orchestrator-neon", "label": "Orchestrator (Neon)"},
+        {"id": "gemini-pro-orchestrator", "label": "Orchestrator (Carbon)"},
+        {"id": "claude-opus-5-5-low", "label": "Claude Opus 5.5 (Low)"},
+        {"id": "claude-opus-5-5-medium", "label": "Claude Opus 5.5 (Medium)"},
         {"id": "claude-opus-5-5-high", "label": "Claude Opus 5.5 (High)"},
-    ]
+        {"id": "claude-sonnet-5-5-low", "label": "Claude Sonnet 5.5 (Low)"},
+        {"id": "claude-sonnet-5-5-medium", "label": "Claude Sonnet 5.5 (Medium)"},
+        {"id": "claude-sonnet-5-5-high", "label": "Claude Sonnet 5.5 (High)"},
+    ])
 
     def __init__(
         self,
@@ -282,21 +324,38 @@ class AgyCliDriver(_SubprocessCliDriver):
 
     @staticmethod
     def parse_models_output(raw: str) -> list[dict[str, str]]:
-        """Parse `agy models` stdout into [{id, label}, ...] with Auto prepended."""
-        models: list[dict[str, str]] = [{"id": "", "label": "Auto (Default)"}]
+        """Parse `agy models` stdout (tab-delimited when piped, space-padded on TTY)."""
+        models: list[dict[str, str]] = [
+            {"id": "", "label": "Auto (Default)", "base": "Auto (Default)", "effort": ""}
+        ]
         seen = {""}
         for line in raw.splitlines():
-            # Strip spinner carriage returns and ANSI sequences
             clean = _ANSI_RE.sub("", line.split("\r")[-1]).strip()
             if not clean or clean.startswith("Fetching "):
                 continue
-            m = re.match(r"^([a-zA-Z0-9._-]+)\s{2,}(.+)$", clean)
+            # Match both `id\tDisplay Name` (piped) and `id   Display Name` (TTY)
+            m = re.match(r"^([a-zA-Z0-9._-]+)\s+(.+)$", clean)
             if m:
                 mid, label = m.group(1).strip(), m.group(2).strip()
                 if mid not in seen:
                     seen.add(mid)
-                    models.append({"id": mid, "label": label})
-        return models
+                    base, effort = _split_model_effort(label)
+                    models.append({"id": mid, "label": label, "base": base, "effort": effort})
+        # Preserve base model order while sorting thinking levels Low -> Medium -> High -> XHigh
+        base_order: list[str] = []
+        grouped: dict[str, list[dict[str, str]]] = {}
+        for item in models:
+            b = item["base"]
+            if b not in grouped:
+                base_order.append(b)
+                grouped[b] = []
+            grouped[b].append(item)
+        ordered: list[dict[str, str]] = []
+        for b in base_order:
+            ordered.extend(
+                sorted(grouped[b], key=lambda x: _EFFORT_ORDER.get(x["effort"].lower(), 99))
+            )
+        return ordered
 
     def list_models(self, refresh: bool = False) -> list[dict[str, str]]:
         if self._cached_models is not None and not refresh:
@@ -380,7 +439,7 @@ class CodexCliDriver(_SubprocessCliDriver):
         return shutil.which("codex") is not None
 
     def list_models(self, refresh: bool = False) -> list[dict[str, str]]:
-        return list(self._MODELS)
+        return _enrich_models(self._MODELS)
 
     def submit(
         self,
@@ -430,7 +489,7 @@ class ClaudeCliDriver(_SubprocessCliDriver):
         return shutil.which("claude") is not None
 
     def list_models(self, refresh: bool = False) -> list[dict[str, str]]:
-        return list(self._MODELS)
+        return _enrich_models(self._MODELS)
 
     def submit(
         self,
@@ -464,47 +523,6 @@ class ClaudeCliDriver(_SubprocessCliDriver):
             argv.append("-c")
         if self.model:
             argv.extend(["--model", self.model])
-        self._run_subprocess(argv, on_message, timeout_sec=180)
-
-
-class GeminiCliDriver(_SubprocessCliDriver):
-    """Drives Google Gemini CLI (`gemini -p`)."""
-
-    name = "gemini-cli"
-    label = "Gemini CLI"
-    setup_hint = "Install via `npm i -g @google/gemini-cli` and register `muta-mcp` in ~/.gemini/settings.json."
-
-    _MODELS: list[dict[str, str]] = [
-        {"id": "", "label": "Default (Gemini CLI)"},
-        {"id": "gemini-2.5-pro", "label": "Gemini 2.5 Pro"},
-        {"id": "gemini-2.5-flash", "label": "Gemini 2.5 Flash"},
-    ]
-
-    def is_available(self) -> bool:
-        return shutil.which("gemini") is not None
-
-    def list_models(self, refresh: bool = False) -> list[dict[str, str]]:
-        return list(self._MODELS)
-
-    def submit(
-        self,
-        text: str,
-        attached_window_ids: list[int],
-        on_message: EventCallback,
-    ) -> None:
-        exe = shutil.which("gemini")
-        if not exe:
-            on_message(
-                "system",
-                f"gemini CLI が見つかりません。{self.setup_hint}",
-                {"driver": self.name, "status": "error"},
-            )
-            return
-
-        prompt = _build_desktop_prompt(text, attached_window_ids)
-        argv = [exe, "--yolo", "-p", prompt]
-        if self.model:
-            argv.extend(["-m", self.model])
         self._run_subprocess(argv, on_message, timeout_sec=180)
 
 
@@ -549,7 +567,7 @@ class GeminiApiDriver(AgentDriver):
         return bool(self._get_api_key())
 
     def list_models(self, refresh: bool = False) -> list[dict[str, str]]:
-        return list(self._MODELS)
+        return _enrich_models(self._MODELS)
 
     def reset_session(self) -> None:
         with self._lock:
@@ -764,7 +782,6 @@ class AgentDriverRegistry:
             "agy": agy,
             "codex": CodexCliDriver(),
             "claude": ClaudeCliDriver(),
-            "gemini-cli": GeminiCliDriver(),
             "gemini-api": GeminiApiDriver(),
             "mock": MockAgentDriver(),
         }
@@ -773,7 +790,7 @@ class AgentDriverRegistry:
             self._active = "agy"
         else:
             self._active = next(
-                (k for k in ("codex", "claude", "gemini-cli", "gemini-api") if self._drivers[k].is_available()),
+                (k for k in ("codex", "claude", "gemini-api") if self._drivers[k].is_available()),
                 "mock",
             )
 
@@ -781,7 +798,7 @@ class AgentDriverRegistry:
         self._drivers[name] = driver
 
     def list_drivers(self) -> list[str]:
-        return [k for k in ("agy", "codex", "claude", "gemini-cli", "gemini-api", "mock") if k in self._drivers]
+        return [k for k in ("agy", "codex", "claude", "gemini-api", "mock") if k in self._drivers]
 
     def driver_metadata(self) -> list[dict[str, Any]]:
         return [

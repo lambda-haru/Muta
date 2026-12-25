@@ -98,11 +98,17 @@ def test_mcp_to_daemon_over_real_dbus(tmp_path: Path) -> None:
         from muta_daemon.agent_driver import AgyCliDriver
 
         parsed = AgyCliDriver.parse_models_output(
-            "\r⠋ Fetching available models...\rgemini-4-neon-high            Gemini Neon (High)\n"
+            "gemini-4-neon-high\tGemini Neon (High)\n"
+            "gemini-helium-low\tGemini Helium (Low)\n"
+            "gemini-helium-xhigh\tGemini Helium (XHigh)\n"
+            "gemini-pro-orchestrator-neon\tOrchestrator (Neon)\n"
             "claude-sonnet-5-5-medium      Claude Sonnet 5.5 (Medium)\n"
         )
         assert parsed[0]["id"] == ""
-        assert any(m["id"] == "gemini-4-neon-high" and m["label"] == "Gemini Neon (High)" for m in parsed)
+        helium_low = next(m for m in parsed if m["id"] == "gemini-helium-low")
+        assert helium_low["base"] == "Gemini Helium" and helium_low["effort"] == "Low"
+        orch = next(m for m in parsed if m["id"] == "gemini-pro-orchestrator-neon")
+        assert orch["base"] == "Orchestrator (Neon)" and orch["effort"] == ""
         assert any(m["id"] == "claude-sonnet-5-5-medium" for m in parsed)
 
         conn = Gio.bus_get_sync(Gio.BusType.SESSION, None)
@@ -131,7 +137,7 @@ def test_mcp_to_daemon_over_real_dbus(tmp_path: Path) -> None:
         models_info = json.loads(models_raw)
         assert models_info["driver"] == "gemini-api"
         assert any(m["id"] == "gemini-2.5-pro" for m in models_info["models"])
-        assert {d["name"] for d in models_info["drivers"]} >= {"agy", "codex", "claude", "gemini-cli", "gemini-api", "mock"}
+        assert {d["name"] for d in models_info["drivers"]} == {"agy", "codex", "claude", "gemini-api", "mock"}
 
         conn.call_sync(
             DAEMON_BUS_NAME,

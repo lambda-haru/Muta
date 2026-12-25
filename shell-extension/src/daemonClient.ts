@@ -156,7 +156,7 @@ export class DaemonClient {
   async listAgentModels(refresh = false): Promise<{
     driver: string;
     current_model: string;
-    models: Array<{ id: string; label: string }>;
+    models: Array<{ id: string; label: string; base?: string; effort?: string }>;
     drivers: Array<{ name: string; label: string; available: boolean; hint: string; model: string }>;
   }> {
     const [raw] = await this._callAsync('ListAgentModels', new GLib.Variant('(b)', [refresh]), 20000);
