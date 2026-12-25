@@ -5,10 +5,12 @@ from __future__ import annotations
 import argparse
 import signal
 import sys
+from pathlib import Path
 
 from gi.repository import GLib
 
 from .dbus_service import DAEMON_BUS_NAME, MutaDaemonService
+from .policy import PolicyEngine
 
 
 def main() -> int:
@@ -18,10 +20,17 @@ def main() -> int:
         action="store_true",
         help="Disable bubblewrap isolation (development/nested-sandbox testing only)",
     )
+    parser.add_argument(
+        "--policy",
+        type=Path,
+        default=None,
+        help="Explicit path to policy.toml (defaults to ~/.config/muta/policy.toml)",
+    )
     args = parser.parse_args()
 
     loop = GLib.MainLoop()
-    service = MutaDaemonService(use_bwrap=not args.no_bwrap)
+    policy = PolicyEngine(args.policy) if args.policy else PolicyEngine()
+    service = MutaDaemonService(policy=policy, use_bwrap=not args.no_bwrap)
 
     def _shutdown(*_args: object) -> None:
         service.stop()
