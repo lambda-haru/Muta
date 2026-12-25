@@ -44,6 +44,8 @@ export class MutaSidebar {
   private _width = 380;
 
   private _policy: PolicyConfig | null = null;
+  private _activeDriver = 'mock';
+  private _availableDrivers: string[] = ['agy', 'mock'];
   private _approvals: ApprovalRequest[] = [];
   private _chatLog: ChatMessage[] = [];
   private _consoleLog = '';
@@ -902,9 +904,27 @@ export class MutaSidebar {
     header.add_child(
       new St.Label({ text: 'Muta AI Chat', style_class: 'muta-section-title', x_expand: true })
     );
+    const driverBtn = new St.Button({
+      label: `Driver: ${this._activeDriver}`,
+      style_class: this._activeDriver === 'agy' ? 'muta-btn muta-btn-active' : 'muta-btn',
+    });
+    driverBtn.connect('clicked', () => {
+      const idx = this._availableDrivers.indexOf(this._activeDriver);
+      const next = this._availableDrivers[(idx + 1) % this._availableDrivers.length] || 'mock';
+      this._daemon
+        .setAgentDriver(next)
+        .then(() => {
+          this._activeDriver = next;
+          this.render();
+        })
+        .catch((e) => logError(e, 'Muta: switch agent driver failed'));
+    });
+    header.add_child(driverBtn);
+
     const clearBtn = new St.Button({ label: 'Clear', style_class: 'muta-btn' });
     clearBtn.connect('clicked', () => {
       this._chatLog = [];
+      this._daemon.resetChatSession().catch(() => {});
       this.render();
     });
     header.add_child(clearBtn);
@@ -985,5 +1005,13 @@ export class MutaSidebar {
         this._policy = null;
         this._updateHeaderLabels();
       });
+    this._daemon
+      .getAgentDriver()
+      .then(({ active, available }) => {
+        this._activeDriver = active;
+        if (available.length > 0) this._availableDrivers = available;
+        if (this._activeTab === 'chat') this.render();
+      })
+      .catch(() => {});
   }
 }

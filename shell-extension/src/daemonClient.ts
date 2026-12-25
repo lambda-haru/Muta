@@ -143,6 +143,20 @@ export class DaemonClient {
     );
   }
 
+  async getAgentDriver(): Promise<{ active: string; available: string[] }> {
+    const [active, available] = await this._callAsync('GetAgentDriver', null);
+    return { active: String(active), available: Array.from(available || []).map(String) };
+  }
+
+  async setAgentDriver(name: string): Promise<boolean> {
+    const [ok] = await this._callAsync('SetAgentDriver', new GLib.Variant('(s)', [name]));
+    return Boolean(ok);
+  }
+
+  async resetChatSession(): Promise<void> {
+    await this._callAsync('ResetChatSession', null);
+  }
+
   async resolveApproval(
     reqId: string,
     approved: boolean,

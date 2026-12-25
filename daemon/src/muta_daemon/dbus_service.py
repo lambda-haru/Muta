@@ -121,6 +121,11 @@ DAEMON_INTROSPECTION_XML = f"""
       <arg type='s' name='driver_name' direction='in'/>
       <arg type='b' name='ok' direction='out'/>
     </method>
+    <method name='GetAgentDriver'>
+      <arg type='s' name='driver_name' direction='out'/>
+      <arg type='as' name='available' direction='out'/>
+    </method>
+    <method name='ResetChatSession'/>
     <method name='RequestApproval'>
       <arg type='s' name='category' direction='in'/>
       <arg type='s' name='summary' direction='in'/>
@@ -483,6 +488,13 @@ class MutaDaemonService:
         if method == "SetAgentDriver":
             self.agents.set_active(str(args[0]))
             return GLib.Variant("(b)", (True,))
+
+        if method == "GetAgentDriver":
+            return GLib.Variant("(sas)", (self.agents.active_name, self.agents.list_drivers()))
+
+        if method == "ResetChatSession":
+            self.agents.active().reset_session()
+            return None
 
         if method == "RequestApproval":
             category, summary, detail, timeout_ms = str(args[0]), str(args[1]), dict(args[2]), int(args[3])
