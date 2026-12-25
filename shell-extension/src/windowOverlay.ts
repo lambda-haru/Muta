@@ -3,8 +3,14 @@ import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 
 import type { WindowInfo } from './types.js';
 
+interface BorderEntry {
+  actor: any;
+  metaWindow: any;
+  signalIds: number[];
+}
+
 export class WindowOverlayManager {
-  private _borders = new Map<number, any>();
+  private _borders = new Map<number, BorderEntry>();
   private _aiCursor: any = null;
 
   enable(): void {
@@ -17,14 +23,37 @@ export class WindowOverlayManager {
   }
 
   disable(): void {
-    for (const actor of this._borders.values()) {
-      actor.destroy();
+    for (const entry of this._borders.values()) {
+      this._destroyEntry(entry);
     }
     this._borders.clear();
     if (this._aiCursor) {
       this._aiCursor.destroy();
       this._aiCursor = null;
     }
+  }
+
+  private _destroyEntry(entry: BorderEntry): void {
+    for (const sid of entry.signalIds) {
+      try {
+        entry.metaWindow.disconnect(sid);
+      } catch {
+        // Window already finalized
+      }
+    }
+    entry.actor.destroy();
+  }
+
+  private _syncRect(entry: BorderEntry): void {
+    const win = entry.metaWindow;
+    if (!win || win.minimized) {
+      entry.actor.hide();
+      return;
+    }
+    const rect = win.get_frame_rect();
+    entry.actor.set_position(rect.x, rect.y);
+    entry.actor.set_size(rect.width, rect.height);
+    entry.actor.show();
   }
 
   syncWindows(windows: WindowInfo[]): void {
@@ -40,33 +69,48 @@ export class WindowOverlayManager {
         styleClass = 'muta-win-border-readable';
       }
 
-      if (!styleClass || w.metaWindow?.minimized) {
+      if (!styleClass || !w.metaWindow || w.metaWindow.minimized) {
         const existing = this._borders.get(w.id);
         if (existing) {
-          existing.destroy();
+          this._destroyEntry(existing);
           this._borders.delete(w.id);
         }
         continue;
       }
 
       activeIds.add(w.id);
-      let border = this._borders.get(w.id);
-      if (!border) {
-        border = new St.Widget({ reactive: false });
+      let entry = this._borders.get(w.id);
+      if (!entry) {
+        const border = new St.Widget({ reactive: false });
         Main.layoutManager.uiGroup.add_child(border);
-        this._borders.set(w.id, border);
+        const win = w.metaWindow;
+        entry = {
+          actor: border,
+          metaWindow: win,
+          signalIds: [],
+        };
+        const curEntry = entry;
+        entry.signalIds.push(win.connect('position-changed', () => this._syncRect(curEntry)));
+        entry.signalIds.push(win.connect('size-changed', () => this._syncRect(curEntry)));
+        entry.signalIds.push(
+          win.connect('unmanaged', () => {
+            const e = this._borders.get(w.id);
+            if (e) {
+              this._destroyEntry(e);
+              this._borders.delete(w.id);
+            }
+          })
+        );
+        this._borders.set(w.id, entry);
       }
 
-      const [x, y, width, height] = w.geometry;
-      border.set_style_class_name(styleClass);
-      border.set_position(x, y);
-      border.set_size(width, height);
-      border.show();
+      entry.actor.set_style_class_name(styleClass);
+      this._syncRect(entry);
     }
 
-    for (const [id, actor] of this._borders.entries()) {
+    for (const [id, entry] of this._borders.entries()) {
       if (!activeIds.has(id)) {
-        actor.destroy();
+        this._destroyEntry(entry);
         this._borders.delete(id);
       }
     }

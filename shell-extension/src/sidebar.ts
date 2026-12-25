@@ -46,12 +46,18 @@ export class MutaSidebar {
   private _consoleLog = '';
   private _monitorsChangedId = 0;
   private _stageCaptureId = 0;
+  private _focusWindowId = 0;
   private _autoHideTimeoutId = 0;
+  private _indicatorActor: any = null;
 
   constructor(settings: any, compositor: CompositorDbusService, daemon: DaemonClient) {
     this._settings = settings;
     this._compositor = compositor;
     this._daemon = daemon;
+  }
+
+  setIndicatorActor(actor: any): void {
+    this._indicatorActor = actor;
   }
 
   enable(): void {
@@ -126,13 +132,26 @@ export class MutaSidebar {
         return Clutter.EVENT_PROPAGATE;
       }
       const [ex, ey] = event.get_coords();
-      const [rx, ry] = this._root.get_transformed_position();
-      const [rw, rh] = this._root.get_transformed_size();
-      const inside = ex >= rx && ex <= rx + rw && ey >= ry && ey <= ry + rh;
-      if (!inside) {
+      if (this._isPointInsideActor(this._root, ex, ey)) {
+        return Clutter.EVENT_PROPAGATE;
+      }
+      // Let top-bar Muta button handle its own toggle without double-toggling
+      if (this._indicatorActor && this._isPointInsideActor(this._indicatorActor, ex, ey)) {
+        return Clutter.EVENT_PROPAGATE;
+      }
+      this.hideOverlay();
+      return Clutter.EVENT_PROPAGATE;
+    });
+
+    // Focusing another application window also dismisses an unpinned Overlay sidebar
+    this._focusWindowId = global.display.connect('notify::focus-window', () => {
+      if (!this._visible || this._pushMode || this._pinned || this._approvals.length > 0) {
+        return;
+      }
+      const [px, py] = global.get_pointer();
+      if (this._root && !this._isPointInsideActor(this._root, px, py)) {
         this.hideOverlay();
       }
-      return Clutter.EVENT_PROPAGATE;
     });
 
     this._applyVisibility();
@@ -143,6 +162,10 @@ export class MutaSidebar {
 
   disable(): void {
     this._cancelAutoHide();
+    if (this._focusWindowId) {
+      global.display.disconnect(this._focusWindowId);
+      this._focusWindowId = 0;
+    }
     if (this._stageCaptureId) {
       global.stage.disconnect(this._stageCaptureId);
       this._stageCaptureId = 0;
@@ -177,8 +200,10 @@ export class MutaSidebar {
     if (this._visible) return;
     this._visible = true;
     this._settings.set_boolean('sidebar-visible', true);
+    if (this._pushMode) {
+      this._reattachChrome();
+    }
     this._applyVisibility();
-    this._reattachChrome();
   }
 
   hideOverlay(): void {
@@ -186,16 +211,27 @@ export class MutaSidebar {
     if (!this._visible) return;
     this._visible = false;
     this._settings.set_boolean('sidebar-visible', false);
+    if (this._pushMode) {
+      this._reattachChrome();
+    }
     this._applyVisibility();
-    this._reattachChrome();
+  }
+
+  private _isPointInsideActor(actor: any, x: number, y: number): boolean {
+    if (!actor || !actor.visible) return false;
+    const [ax, ay] = actor.get_transformed_position();
+    const [aw, ah] = actor.get_transformed_size();
+    return x >= ax && x <= ax + aw && y >= ay && y <= ay + ah;
   }
 
   private _applyVisibility(): void {
     if (!this._root) return;
     if (this._visible) {
+      this._root.reactive = true;
       this._root.show();
       this._edgeTrigger?.hide();
     } else {
+      this._root.reactive = false;
       this._root.hide();
       // Show thin right-edge hover handle whenever sidebar is hidden in Overlay mode
       if (!this._pushMode) {
@@ -223,13 +259,13 @@ export class MutaSidebar {
   private _scheduleAutoHide(): void {
     this._cancelAutoHide();
     if (this._pushMode || this._pinned || !this._visible) return;
-    this._autoHideTimeoutId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 450, () => {
+    this._autoHideTimeoutId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 350, () => {
       this._autoHideTimeoutId = 0;
       if (this._pushMode || this._pinned || !this._visible || !this._root) {
         return GLib.SOURCE_REMOVE;
       }
-      // Keep open while pointer is inside sidebar or user is typing in an input box
-      if (this._root.hover || this._hasFocusedTextInput() || this._approvals.length > 0) {
+      const [px, py] = global.get_pointer();
+      if (this._isPointInsideActor(this._root, px, py) || this._hasFocusedTextInput() || this._approvals.length > 0) {
         return GLib.SOURCE_REMOVE;
       }
       this.hideOverlay();
@@ -345,7 +381,7 @@ export class MutaSidebar {
     this._pinBtn.connect('clicked', () => {
       this._pinned = !this._pinned;
       this._settings.set_boolean('overlay-pinned', this._pinned);
-      if (this._pinned) this._cancelAutoHide();
+      this._cancelAutoHide();
       this._updateHeaderLabels();
     });
 

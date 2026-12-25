@@ -55,6 +55,7 @@ export default class MutaExtension extends Extension {
       this._sidebar?.toggleVisibility();
     });
     Main.panel.addToStatusArea(this.uuid, this._indicator);
+    this._sidebar.setIndicatorActor(this._indicator);
 
     this._bindKeybindings();
     this._overlays.syncWindows(this._compositor.getManagedWindows());

@@ -81,7 +81,7 @@ index 75b8807..2a7e12c 100644
    guint has_focus : 1;
  
 diff --git a/src/core/window.c b/src/core/window.c
-index 545b874..2978de5 100644
+index 545b874..a38896b 100644
 --- a/src/core/window.c
 +++ b/src/core/window.c
 @@ -60,6 +60,7 @@
@@ -149,7 +149,7 @@ index 545b874..2978de5 100644
  }
  
  void
-@@ -7983,6 +8004,112 @@ meta_window_get_client_type (MetaWindow *window)
+@@ -7983,6 +8004,110 @@ meta_window_get_client_type (MetaWindow *window)
    return window->client_type;
  }
  
@@ -227,19 +227,17 @@ index 545b874..2978de5 100644
 +  window->ai_paused_by_user = !!paused_by_user;
 +  window->ai_shared_mode = shared_mode;
 +
-+  /* Prevent XDG_TOPLEVEL_STATE_SUSPENDED & keep offscreen rendering active for AI windows */
++  /* Prevent XDG_TOPLEVEL_STATE_SUSPENDED while keeping the window mapped and visible */
 +  should_inhibit = (owner == META_AI_OWNER_AI || owner == META_AI_OWNER_SHARED);
 +  if (should_inhibit && !window->ai_suspend_inhibited)
 +    {
 +      window->ai_suspend_inhibited = TRUE;
 +      meta_window_inhibit_suspend_state (window);
-+      meta_window_inhibit_mapped (window);
 +    }
 +  else if (!should_inhibit && window->ai_suspend_inhibited)
 +    {
 +      window->ai_suspend_inhibited = FALSE;
 +      meta_window_uninhibit_suspend_state (window);
-+      meta_window_uninhibit_mapped (window);
 +    }
 +
 +  if (changed)
