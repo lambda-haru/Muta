@@ -47,6 +47,9 @@ export class MutaSidebar {
   private _monitorsChangedId = 0;
   private _stageCaptureId = 0;
   private _focusWindowId = 0;
+  private _overviewShowingId = 0;
+  private _overviewHiddenId = 0;
+  private _fullscreenChangedId = 0;
   private _autoHideTimeoutId = 0;
   private _indicatorActor: any = null;
 
@@ -113,7 +116,7 @@ export class MutaSidebar {
     });
     Main.layoutManager.addChrome(this._edgeTrigger, {
       affectsStruts: false,
-      trackFullscreen: true,
+      trackFullscreen: false,
     });
 
     this._attachChrome();
@@ -121,6 +124,22 @@ export class MutaSidebar {
 
     this._monitorsChangedId = Main.layoutManager.connect('monitors-changed', () => {
       this._updateGeometry();
+      this._applyVisibility();
+    });
+
+    // Keep Overlay out of the way of GNOME Overview (Super key) and handle fullscreen cleanly
+    this._overviewShowingId = Main.overview.connect('showing', () => {
+      if (!this._pushMode && !this._pinned) {
+        this._visible = false;
+        this._settings.set_boolean('sidebar-visible', false);
+      }
+      this._applyVisibility();
+    });
+    this._overviewHiddenId = Main.overview.connect('hidden', () => {
+      this._applyVisibility();
+    });
+    this._fullscreenChangedId = global.display.connect('in-fullscreen-changed', () => {
+      this._applyVisibility();
     });
 
     // Click anywhere outside the unpinned Overlay sidebar -> immediately retract it
@@ -162,6 +181,18 @@ export class MutaSidebar {
 
   disable(): void {
     this._cancelAutoHide();
+    if (this._overviewShowingId) {
+      Main.overview.disconnect(this._overviewShowingId);
+      this._overviewShowingId = 0;
+    }
+    if (this._overviewHiddenId) {
+      Main.overview.disconnect(this._overviewHiddenId);
+      this._overviewHiddenId = 0;
+    }
+    if (this._fullscreenChangedId) {
+      global.display.disconnect(this._fullscreenChangedId);
+      this._fullscreenChangedId = 0;
+    }
     if (this._focusWindowId) {
       global.display.disconnect(this._focusWindowId);
       this._focusWindowId = 0;
@@ -197,22 +228,26 @@ export class MutaSidebar {
 
   showOverlay(): void {
     this._cancelAutoHide();
-    if (this._visible) return;
+    const changed = !this._visible;
     this._visible = true;
-    this._settings.set_boolean('sidebar-visible', true);
-    if (this._pushMode) {
-      this._reattachChrome();
+    if (changed) {
+      this._settings.set_boolean('sidebar-visible', true);
+      if (this._pushMode) {
+        this._reattachChrome();
+      }
     }
     this._applyVisibility();
   }
 
   hideOverlay(): void {
     this._cancelAutoHide();
-    if (!this._visible) return;
+    const changed = this._visible;
     this._visible = false;
-    this._settings.set_boolean('sidebar-visible', false);
-    if (this._pushMode) {
-      this._reattachChrome();
+    if (changed) {
+      this._settings.set_boolean('sidebar-visible', false);
+      if (this._pushMode) {
+        this._reattachChrome();
+      }
     }
     this._applyVisibility();
   }
@@ -226,6 +261,16 @@ export class MutaSidebar {
 
   private _applyVisibility(): void {
     if (!this._root) return;
+    const inOverview = Boolean(Main.overview?.visible);
+    const inFullscreen = Boolean(Main.layoutManager.primaryMonitor?.inFullscreen);
+
+    if (inFullscreen || (inOverview && !this._pushMode && !this._pinned)) {
+      this._root.reactive = false;
+      this._root.hide();
+      this._edgeTrigger?.hide();
+      return;
+    }
+
     if (this._visible) {
       this._root.reactive = true;
       this._root.show();
@@ -233,8 +278,8 @@ export class MutaSidebar {
     } else {
       this._root.reactive = false;
       this._root.hide();
-      // Show thin right-edge hover handle whenever sidebar is hidden in Overlay mode
-      if (!this._pushMode) {
+      // Show thin right-edge hover handle whenever sidebar is hidden in Overlay mode (outside Overview)
+      if (!this._pushMode && !inOverview) {
         this._edgeTrigger?.show();
       } else {
         this._edgeTrigger?.hide();
@@ -327,7 +372,7 @@ export class MutaSidebar {
     if (!this._root) return;
     Main.layoutManager.addChrome(this._root, {
       affectsStruts: this._visible && this._pushMode,
-      trackFullscreen: true,
+      trackFullscreen: false,
     });
   }
 
