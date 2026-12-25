@@ -58,6 +58,8 @@ export class MutaSidebar {
   private _chatHistBtn: any = null;
   private _chatTopTitle: any = null;
   private _footerBox: any = null;
+  private _chatComposerCard: any = null;
+  private _chatInputRow: any = null;
   private _chatEntry: any = null;
   private _consoleFooter: any = null;
   private _consoleEntry: any = null;
@@ -109,6 +111,7 @@ export class MutaSidebar {
   private _consoleLog = '';
   private _monitorsChangedId = 0;
   private _stageCaptureId = 0;
+  private _keyFocusId = 0;
   private _focusWindowId = 0;
   private _overviewShowingId = 0;
   private _overviewHiddenId = 0;
@@ -215,9 +218,10 @@ export class MutaSidebar {
       this._applyVisibility();
     });
 
-    // Click anywhere outside the unpinned Overlay sidebar -> immediately retract it
+    // Click inside sidebar outside text inputs -> blur focused entry;
+    // Click outside unpinned Overlay sidebar -> immediately retract it
     this._stageCaptureId = global.stage.connect('captured-event', (_stage: any, event: any) => {
-      if (!this._visible || this._pushMode || this._pinned || !this._root) {
+      if (!this._visible || !this._root) {
         return Clutter.EVENT_PROPAGATE;
       }
       if (event.type() !== Clutter.EventType.BUTTON_PRESS) {
@@ -225,6 +229,27 @@ export class MutaSidebar {
       }
       const [ex, ey] = event.get_coords();
       if (this._isPointInsideActor(this._root, ex, ey)) {
+        if (this._hasFocusedTextInput()) {
+          let cur: any = event.get_source?.() ?? null;
+          let insideInput = false;
+          while (cur && cur !== this._root) {
+            if (
+              cur instanceof St.Entry ||
+              cur instanceof Clutter.Text ||
+              cur === this._chatInputRow
+            ) {
+              insideInput = true;
+              break;
+            }
+            cur = cur.get_parent?.() ?? null;
+          }
+          if (!insideInput) {
+            global.stage.set_key_focus(null);
+          }
+        }
+        return Clutter.EVENT_PROPAGATE;
+      }
+      if (this._pushMode || this._pinned) {
         return Clutter.EVENT_PROPAGATE;
       }
       // Let top-bar Muta button and panel (e.g. IME switcher) handle clicks without closing
@@ -247,6 +272,29 @@ export class MutaSidebar {
       }
       this.hideOverlay();
       return Clutter.EVENT_PROPAGATE;
+    });
+
+    // When a click on an outside Wayland window clears stage key focus (which Mutter handles
+    // before stage captured-event), immediately retract an unpinned Overlay sidebar if pointer is outside.
+    this._keyFocusId = global.stage.connect('notify::key-focus', () => {
+      if (
+        !this._visible ||
+        this._pushMode ||
+        this._pinned ||
+        !this._root ||
+        this._hasFocusedTextInput() ||
+        this._approvals.length > 0 ||
+        this._pendingHandover !== null
+      ) {
+        return;
+      }
+      const [px, py] = global.get_pointer();
+      if (
+        !this._isPointInsideActor(this._root, px, py) &&
+        !(Main.panel && this._isPointInsideActor(Main.panel, px, py))
+      ) {
+        this.hideOverlay();
+      }
     });
 
     // Focusing another application window also dismisses an unpinned Overlay sidebar
@@ -289,6 +337,10 @@ export class MutaSidebar {
     if (this._stageCaptureId) {
       global.stage.disconnect(this._stageCaptureId);
       this._stageCaptureId = 0;
+    }
+    if (this._keyFocusId) {
+      global.stage.disconnect(this._keyFocusId);
+      this._keyFocusId = 0;
     }
     if (this._monitorsChangedId) {
       Main.layoutManager.disconnect(this._monitorsChangedId);
@@ -950,18 +1002,56 @@ export class MutaSidebar {
       vertical: true,
       style_class: 'muta-composer-card',
       x_expand: true,
+      reactive: true,
+    });
+    this._chatComposerCard = card;
+    card.connect('button-press-event', (_actor: any, ev: any) => {
+      if (ev.get_source?.() === card) {
+        this._chatEntry?.clutter_text?.grab_key_focus();
+      }
+      return Clutter.EVENT_PROPAGATE;
     });
 
-    const inputRow = new St.BoxLayout({ style_class: 'muta-composer-input-row', x_expand: true });
+    const inputRow = new St.BoxLayout({
+      style_class: 'muta-composer-input-row',
+      x_expand: true,
+      reactive: true,
+    });
+    this._chatInputRow = inputRow;
+    inputRow.connect('button-press-event', (_actor: any, ev: any) => {
+      if (ev.get_source?.() !== this._chatSendBtn) {
+        this._chatEntry?.clutter_text?.grab_key_focus();
+      }
+      return Clutter.EVENT_PROPAGATE;
+    });
+
     this._chatEntry = new St.Entry({
       hint_text: 'Muta AI に指示を送る...',
       style_class: 'muta-chat-entry',
       x_expand: true,
+      y_expand: true,
       can_focus: true,
       reactive: true,
     });
     this._chatEntry.connect('button-press-event', () => {
-      this._chatEntry.grab_key_focus();
+      this._chatEntry.clutter_text.grab_key_focus();
+      return Clutter.EVENT_PROPAGATE;
+    });
+    this._chatEntry.clutter_text.connect('key-focus-in', () => {
+      if (this._chatComposerCard && !this._chatComposerCard.is_destroyed?.()) {
+        this._chatComposerCard.style_class = 'muta-composer-card muta-composer-card-focused';
+      }
+    });
+    this._chatEntry.clutter_text.connect('key-focus-out', () => {
+      if (this._chatComposerCard && !this._chatComposerCard.is_destroyed?.()) {
+        this._chatComposerCard.style_class = 'muta-composer-card';
+      }
+    });
+    this._chatEntry.clutter_text.connect('key-press-event', (_actor: any, ev: any) => {
+      if (ev.get_key_symbol() === Clutter.KEY_Escape) {
+        global.stage.set_key_focus(null);
+        return Clutter.EVENT_STOP;
+      }
       return Clutter.EVENT_PROPAGATE;
     });
 
@@ -1043,7 +1133,14 @@ export class MutaSidebar {
       reactive: true,
     });
     this._consoleEntry.connect('button-press-event', () => {
-      this._consoleEntry.grab_key_focus();
+      this._consoleEntry.clutter_text.grab_key_focus();
+      return Clutter.EVENT_PROPAGATE;
+    });
+    this._consoleEntry.clutter_text.connect('key-press-event', (_actor: any, ev: any) => {
+      if (ev.get_key_symbol() === Clutter.KEY_Escape) {
+        global.stage.set_key_focus(null);
+        return Clutter.EVENT_STOP;
+      }
       return Clutter.EVENT_PROPAGATE;
     });
     const runCmd = () => {

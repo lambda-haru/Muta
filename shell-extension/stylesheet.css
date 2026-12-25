@@ -183,8 +183,13 @@
   border: 1px solid rgba(255, 255, 255, 0.18);
   border-radius: 6px;
   padding: 6px 8px;
+  min-height: 26px;
   color: #f1f5f9;
   font-size: 12px;
+}
+
+.muta-entry:focus {
+  border-color: rgba(56, 189, 248, 0.8);
 }
 
 .muta-console-log {
@@ -513,14 +518,20 @@
   spacing: 6px;
 }
 
+.muta-composer-card-focused {
+  border-color: rgba(56, 189, 248, 0.82);
+}
+
 .muta-composer-input-row {
   spacing: 6px;
+  min-height: 34px;
 }
 
 .muta-chat-entry {
   background-color: transparent;
   border: none;
-  padding: 4px 4px;
+  padding: 6px 6px;
+  min-height: 30px;
   color: #f8fafc;
   font-size: 12px;
 }
