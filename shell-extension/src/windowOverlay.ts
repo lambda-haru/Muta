@@ -1,3 +1,4 @@
+import GLib from 'gi://GLib';
 import St from 'gi://St';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 
@@ -12,6 +13,9 @@ interface BorderEntry {
 export class WindowOverlayManager {
   private _borders = new Map<number, BorderEntry>();
   private _aiCursor: any = null;
+  private _aiCursorWindowId = 0;
+  private _aiCursorWindow: any = null;
+  private _aiCursorHideTimerId = 0;
   private _overviewShowingId = 0;
   private _overviewHiddenId = 0;
   private _workspaceChangedId = 0;
@@ -26,12 +30,12 @@ export class WindowOverlayManager {
       visible: false,
       reactive: false,
     });
-    Main.layoutManager.uiGroup.add_child(this._aiCursor);
+    global.window_group.add_child(this._aiCursor);
 
     this._overviewShowingId = Main.overview.connect('showing', () => {
       this._inOverview = true;
       this._refreshAllBorders();
-      this._aiCursor?.hide();
+      this._hideAiCursor();
     });
     this._overviewHiddenId = Main.overview.connect('hidden', () => {
       this._inOverview = false;
@@ -39,13 +43,16 @@ export class WindowOverlayManager {
     });
     this._workspaceChangedId = global.workspace_manager.connect('active-workspace-changed', () => {
       this._refreshAllBorders();
+      this._syncAiCursorStacking();
     });
     this._restackedId = global.display.connect('restacked', () => {
       this._refreshAllBorders();
+      this._syncAiCursorStacking();
     });
   }
 
   disable(): void {
+    this._cancelAiCursorTimer();
     if (this._overviewShowingId) {
       Main.overview.disconnect(this._overviewShowingId);
       this._overviewShowingId = 0;
@@ -189,16 +196,79 @@ export class WindowOverlayManager {
         this._borders.delete(id);
       }
     }
+
+    if (this._aiCursorWindowId && !activeIds.has(this._aiCursorWindowId)) {
+      this._hideAiCursor();
+    } else {
+      this._syncAiCursorStacking();
+    }
   }
 
-  updateAiCursor(window: WindowInfo | undefined, relX: number, relY: number, visible: boolean): void {
-    if (!this._aiCursor) return;
-    if (!visible || !window || this._inOverview || !this._isWindowVisibleOnActiveView(window.metaWindow)) {
+  private _cancelAiCursorTimer(): void {
+    if (this._aiCursorHideTimerId) {
+      GLib.source_remove(this._aiCursorHideTimerId);
+      this._aiCursorHideTimerId = 0;
+    }
+  }
+
+  private _hideAiCursor(): void {
+    this._cancelAiCursorTimer();
+    this._aiCursorWindowId = 0;
+    this._aiCursorWindow = null;
+    this._aiCursor?.hide();
+  }
+
+  private _syncAiCursorStacking(): void {
+    if (!this._aiCursor || !this._aiCursor.visible || !this._aiCursorWindow) return;
+    if (!this._isWindowVisibleOnActiveView(this._aiCursorWindow)) {
       this._aiCursor.hide();
       return;
     }
-    const [wx, wy] = window.geometry;
-    this._aiCursor.set_position(wx + relX - 7, wy + relY - 7);
+    const borderEntry = this._borders.get(this._aiCursorWindowId);
+    const anchor = borderEntry?.actor ?? this._aiCursorWindow.get_compositor_private?.();
+    if (anchor && anchor.get_parent?.() === global.window_group) {
+      if (this._aiCursor.get_parent?.() !== global.window_group) {
+        this._aiCursor.get_parent?.()?.remove_child?.(this._aiCursor);
+        global.window_group.add_child(this._aiCursor);
+      }
+      try {
+        global.window_group.set_child_above_sibling(this._aiCursor, anchor);
+      } catch {
+        // Ignore concurrent stacking change
+      }
+    }
+  }
+
+  updateAiCursor(window: WindowInfo | undefined, absX: number, absY: number, visible: boolean): void {
+    if (!this._aiCursor) return;
+    if (
+      !visible ||
+      !window ||
+      window.owner === 'OWNER_USER' ||
+      this._inOverview ||
+      !this._isWindowVisibleOnActiveView(window.metaWindow)
+    ) {
+      this._hideAiCursor();
+      return;
+    }
+
+    this._aiCursorWindowId = window.id;
+    this._aiCursorWindow = window.metaWindow;
+
+    // Coordinates emitted by MetaAiSeatManager::ai-cursor-moved are already stage-global
+    const rect = window.metaWindow.get_frame_rect();
+    const cx = Math.max(rect.x, Math.min(absX, rect.x + rect.width));
+    const cy = Math.max(rect.y, Math.min(absY, rect.y + rect.height));
+    this._aiCursor.set_position(Math.round(cx - 7), Math.round(cy - 7));
     this._aiCursor.show();
+    this._syncAiCursorStacking();
+
+    // Auto-hide virtual AI cursor shortly after pointer activity completes
+    this._cancelAiCursorTimer();
+    this._aiCursorHideTimerId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 2000, () => {
+      this._aiCursorHideTimerId = 0;
+      this._hideAiCursor();
+      return GLib.SOURCE_REMOVE;
+    });
   }
 }
