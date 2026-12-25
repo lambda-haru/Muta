@@ -32,6 +32,9 @@ export class MutaSidebar {
   private _profileBtn: any = null;
   private _bodyScroll: any = null;
   private _bodyBox: any = null;
+  private _chatTopBar: any = null;
+  private _chatHistBtn: any = null;
+  private _chatTopTitle: any = null;
   private _footerBox: any = null;
   private _chatEntry: any = null;
   private _chatContextBox: any = null;
@@ -126,6 +129,8 @@ export class MutaSidebar {
 
     this._approvalBox = new St.BoxLayout({ vertical: true, style_class: 'muta-section' });
     this._root.add_child(this._approvalBox);
+
+    this._buildChatTopBar();
 
     this._bodyScroll = new St.ScrollView({
       x_expand: true,
@@ -512,6 +517,9 @@ export class MutaSidebar {
     this._bodyBox.destroy_all_children();
     this._updateHeaderLabels();
 
+    if (this._chatTopBar) {
+      this._chatTopBar.visible = this._activeTab === 'chat';
+    }
     if (this._footerBox) {
       this._footerBox.visible = this._activeTab === 'chat' && !this._historyOpen;
     }
@@ -1431,17 +1439,18 @@ export class MutaSidebar {
     this._bodyBox.add_child(inputRow);
   }
 
-  private _renderChatTab(): void {
-    this._renderChatContextChips();
-    this._updateChatComposerControls();
-
-    // Compact 1-line Chat top bar: History toggle | Current Thread Title | New Chat
-    const topBar = new St.BoxLayout({ style_class: 'muta-chat-topbar', x_expand: true });
-    const histBtn = new St.Button({
-      label: this._historyOpen ? '← 戻る' : '☰ 履歴',
-      style_class: this._historyOpen ? 'muta-chat-topbtn muta-chat-topbtn-active' : 'muta-chat-topbtn',
+  private _buildChatTopBar(): void {
+    this._chatTopBar = new St.BoxLayout({
+      style_class: 'muta-chat-topbar',
+      visible: false,
+      x_expand: true,
     });
-    histBtn.connect('clicked', () => {
+
+    this._chatHistBtn = new St.Button({
+      label: '☰ 履歴',
+      style_class: 'muta-chat-topbtn',
+    });
+    this._chatHistBtn.connect('clicked', () => {
       this._historyOpen = !this._historyOpen;
       if (this._historyOpen) {
         this._pickerOpen = false;
@@ -1449,26 +1458,43 @@ export class MutaSidebar {
       }
       this.render();
     });
-    topBar.add_child(histBtn);
+    this._chatTopBar.add_child(this._chatHistBtn);
 
-    const titleText = this._historyOpen
-      ? `チャット履歴 (${this._chatThreads.length})`
-      : this._activeThreadTitle.length > 22
-        ? `${this._activeThreadTitle.slice(0, 21)}…`
-        : this._activeThreadTitle;
-    topBar.add_child(
-      new St.Label({
-        text: titleText,
-        style_class: 'muta-chat-top-title',
-        x_expand: true,
-        y_align: Clutter.ActorAlign.CENTER,
-      })
-    );
+    this._chatTopTitle = new St.Label({
+      text: '新しいチャット',
+      style_class: 'muta-chat-top-title',
+      x_expand: true,
+      y_align: Clutter.ActorAlign.CENTER,
+    });
+    this._chatTopBar.add_child(this._chatTopTitle);
 
     const newBtn = new St.Button({ label: '+ 新規', style_class: 'muta-chat-topbtn' });
     newBtn.connect('clicked', () => this._startNewChatThread());
-    topBar.add_child(newBtn);
-    this._bodyBox.add_child(topBar);
+    this._chatTopBar.add_child(newBtn);
+
+    this._root.add_child(this._chatTopBar);
+  }
+
+  private _updateChatTopBar(): void {
+    if (this._chatHistBtn && !this._chatHistBtn.is_destroyed?.()) {
+      this._chatHistBtn.label = this._historyOpen ? '← 戻る' : '☰ 履歴';
+      this._chatHistBtn.style_class = this._historyOpen
+        ? 'muta-chat-topbtn muta-chat-topbtn-active'
+        : 'muta-chat-topbtn';
+    }
+    if (this._chatTopTitle && !this._chatTopTitle.is_destroyed?.()) {
+      this._chatTopTitle.text = this._historyOpen
+        ? `チャット履歴 (${this._chatThreads.length})`
+        : this._activeThreadTitle.length > 22
+          ? `${this._activeThreadTitle.slice(0, 21)}…`
+          : this._activeThreadTitle;
+    }
+  }
+
+  private _renderChatTab(): void {
+    this._updateChatTopBar();
+    this._renderChatContextChips();
+    this._updateChatComposerControls();
 
     if (this._historyOpen) {
       this._renderChatHistoryView();
