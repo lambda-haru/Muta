@@ -81,7 +81,7 @@ index 75b8807..2a7e12c 100644
    guint has_focus : 1;
  
 diff --git a/src/core/window.c b/src/core/window.c
-index 545b874..94de58b 100644
+index 545b874..9b77376 100644
 --- a/src/core/window.c
 +++ b/src/core/window.c
 @@ -60,6 +60,7 @@
@@ -149,7 +149,7 @@ index 545b874..94de58b 100644
  }
  
  void
-@@ -7734,6 +7755,60 @@ meta_window_handle_ungrabbed_event (MetaWindow         *window,
+@@ -7734,6 +7755,91 @@ meta_window_handle_ungrabbed_event (MetaWindow         *window,
        else
          meta_topic (META_DEBUG_FOCUS,
                      "Not raising window on click due to don't-raise-on-click option");
@@ -167,6 +167,31 @@ index 545b874..94de58b 100644
 +              MetaGrabOp resize_op = META_GRAB_OP_WINDOW_BASE;
 +
 +              meta_window_get_frame_rect (window, &frame_rect);
++
++              /* Double-click top headerbar toggles maximize/unmaximize */
++              {
++                static guint32 last_ai_click_time = 0;
++                static uint64_t last_ai_click_win = 0;
++                uint64_t cur_wid = meta_window_get_id (window);
++
++                if (y <= frame_rect.y + 46 &&
++                    window->has_maximize_func &&
++                    last_ai_click_win == cur_wid &&
++                    time_ms >= last_ai_click_time &&
++                    (time_ms - last_ai_click_time) <= 350)
++                  {
++                    last_ai_click_time = 0;
++                    last_ai_click_win = 0;
++                    if (meta_window_is_maximized (window))
++                      meta_window_unmaximize (window);
++                    else
++                      meta_window_maximize (window);
++                    return CLUTTER_EVENT_STOP;
++                  }
++
++                last_ai_click_time = time_ms;
++                last_ai_click_win = cur_wid;
++              }
 +
 +              if (window->has_resize_func)
 +                {
@@ -199,6 +224,12 @@ index 545b874..94de58b 100644
 +                                             NULL))
 +                return CLUTTER_EVENT_STOP;
 +            }
++          else if (button == CLUTTER_BUTTON_MIDDLE)
++            {
++              if (window->has_minimize_func)
++                meta_window_minimize (window);
++              return CLUTTER_EVENT_STOP;
++            }
 +          else if (button == CLUTTER_BUTTON_SECONDARY)
 +            {
 +              meta_window_show_menu (window,
@@ -210,7 +241,7 @@ index 545b874..94de58b 100644
      }
    else if (is_window_grab && (int) button == meta_prefs_get_mouse_button_resize ())
      {
-@@ -7983,6 +8058,110 @@ meta_window_get_client_type (MetaWindow *window)
+@@ -7983,6 +8089,110 @@ meta_window_get_client_type (MetaWindow *window)
    return window->client_type;
  }
  

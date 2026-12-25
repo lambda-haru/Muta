@@ -579,8 +579,9 @@ export class MutaSidebar {
           : w.readable
             ? 'muta-badge muta-badge-readable'
             : 'muta-badge muta-badge-user';
+    const isMin = Boolean(w.metaWindow?.minimized);
     const badge = new St.Label({
-      text: w.paused ? 'PAUSED' : w.owner.replace('OWNER_', ''),
+      text: `${w.paused ? 'PAUSED' : w.owner.replace('OWNER_', '')}${isMin ? ' · MIN' : ''}`,
       style_class: badgeClass,
     });
     top.add_child(titleLabel);
@@ -633,6 +634,21 @@ export class MutaSidebar {
       });
       b.connect('clicked', () => this._compositor.setWindowOwner(w.id, ownerVal));
       controls.add_child(b);
+    }
+
+    if (w.metaWindow) {
+      const minBtn = new St.Button({
+        label: isMin ? 'Restore' : 'Min',
+        style_class: isMin ? 'muta-btn muta-btn-active' : 'muta-btn',
+      });
+      minBtn.connect('clicked', () => {
+        if (w.metaWindow.minimized) {
+          w.metaWindow.unminimize();
+        } else {
+          w.metaWindow.minimize();
+        }
+      });
+      controls.add_child(minBtn);
     }
 
     if (w.owner === 'OWNER_USER') {
