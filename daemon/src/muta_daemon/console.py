@@ -22,6 +22,7 @@ import signal
 import socket
 import struct
 import subprocess
+import sys
 import termios
 import threading
 import time
@@ -154,6 +155,9 @@ def build_bwrap_argv(
 
     args.extend(["--chdir", cwd])
     args.extend([
+        "--unsetenv", "LD_PRELOAD",
+        "--unsetenv", "LD_LIBRARY_PATH",
+        "--unsetenv", "GI_TYPELIB_PATH",
         "--setenv", "HOME", home_dir,
         "--setenv", "USER", user,
         "--setenv", "TERM", "xterm-256color",
@@ -233,6 +237,8 @@ class BwrapPtySession:
             fcntl.ioctl(slave_fd, termios.TIOCSCTTY, 0)
 
         env = os.environ.copy()
+        for var in ("LD_PRELOAD", "LD_LIBRARY_PATH", "GI_TYPELIB_PATH"):
+            env.pop(var, None)
         env["TERM"] = "xterm-256color"
         env["PS1"] = r"muta:\w\$ "
 
@@ -613,17 +619,42 @@ class ConsoleManager:
                 return 0, ""
             return sess.read_buffer(since_seq)
 
-    def open_external_terminal(self, session_id: str = "default") -> bool:
+    def open_external_terminal(self, session_id: str = "default", wayland_display: str = "") -> bool:
         """Spawn ptyxis (Ubuntu 26.04 default terminal) attached to the live PTY."""
         sess = self.get_or_create(session_id or "default")
         term = shutil.which("ptyxis") or shutil.which("kgx") or shutil.which("gnome-terminal")
-        attach_bin = shutil.which("muta-attach")
         if not term:
             raise MutaError(ERR_BACKEND_UNAVAILABLE, "No supported terminal emulator (ptyxis) found")
 
-        cmd = [attach_bin, sess.session_id] if attach_bin else ["python3", "-m", "muta_daemon.attach", sess.session_id]
-        subprocess.Popen([term, "--", *cmd], start_new_session=True)
-        self.audit.log("console", "open_external_terminal", "allow", actor="user", detail={"session_id": sess.session_id, "terminal": term})
+        venv_attach = Path(sys.executable).parent / "muta-attach"
+        if venv_attach.exists():
+            cmd = [str(venv_attach), sess.session_id]
+        else:
+            attach_bin = shutil.which("muta-attach")
+            cmd = [attach_bin, sess.session_id] if attach_bin else [sys.executable, "-m", "muta_daemon.attach", sess.session_id]
+
+        env = os.environ.copy()
+        for var in ("LD_PRELOAD", "LD_LIBRARY_PATH", "GI_TYPELIB_PATH"):
+            env.pop(var, None)
+        if wayland_display:
+            env["WAYLAND_DISPLAY"] = wayland_display
+            # Ensure GTK4/ptyxis targets the nested Wayland display instead of host X11
+            env["GDK_BACKEND"] = "wayland"
+
+        term_name = Path(term).name
+        if term_name == "ptyxis":
+            launch = [term, "--standalone", "--", *cmd]
+        else:
+            launch = [term, "--", *cmd]
+
+        subprocess.Popen(launch, env=env, start_new_session=True)
+        self.audit.log(
+            "console",
+            "open_external_terminal",
+            "allow",
+            actor="user",
+            detail={"session_id": sess.session_id, "terminal": term, "wayland_display": wayland_display},
+        )
         return True
 
     def close_session(self, session_id: str) -> None:

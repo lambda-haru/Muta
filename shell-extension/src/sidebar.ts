@@ -31,6 +31,9 @@ export class MutaSidebar {
   private _profileBtn: any = null;
   private _bodyScroll: any = null;
   private _bodyBox: any = null;
+  private _footerBox: any = null;
+  private _chatEntry: any = null;
+  private _chatContextLabel: any = null;
   private _approvalBox: any = null;
   private _tabButtons = new Map<SidebarTab, any>();
 
@@ -99,6 +102,8 @@ export class MutaSidebar {
     this._bodyBox = new St.BoxLayout({ vertical: true, style_class: 'muta-section' });
     this._bodyScroll.set_child(this._bodyBox);
     this._root.add_child(this._bodyScroll);
+
+    this._buildChatFooter();
 
     // Thin right-edge hover handle to summon Overlay sidebar when retracted
     this._edgeTrigger = new St.Widget({
@@ -343,7 +348,10 @@ export class MutaSidebar {
   }
 
   appendChatMessage(role: string, text: string, meta: Record<string, string> = {}): void {
-    this._chatLog.push({ role, text, meta });
+    const now = new Date();
+    const hh = String(now.getHours()).padStart(2, '0');
+    const mm = String(now.getMinutes()).padStart(2, '0');
+    this._chatLog.push({ role, text, meta, timestamp: `${hh}:${mm}` });
     if (this._chatLog.length > 100) {
       this._chatLog.shift();
     }
@@ -357,6 +365,10 @@ export class MutaSidebar {
     this._bodyBox.destroy_all_children();
     this._updateHeaderLabels();
 
+    if (this._footerBox) {
+      this._footerBox.visible = this._activeTab === 'chat';
+    }
+
     if (this._activeTab === 'windows') {
       this._renderWindowsTab();
     } else if (this._activeTab === 'policy') {
@@ -366,6 +378,65 @@ export class MutaSidebar {
     } else {
       this._renderChatTab();
     }
+  }
+
+  private _buildChatFooter(): void {
+    this._footerBox = new St.BoxLayout({
+      vertical: true,
+      style_class: 'muta-chat-composer',
+      visible: false,
+    });
+
+    this._chatContextLabel = new St.Label({
+      text: 'Context: 0 windows shared with AI',
+      style_class: 'muta-chat-context',
+    });
+    this._footerBox.add_child(this._chatContextLabel);
+
+    const inputRow = new St.BoxLayout({ style_class: 'muta-tabs' });
+    this._chatEntry = new St.Entry({
+      hint_text: 'Message Muta AI...',
+      style_class: 'muta-chat-entry',
+      x_expand: true,
+      can_focus: true,
+    });
+
+    const send = () => {
+      const text = this._chatEntry.get_text().trim();
+      if (!text) return;
+      this._chatEntry.set_text('');
+      this.appendChatMessage('user', text);
+      const aiIds = this._compositor
+        .getManagedWindows()
+        .filter((w) => w.owner !== 'OWNER_USER' || w.readable)
+        .map((w) => w.id);
+      this._daemon.submitChat(text, aiIds).catch((err) => {
+        this.appendChatMessage('system', `Failed to send: ${err}`);
+      });
+    };
+
+    this._chatEntry.clutter_text.connect('activate', send);
+    const sendBtn = new St.Button({ label: 'Send', style_class: 'muta-chat-send' });
+    sendBtn.connect('clicked', send);
+
+    inputRow.add_child(this._chatEntry);
+    inputRow.add_child(sendBtn);
+    this._footerBox.add_child(inputRow);
+    this._root.add_child(this._footerBox);
+  }
+
+  private _scrollBodyToBottom(): void {
+    GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
+      try {
+        const vadj = this._bodyScroll?.vadjustment ?? this._bodyScroll?.get_vscroll_bar?.()?.adjustment;
+        if (vadj) {
+          vadj.value = vadj.upper;
+        }
+      } catch {
+        // Ignore if scrollview destroyed
+      }
+      return GLib.SOURCE_REMOVE;
+    });
   }
 
   private _attachChrome(): void {
@@ -827,43 +898,83 @@ export class MutaSidebar {
   }
 
   private _renderChatTab(): void {
-    this._bodyBox.add_child(
-      new St.Label({ text: 'AI Agent Chat', style_class: 'muta-section-title' })
+    const header = new St.BoxLayout({ style_class: 'muta-tabs' });
+    header.add_child(
+      new St.Label({ text: 'Muta AI Chat', style_class: 'muta-section-title', x_expand: true })
     );
+    const clearBtn = new St.Button({ label: 'Clear', style_class: 'muta-btn' });
+    clearBtn.connect('clicked', () => {
+      this._chatLog = [];
+      this.render();
+    });
+    header.add_child(clearBtn);
+    this._bodyBox.add_child(header);
 
-    for (const msg of this._chatLog) {
-      const box = new St.BoxLayout({ vertical: true, style_class: 'muta-chat-msg' });
-      box.add_child(new St.Label({ text: msg.role.toUpperCase(), style_class: 'muta-chat-role' }));
-      const body = new St.Label({ text: msg.text });
-      body.clutter_text.line_wrap = true;
-      box.add_child(body);
-      this._bodyBox.add_child(box);
+    const visibleWinCount = this._compositor
+      .getManagedWindows()
+      .filter((w) => w.owner !== 'OWNER_USER' || w.readable).length;
+    if (this._chatContextLabel) {
+      this._chatContextLabel.text = `Context: ${visibleWinCount} window(s) visible to AI`;
     }
 
-    const inputRow = new St.BoxLayout({ style_class: 'muta-tabs' });
-    const entry = new St.Entry({
-      hint_text: 'Ask Muta agent...',
-      style_class: 'muta-entry',
-      x_expand: true,
-    });
-    const send = () => {
-      const text = entry.get_text().trim();
-      if (!text) return;
-      entry.set_text('');
-      this.appendChatMessage('user', text);
-      const aiIds = this._compositor
-        .getManagedWindows()
-        .filter((w) => w.owner !== 'OWNER_USER' || w.readable)
-        .map((w) => w.id);
-      this._compositor.emitUserChatSubmitted(text, aiIds);
-      this._daemon.submitChat(text, aiIds).catch(() => {});
-    };
-    entry.clutter_text.connect('activate', send);
-    const sendBtn = new St.Button({ label: 'Send', style_class: 'muta-btn muta-btn-active' });
-    sendBtn.connect('clicked', send);
-    inputRow.add_child(entry);
-    inputRow.add_child(sendBtn);
-    this._bodyBox.add_child(inputRow);
+    if (this._chatLog.length === 0) {
+      const empty = new St.Label({
+        text: 'Send a message below to instruct the Muta AI agent.',
+        style_class: 'muta-chat-empty',
+        x_expand: true,
+      });
+      empty.clutter_text.line_wrap = true;
+      this._bodyBox.add_child(empty);
+      return;
+    }
+
+    for (const msg of this._chatLog) {
+      const isUser = msg.role === 'user';
+      const isSystem = msg.role === 'system';
+
+      const row = new St.Bin({
+        style_class: 'muta-chat-row',
+        x_expand: true,
+        x_align: isUser
+          ? Clutter.ActorAlign.END
+          : isSystem
+            ? Clutter.ActorAlign.CENTER
+            : Clutter.ActorAlign.START,
+      });
+
+      const bubble = new St.BoxLayout({
+        vertical: true,
+        style_class: isUser
+          ? 'muta-chat-bubble-user'
+          : isSystem
+            ? 'muta-chat-bubble-sys'
+            : 'muta-chat-bubble-ai',
+      });
+
+      if (!isSystem) {
+        const metaRow = new St.BoxLayout({ x_expand: true });
+        metaRow.add_child(
+          new St.Label({
+            text: isUser ? 'You' : 'Muta AI',
+            style_class: 'muta-chat-meta',
+            x_expand: true,
+          })
+        );
+        if (msg.timestamp) {
+          metaRow.add_child(new St.Label({ text: msg.timestamp, style_class: 'muta-chat-time' }));
+        }
+        bubble.add_child(metaRow);
+      }
+
+      const body = new St.Label({ text: msg.text, style_class: 'muta-chat-text' });
+      body.clutter_text.line_wrap = true;
+      bubble.add_child(body);
+
+      row.set_child(bubble);
+      this._bodyBox.add_child(row);
+    }
+
+    this._scrollBodyToBottom();
   }
 
   private _refreshPolicy(): void {

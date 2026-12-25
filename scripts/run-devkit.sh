@@ -33,9 +33,6 @@ case "$MODE" in
     exec dbus-run-session -- gnome-shell --wayland --devkit
     ;;
   full)
-    if [[ -f "$GIR_REDIRECT_SO" ]]; then
-      export LD_PRELOAD="$GIR_REDIRECT_SO${LD_PRELOAD:+:$LD_PRELOAD}"
-    fi
     DEVKIT_CFG="/tmp/muta-devkit-config"
     mkdir -p "$DEVKIT_CFG/glib-2.0/settings"
     # Preserve XDG user-dirs (e.g. ~/Desktop or ~/デスクトップ) so ding@rastersoft.com finds desktop files
@@ -70,10 +67,15 @@ EOF
     exec dbus-run-session -- bash -c '
       set -e
       ROOT_DIR="'"$ROOT_DIR"'"
-      "$ROOT_DIR/.venv/bin/muta-daemon" --policy "$HOME/.config/muta/policy.toml" &
+      GIR_REDIRECT_SO="'"$GIR_REDIRECT_SO"'"
+      # Run muta-daemon WITHOUT LD_PRELOAD so child processes / bwrap stay clean
+      env -u LD_PRELOAD "$ROOT_DIR/.venv/bin/muta-daemon" --policy "$HOME/.config/muta/policy.toml" &
       DAEMON_PID=$!
       trap "kill $DAEMON_PID 2>/dev/null || true" EXIT
       sleep 0.3
+      if [[ -f "$GIR_REDIRECT_SO" ]]; then
+        export LD_PRELOAD="$GIR_REDIRECT_SO${LD_PRELOAD:+:$LD_PRELOAD}"
+      fi
       gnome-shell --wayland --devkit
     '
     ;;

@@ -108,6 +108,7 @@ DAEMON_INTROSPECTION_XML = f"""
     </method>
     <method name='ConsoleOpenExternalTerminal'>
       <arg type='s' name='session_id' direction='in'/>
+      <arg type='s' name='wayland_display' direction='in'/>
       <arg type='b' name='ok' direction='out'/>
     </method>
 
@@ -281,18 +282,7 @@ class MutaDaemonService:
             None,
             None,
         )
-        # Subscribe to Layer 2 Compositor signals (UserChatSubmitted, ApprovalResolved)
-        self._signal_sub_ids.append(
-            conn.signal_subscribe(
-                COMPOSITOR_BUS_NAME,
-                COMPOSITOR_IFACE,
-                "UserChatSubmitted",
-                COMPOSITOR_OBJ_PATH,
-                None,
-                Gio.DBusSignalFlags.NONE,
-                self._on_compositor_chat_submitted,
-            )
-        )
+        # Subscribe to Layer 2 Compositor approval signal
         self._signal_sub_ids.append(
             conn.signal_subscribe(
                 COMPOSITOR_BUS_NAME,
@@ -332,11 +322,6 @@ class MutaDaemonService:
                 )
             except Exception:
                 pass
-        # Also push directly to Layer 2 sidebar if running
-        try:
-            self.compositor.post_chat_message(role, text, meta)
-        except Exception:
-            pass
 
     def _on_compositor_chat_submitted(
         self, _conn: Any, _sender: str, _path: str, _iface: str, _sig: str, params: GLib.Variant
@@ -487,7 +472,7 @@ class MutaDaemonService:
             return GLib.Variant("(s)", (json.dumps(self.console.list_sessions(), ensure_ascii=False),))
 
         if method == "ConsoleOpenExternalTerminal":
-            ok = self.console.open_external_terminal(str(args[0]))
+            ok = self.console.open_external_terminal(str(args[0]), wayland_display=str(args[1]))
             return GLib.Variant("(b)", (ok,))
 
         if method == "SubmitChat":

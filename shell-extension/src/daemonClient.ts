@@ -128,9 +128,10 @@ export class DaemonClient {
   }
 
   async consoleOpenExternalTerminal(sessionId = 'default'): Promise<boolean> {
+    const waylandDisplay = GLib.getenv('WAYLAND_DISPLAY') || '';
     const [ok] = await this._callAsync(
       'ConsoleOpenExternalTerminal',
-      new GLib.Variant('(s)', [sessionId])
+      new GLib.Variant('(ss)', [sessionId, waylandDisplay])
     );
     return Boolean(ok);
   }

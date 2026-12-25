@@ -56,4 +56,5 @@ export interface ChatMessage {
   role: string;
   text: string;
   meta: Record<string, string>;
+  timestamp?: string;
 }

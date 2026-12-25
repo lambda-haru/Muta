@@ -15,13 +15,13 @@ export PATH="$PREFIX/bin:\$PATH"
 export LD_LIBRARY_PATH="$PREFIX/lib/x86_64-linux-gnu:$PREFIX/lib/x86_64-linux-gnu/mutter-18\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}"
 export GI_TYPELIB_PATH="$PREFIX/lib/x86_64-linux-gnu/mutter-18:$PREFIX/lib/x86_64-linux-gnu/girepository-1.0\${GI_TYPELIB_PATH:+:\$GI_TYPELIB_PATH}"
 export XDG_DATA_DIRS="$PREFIX/share:\${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
-export LD_PRELOAD="$PREFIX/lib/x86_64-linux-gnu/libmuta-gir-redirect.so\${LD_PRELOAD:+:\$LD_PRELOAD}"
 export XDG_CURRENT_DESKTOP="Muta:ubuntu:GNOME"
 export GNOME_SHELL_SESSION_MODE="ubuntu"
 export ACCESSIBILITY_ENABLED=1
 export GNOME_ACCESSIBILITY=1
 
-"$ROOT_DIR/.venv/bin/muta-daemon" &
+env -u LD_PRELOAD "$ROOT_DIR/.venv/bin/muta-daemon" &
+export LD_PRELOAD="$PREFIX/lib/x86_64-linux-gnu/libmuta-gir-redirect.so\${LD_PRELOAD:+:\$LD_PRELOAD}"
 exec gnome-session --session=ubuntu
 EOF
 chmod +x "$PREFIX/bin/muta-session"
