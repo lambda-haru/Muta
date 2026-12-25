@@ -195,11 +195,16 @@ class _SubprocessCliDriver(AgentDriver):
         argv: list[str],
         on_message: EventCallback,
         *,
-        timeout_sec: int = 135,
+        timeout_sec: int | None = None,
         json_response: bool = False,
     ) -> None:
         with self._lock:
             self._cancelled = False
+
+        if timeout_sec is None:
+            raw_t = os.environ.get("MUTA_AGENT_TIMEOUT_SEC", "").strip()
+            if raw_t.isdigit() and int(raw_t) > 0:
+                timeout_sec = int(raw_t)
 
         env = _clean_agent_env()
         on_message(
@@ -447,7 +452,7 @@ class AgyCliDriver(_SubprocessCliDriver):
             "--output-format",
             "json",
             "--print-timeout",
-            "120s",
+            "0s",
             "-p",
             prompt,
         ]
@@ -456,7 +461,7 @@ class AgyCliDriver(_SubprocessCliDriver):
         if self.model:
             argv.extend(["--model", self.model])
 
-        self._run_subprocess(argv, on_message, timeout_sec=135, json_response=True)
+        self._run_subprocess(argv, on_message, timeout_sec=None, json_response=True)
 
 
 class CodexCliDriver(_SubprocessCliDriver):
@@ -507,7 +512,7 @@ class CodexCliDriver(_SubprocessCliDriver):
         if self.model:
             argv.extend(["-m", self.model])
         argv.append(prompt)
-        self._run_subprocess(argv, on_message, timeout_sec=180)
+        self._run_subprocess(argv, on_message, timeout_sec=None)
 
 
 class ClaudeCliDriver(_SubprocessCliDriver):
@@ -562,7 +567,7 @@ class ClaudeCliDriver(_SubprocessCliDriver):
             argv.append("-c")
         if self.model:
             argv.extend(["--model", self.model])
-        self._run_subprocess(argv, on_message, timeout_sec=180)
+        self._run_subprocess(argv, on_message, timeout_sec=None)
 
 
 class GeminiApiDriver(AgentDriver):
