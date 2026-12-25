@@ -81,7 +81,7 @@ index 75b8807..2a7e12c 100644
    guint has_focus : 1;
  
 diff --git a/src/core/window.c b/src/core/window.c
-index 545b874..9b77376 100644
+index 545b874..d56be9e 100644
 --- a/src/core/window.c
 +++ b/src/core/window.c
 @@ -60,6 +60,7 @@
@@ -121,7 +121,37 @@ index 545b874..9b77376 100644
  }
  
  static void
-@@ -5542,12 +5558,13 @@ meta_window_update_appears_focused (MetaWindow *window)
+@@ -2952,6 +2968,9 @@ meta_window_maximize (MetaWindow *window)
+   g_return_if_fail (!window->override_redirect);
+   g_return_if_fail (!window->unmanaging);
+ 
++  if (window->ai_owner == META_AI_OWNER_AI)
++    return;
++
+   meta_window_set_maximize_flags (window, META_MAXIMIZE_BOTH);
+ }
+ 
+@@ -3345,6 +3364,9 @@ void
+ meta_window_tile (MetaWindow   *window,
+                   MetaTileMode  tile_mode)
+ {
++  if (window->ai_owner == META_AI_OWNER_AI)
++    return;
++
+   meta_window_tile_internal (window, tile_mode, NULL);
+ }
+ 
+@@ -3591,6 +3613,9 @@ meta_window_unmaximize (MetaWindow *window)
+   g_return_if_fail (META_IS_WINDOW (window));
+   g_return_if_fail (!window->override_redirect);
+ 
++  if (window->ai_owner == META_AI_OWNER_AI)
++    return;
++
+   meta_window_set_unmaximize_flags (window, META_MAXIMIZE_BOTH);
+ }
+ 
+@@ -5542,12 +5567,13 @@ meta_window_update_appears_focused (MetaWindow *window)
    if (workspace && workspace != workspace_manager->active_workspace)
      {
        appears_focused =
@@ -138,7 +168,17 @@ index 545b874..9b77376 100644
      }
  
    if (window->appears_focused == appears_focused)
-@@ -7597,6 +7614,10 @@ meta_window_set_transient_for (MetaWindow *window,
+@@ -6358,6 +6384,9 @@ meta_window_begin_grab_op (MetaWindow       *window,
+                            guint32           timestamp,
+                            graphene_point_t *pos_hint)
+ {
++  if (window->ai_owner == META_AI_OWNER_AI && meta_grab_op_is_resizing (op))
++    return FALSE;
++
+   return meta_compositor_drag_window (window->display->compositor,
+                                       window, op,
+                                       META_DRAG_WINDOW_FLAG_NONE,
+@@ -7597,6 +7626,10 @@ meta_window_set_transient_for (MetaWindow *window,
  
    if (parent && parent->on_all_workspaces)
      meta_window_stick (window);
@@ -149,73 +189,20 @@ index 545b874..9b77376 100644
  }
  
  void
-@@ -7734,6 +7755,91 @@ meta_window_handle_ungrabbed_event (MetaWindow         *window,
+@@ -7734,9 +7767,42 @@ meta_window_handle_ungrabbed_event (MetaWindow         *window,
        else
          meta_topic (META_DEBUG_FOCUS,
                      "Not raising window on click due to don't-raise-on-click option");
 +
 +      /* For OWNER_AI windows, client-area input from seat0 is blocked; allow
-+       * direct compositor-level move, edge resize, and WM menu without ever
-+       * delivering the click to the client application.
++       * ONLY compositor-level move (left-drag) and minimize (middle-click).
++       * Resizing, maximizing, and WM right-click menus are disabled so the
++       * window geometry stays stable for AI coordinate/A11y targeting.
 +       */
 +      if (window->ai_owner == META_AI_OWNER_AI)
 +        {
 +          if (button == CLUTTER_BUTTON_PRIMARY)
 +            {
-+              MtkRectangle frame_rect;
-+              const int edge = 10;
-+              MetaGrabOp resize_op = META_GRAB_OP_WINDOW_BASE;
-+
-+              meta_window_get_frame_rect (window, &frame_rect);
-+
-+              /* Double-click top headerbar toggles maximize/unmaximize */
-+              {
-+                static guint32 last_ai_click_time = 0;
-+                static uint64_t last_ai_click_win = 0;
-+                uint64_t cur_wid = meta_window_get_id (window);
-+
-+                if (y <= frame_rect.y + 46 &&
-+                    window->has_maximize_func &&
-+                    last_ai_click_win == cur_wid &&
-+                    time_ms >= last_ai_click_time &&
-+                    (time_ms - last_ai_click_time) <= 350)
-+                  {
-+                    last_ai_click_time = 0;
-+                    last_ai_click_win = 0;
-+                    if (meta_window_is_maximized (window))
-+                      meta_window_unmaximize (window);
-+                    else
-+                      meta_window_maximize (window);
-+                    return CLUTTER_EVENT_STOP;
-+                  }
-+
-+                last_ai_click_time = time_ms;
-+                last_ai_click_win = cur_wid;
-+              }
-+
-+              if (window->has_resize_func)
-+                {
-+                  if (x <= frame_rect.x + edge)
-+                    resize_op |= META_GRAB_OP_WINDOW_DIR_WEST;
-+                  else if (x >= frame_rect.x + frame_rect.width - edge)
-+                    resize_op |= META_GRAB_OP_WINDOW_DIR_EAST;
-+
-+                  if (y <= frame_rect.y + edge)
-+                    resize_op |= META_GRAB_OP_WINDOW_DIR_NORTH;
-+                  else if (y >= frame_rect.y + frame_rect.height - edge)
-+                    resize_op |= META_GRAB_OP_WINDOW_DIR_SOUTH;
-+
-+                  if (resize_op != META_GRAB_OP_WINDOW_BASE)
-+                    {
-+                      if (meta_window_begin_grab_op (window,
-+                                                     resize_op,
-+                                                     sprite,
-+                                                     time_ms,
-+                                                     NULL))
-+                        return CLUTTER_EVENT_STOP;
-+                    }
-+                }
-+
 +              if (window->has_move_func &&
 +                  meta_window_begin_grab_op (window,
 +                                             META_GRAB_OP_MOVING,
@@ -223,6 +210,7 @@ index 545b874..9b77376 100644
 +                                             time_ms,
 +                                             NULL))
 +                return CLUTTER_EVENT_STOP;
++              return CLUTTER_EVENT_STOP;
 +            }
 +          else if (button == CLUTTER_BUTTON_MIDDLE)
 +            {
@@ -232,16 +220,19 @@ index 545b874..9b77376 100644
 +            }
 +          else if (button == CLUTTER_BUTTON_SECONDARY)
 +            {
-+              meta_window_show_menu (window,
-+                                     META_WINDOW_MENU_WM,
-+                                     (int) x, (int) y);
 +              return CLUTTER_EVENT_STOP;
 +            }
 +        }
      }
    else if (is_window_grab && (int) button == meta_prefs_get_mouse_button_resize ())
      {
-@@ -7983,6 +8089,110 @@ meta_window_get_client_type (MetaWindow *window)
++      if (window->ai_owner == META_AI_OWNER_AI)
++        return CLUTTER_EVENT_STOP;
++
+       if (window->has_resize_func)
+         {
+           gboolean north, south;
+@@ -7983,6 +8049,110 @@ meta_window_get_client_type (MetaWindow *window)
    return window->client_type;
  }
  
