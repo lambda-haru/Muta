@@ -881,7 +881,7 @@ index fa6abe3..f4f4d3e 100644
        event_type == CLUTTER_TOUCH_BEGIN)
      {
 diff --git a/src/wayland/meta-wayland-text-input.c b/src/wayland/meta-wayland-text-input.c
-index aac1b88..cf24bfa 100644
+index aac1b88..48894f8 100644
 --- a/src/wayland/meta-wayland-text-input.c
 +++ b/src/wayland/meta-wayland-text-input.c
 @@ -20,6 +20,7 @@
@@ -932,7 +932,15 @@ index aac1b88..cf24bfa 100644
    if (wl_list_empty (&text_input->focus_resource_list))
      {
        ClutterInputFocus *focus = text_input->input_focus;
-@@ -683,6 +710,22 @@ text_input_commit_state (struct wl_client   *client,
+@@ -407,6 +434,7 @@ meta_wayland_text_input_set_focus (MetaWaylandTextInput *text_input,
+     return;
+ 
+   text_input->pending_state = META_WAYLAND_PENDING_STATE_NONE;
++  text_input->enabled = FALSE;
+ 
+   if (text_input->surface)
+     {
+@@ -683,6 +711,22 @@ text_input_commit_state (struct wl_client   *client,
    if (!client_matches_focus (text_input, client))
      return;
  
@@ -955,7 +963,7 @@ index aac1b88..cf24bfa 100644
    input_method = clutter_backend_get_input_method (clutter_backend);
  
    if (input_method &&
-@@ -690,12 +733,18 @@ text_input_commit_state (struct wl_client   *client,
+@@ -690,12 +734,18 @@ text_input_commit_state (struct wl_client   *client,
      {
        if (text_input->enabled)
          {
@@ -979,25 +987,28 @@ index aac1b88..cf24bfa 100644
          }
        else if (clutter_input_focus_is_focused (focus))
          {
-@@ -899,10 +948,34 @@ meta_wayland_text_input_update (MetaWaylandTextInput *text_input,
+@@ -899,10 +949,37 @@ meta_wayland_text_input_update (MetaWaylandTextInput *text_input,
  {
    ClutterEventType event_type;
  
 -  if (!text_input->surface ||
 -      !clutter_input_focus_is_focused (text_input->input_focus))
 +  if (!text_input->surface || is_ai_text_input (text_input))
-+    return FALSE;
-+
-+  /* Never intercept IME keys while a GNOME Shell actor (e.g. St.Entry) holds key focus */
-+  if (stage_key_focus_is_shell_actor (text_input))
      return FALSE;
  
++  /* Never intercept IME keys while a GNOME Shell actor (e.g. St.Entry) holds key focus */
++  if (stage_key_focus_is_shell_actor (text_input))
++    return FALSE;
++
 +  /* If focus returned from a GNOME Shell St.Entry to an already-focused Wayland window
 +   * whose text-input is still enabled, transparently restore ClutterInputMethod focus.
++   * Never focus ClutterInputMethod for surfaces without active zwp_text_input_v3 resources
++   * (such as XWayland/X11 windows, which handle IME via XIM/fcitx/ibus-x11).
 +   */
 +  if (!clutter_input_focus_is_focused (text_input->input_focus))
 +    {
-+      if (text_input->enabled)
++      if (text_input->enabled &&
++          !wl_list_empty (&text_input->focus_resource_list))
 +        {
 +          MetaBackend *backend = backend_from_text_input (text_input);
 +          ClutterBackend *clutter_backend = meta_backend_get_clutter_backend (backend);
@@ -1016,7 +1027,7 @@ index aac1b88..cf24bfa 100644
    event_type = clutter_event_type (event);
  
    if (event_type == CLUTTER_KEY_PRESS ||
-@@ -928,6 +1001,8 @@ meta_wayland_text_input_handle_event (MetaWaylandTextInput *text_input,
+@@ -928,6 +1005,8 @@ meta_wayland_text_input_handle_event (MetaWaylandTextInput *text_input,
    gboolean retval;
  
    if (!text_input->surface ||
@@ -1025,7 +1036,7 @@ index aac1b88..cf24bfa 100644
        !clutter_input_focus_is_focused (text_input->input_focus))
      return FALSE;
  
-@@ -971,3 +1046,63 @@ meta_wayland_text_input_handle_event (MetaWaylandTextInput *text_input,
+@@ -971,3 +1050,63 @@ meta_wayland_text_input_handle_event (MetaWaylandTextInput *text_input,
  
    return retval;
  }
