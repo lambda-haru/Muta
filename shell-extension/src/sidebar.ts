@@ -1130,7 +1130,7 @@ export class MutaSidebar {
     });
     const ct = this._chatEntry.clutter_text;
     ct.single_line_mode = false;
-    ct.activatable = false;
+    ct.activatable = true;
     ct.line_wrap = true;
     ct.line_wrap_mode = 2; // Pango.WrapMode.WORD_CHAR
     ct.ellipsize = 0; // Pango.EllipsizeMode.NONE
@@ -1180,20 +1180,19 @@ export class MutaSidebar {
       this._sendChatPrompt(this._chatEntry.get_text());
     };
 
-    ct.connect('key-press-event', (_actor: any, ev: any) => {
-      const sym = ev.get_key_symbol();
-      if (sym === Clutter.KEY_Escape) {
-        global.stage.set_key_focus(null);
-        return Clutter.EVENT_STOP;
+    // Use ClutterText's built-in `activate` signal (plain Enter with modifier 0)
+    // instead of intercepting `key-press-event` before ClutterText's default handler,
+    // so IME/IBus (e.g. Japanese conversion commit on Enter) always filters the key first.
+    // Shift+Enter does not match the modifier-0 `activate` binding and falls through
+    // to ClutterText's multi-line newline insertion (`single_line_mode = false`).
+    ct.connect('activate', () => {
+      if (!this._isThinking) {
+        this._sendChatPrompt(this._chatEntry.get_text());
       }
-      if (sym === Clutter.KEY_Return || sym === Clutter.KEY_KP_Enter) {
-        const shift = (ev.get_state() & Clutter.ModifierType.SHIFT_MASK) !== 0;
-        if (shift) {
-          return Clutter.EVENT_PROPAGATE;
-        }
-        if (!this._isThinking) {
-          this._sendChatPrompt(this._chatEntry.get_text());
-        }
+    });
+    ct.connect_after('key-press-event', (_actor: any, ev: any) => {
+      if (ev.get_key_symbol() === Clutter.KEY_Escape) {
+        global.stage.set_key_focus(null);
         return Clutter.EVENT_STOP;
       }
       return Clutter.EVENT_PROPAGATE;
@@ -1268,7 +1267,7 @@ export class MutaSidebar {
       this._consoleEntry.clutter_text.grab_key_focus();
       return Clutter.EVENT_PROPAGATE;
     });
-    this._consoleEntry.clutter_text.connect('key-press-event', (_actor: any, ev: any) => {
+    this._consoleEntry.clutter_text.connect_after('key-press-event', (_actor: any, ev: any) => {
       if (ev.get_key_symbol() === Clutter.KEY_Escape) {
         global.stage.set_key_focus(null);
         return Clutter.EVENT_STOP;
