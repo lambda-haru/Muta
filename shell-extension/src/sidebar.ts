@@ -2507,6 +2507,10 @@ export class MutaSidebar {
     this._bodyBox.add_child(list);
   }
 
+  refreshFromDaemon(): void {
+    this._refreshPolicy();
+  }
+
   private _refreshPolicy(): void {
     this._daemon
       .getPolicy()

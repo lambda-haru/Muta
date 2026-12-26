@@ -1,9 +1,17 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Installs the dedicated Muta GDM Wayland session (isolated from stock GNOME session)
-# and ~/.config/xdg-desktop-portal/Muta-portals.conf.
+# Installs or removes the dedicated Muta AI Desktop GDM Wayland session,
+# completely isolated from the stock Ubuntu/GNOME session via GNOME 50's
+# systemd user session units (gnome-session@muta.target + org.gnome.Shell@muta.service).
+#
+# Usage:
+#   ./scripts/install-session.sh              # Install user-level units + extension (no sudo)
+#   sudo ./scripts/install-session.sh --system  # Install system-level GDM session files + wrapper
+#   ./scripts/install-session.sh --uninstall    # Remove user-level units
+#   sudo ./scripts/install-session.sh --uninstall-system  # Remove system-level GDM files
 
+ACTION="${1:-user}"
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PREFIX="${MUTA_PREFIX:-/opt/muta}"
 
@@ -15,52 +23,162 @@ else
   MUTTER_LIBDIR="$LIBDIR"
 fi
 
-if [[ -f /usr/share/gnome-session/sessions/ubuntu.session ]]; then
-  SESSION_NAME="ubuntu"
-  DESKTOP_NAMES="Muta:ubuntu:GNOME"
-  SHELL_MODE="ubuntu"
+if [[ -f /usr/share/gnome-shell/modes/ubuntu.json ]]; then
+  DESKTOP_NAMES_SEMICOLON="Muta;ubuntu;GNOME"
+  SHELL_MODE_ARGS="--mode=ubuntu"
 else
-  SESSION_NAME="gnome"
-  DESKTOP_NAMES="Muta:GNOME"
-  SHELL_MODE=""
+  DESKTOP_NAMES_SEMICOLON="Muta;GNOME"
+  SHELL_MODE_ARGS=""
 fi
 
-echo "=== Installing Muta dedicated session launcher into $PREFIX/bin/muta-session ==="
-cat > "$PREFIX/bin/muta-session" <<EOF
+install_user() {
+  if [[ "$EUID" -eq 0 ]]; then
+    echo "Error: Run user-level install WITHOUT sudo (use --system with sudo for GDM files)." >&2
+    exit 1
+  fi
+
+  local systemd_user="$HOME/.config/systemd/user"
+  mkdir -p \
+    "$systemd_user/gnome-session@muta.target.d" \
+    "$systemd_user/org.gnome.Shell@muta.service.d" \
+    "$HOME/.config/xdg-desktop-portal"
+
+  echo "=== [1/4] Building and installing GNOME Shell extension (muta@muta.local) ==="
+  "$ROOT_DIR/scripts/install-extension.sh"
+  if command -v gnome-extensions >/dev/null 2>&1; then
+    gnome-extensions enable muta@muta.local 2>/dev/null || true
+  fi
+  if command -v gsettings >/dev/null 2>&1; then
+    gsettings set org.gnome.desktop.interface toolkit-accessibility true 2>/dev/null || true
+  fi
+
+  echo "=== [2/4] Writing systemd user session drop-ins into $systemd_user ==="
+  cat > "$systemd_user/gnome-session@muta.target.d/muta.session.conf" <<'EOF'
+[Unit]
+Requires=gnome-session-services.target
+Requires=org.gnome.Shell@muta.service
+Wants=muta-daemon.service
+EOF
+
+  cat > "$systemd_user/org.gnome.Shell@muta.service.d/muta.conf" <<EOF
+[Service]
+ExecStart=
+ExecStart=$PREFIX/bin/muta-gnome-shell${SHELL_MODE_ARGS:+ $SHELL_MODE_ARGS}
+EOF
+
+  cat > "$systemd_user/muta-daemon.service" <<EOF
+[Unit]
+Description=Muta AI Desktop Policy & Control Daemon
+PartOf=gnome-session@muta.target
+After=gnome-session-initialized.target
+
+[Service]
+Type=simple
+Environment="PATH=%h/.local/bin:$ROOT_DIR/.venv/bin:$PREFIX/bin:/usr/local/bin:/usr/bin:/bin"
+Environment="ACCESSIBILITY_ENABLED=1"
+Environment="GNOME_ACCESSIBILITY=1"
+ExecStart=$ROOT_DIR/.venv/bin/muta-daemon --policy %h/.config/muta/policy.toml
+Restart=on-failure
+RestartSec=2
+EOF
+
+  echo "=== [3/4] Writing ~/.config/xdg-desktop-portal/Muta-portals.conf ==="
+  cat > "$HOME/.config/xdg-desktop-portal/Muta-portals.conf" <<'EOF'
+[preferred]
+default=gnome;gtk
+EOF
+
+  echo "=== [4/4] Reloading systemd --user ==="
+  systemctl --user daemon-reload 2>/dev/null || true
+
+  echo ""
+  echo "User-level Muta session configuration installed."
+  echo "Next, install the system-level GDM session files with:"
+  echo "  sudo \"$ROOT_DIR/scripts/install-session.sh\" --system"
+}
+
+install_system() {
+  if [[ "$EUID" -ne 0 ]]; then
+    echo "Error: --system requires root privileges (run with sudo)." >&2
+    exit 1
+  fi
+
+  mkdir -p "$PREFIX/bin" /usr/share/gnome-session/sessions /usr/share/wayland-sessions
+
+  if [[ -f "$ROOT_DIR/mutter/builddir/libmuta-gir-redirect.so" ]]; then
+    install -m 755 "$ROOT_DIR/mutter/builddir/libmuta-gir-redirect.so" "$LIBDIR/libmuta-gir-redirect.so"
+  fi
+
+  echo "=== [1/3] Installing $PREFIX/bin/muta-gnome-shell ==="
+  cat > "$PREFIX/bin/muta-gnome-shell" <<EOF
 #!/usr/bin/env bash
 export MUTA_PREFIX="$PREFIX"
-export PATH="$ROOT_DIR/.venv/bin:$PREFIX/bin:\$PATH"
 export LD_LIBRARY_PATH="$LIBDIR:$MUTTER_LIBDIR\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}"
 export GI_TYPELIB_PATH="$MUTTER_LIBDIR:$LIBDIR/girepository-1.0\${GI_TYPELIB_PATH:+:\$GI_TYPELIB_PATH}"
 export XDG_DATA_DIRS="$PREFIX/share:\${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
-export XDG_CURRENT_DESKTOP="$DESKTOP_NAMES"
-${SHELL_MODE:+export GNOME_SHELL_SESSION_MODE="$SHELL_MODE"}
 export ACCESSIBILITY_ENABLED=1
 export GNOME_ACCESSIBILITY=1
-
-env -u LD_PRELOAD "$ROOT_DIR/.venv/bin/muta-daemon" &
 if [[ -f "$LIBDIR/libmuta-gir-redirect.so" ]]; then
   export LD_PRELOAD="$LIBDIR/libmuta-gir-redirect.so\${LD_PRELOAD:+:\$LD_PRELOAD}"
 fi
-exec gnome-session --session=$SESSION_NAME
+exec /usr/bin/gnome-shell "\$@"
 EOF
-chmod +x "$PREFIX/bin/muta-session"
+  chmod 755 "$PREFIX/bin/muta-gnome-shell"
 
-echo "=== Installing session-isolated ~/.config/xdg-desktop-portal/Muta-portals.conf ==="
-mkdir -p "$HOME/.config/xdg-desktop-portal"
-cat > "$HOME/.config/xdg-desktop-portal/Muta-portals.conf" <<'EOF'
-[preferred]
-default=gnome;gtk
-org.freedesktop.impl.portal.FileChooser=muta;gnome;gtk
+  echo "=== [2/3] Installing /usr/share/gnome-session/sessions/muta.session ==="
+  cat > /usr/share/gnome-session/sessions/muta.session <<'EOF'
+[GNOME Session]
+Name=Muta
 EOF
 
-echo "=== Optional GDM desktop entry (requires sudo to install globally) ==="
-echo "To add 'Muta AI Desktop' to GDM login screen, run:"
-echo "  sudo tee /usr/share/wayland-sessions/muta.desktop <<'DESKTOP'"
-echo "[Desktop Entry]"
-echo "Name=Muta AI Desktop (Wayland)"
-echo "Comment=Human + AI collaborative GNOME/Mutter desktop"
-echo "Exec=$PREFIX/bin/muta-session"
-echo "Type=Application"
-echo "DesktopNames=Muta;GNOME"
-echo "DESKTOP"
+  echo "=== [3/3] Installing /usr/share/wayland-sessions/muta.desktop ==="
+  cat > /usr/share/wayland-sessions/muta.desktop <<EOF
+[Desktop Entry]
+Name=Muta AI Desktop (Wayland)
+Comment=Human + AI collaborative GNOME/Mutter desktop
+Exec=/usr/bin/gnome-session --session=muta
+TryExec=/usr/bin/gnome-session
+Type=Application
+DesktopNames=$DESKTOP_NAMES_SEMICOLON
+X-GDM-SessionRegisters=true
+X-GDM-CanRunHeadless=true
+EOF
+
+  echo ""
+  echo "System-level Muta GDM session installed."
+  echo "Log out and select 'Muta AI Desktop (Wayland)' from the gear icon on the GDM login screen."
+}
+
+uninstall_user() {
+  local systemd_user="$HOME/.config/systemd/user"
+  rm -rf \
+    "$systemd_user/gnome-session@muta.target.d" \
+    "$systemd_user/org.gnome.Shell@muta.service.d" \
+    "$systemd_user/muta-daemon.service" \
+    "$HOME/.config/xdg-desktop-portal/Muta-portals.conf"
+  systemctl --user daemon-reload 2>/dev/null || true
+  echo "Removed user-level Muta session files."
+}
+
+uninstall_system() {
+  if [[ "$EUID" -ne 0 ]]; then
+    echo "Error: --uninstall-system requires root privileges (run with sudo)." >&2
+    exit 1
+  fi
+  rm -f \
+    "$PREFIX/bin/muta-gnome-shell" \
+    /usr/share/gnome-session/sessions/muta.session \
+    /usr/share/wayland-sessions/muta.desktop
+  echo "Removed system-level Muta GDM session files."
+}
+
+case "$ACTION" in
+  user) install_user ;;
+  --system|system) install_system ;;
+  --uninstall|uninstall) uninstall_user ;;
+  --uninstall-system|uninstall-system) uninstall_system ;;
+  *)
+    echo "Usage: $0 [user|--system|--uninstall|--uninstall-system]" >&2
+    exit 1
+    ;;
+esac

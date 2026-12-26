@@ -1,3 +1,4 @@
+import GLib from 'gi://GLib';
 import Meta from 'gi://Meta';
 import Shell from 'gi://Shell';
 import St from 'gi://St';
@@ -19,8 +20,22 @@ export default class MutaExtension extends Extension {
   private _sidebar: MutaSidebar | null = null;
   private _windowMenuPatch: WindowMenuPatch | null = null;
   private _indicator: any = null;
+  private _active = false;
+
+  private _isMutaSession(): boolean {
+    const desktop = GLib.getenv('XDG_CURRENT_DESKTOP') || '';
+    if (desktop.split(':').includes('Muta')) return true;
+    if (GLib.getenv('MUTA_DEVKIT')) return true;
+    return typeof (Meta.Window.prototype as any).get_ai_owner === 'function';
+  }
 
   override enable(): void {
+    // Stay completely dormant when the user logs into a stock (non-Muta) GNOME session.
+    if (!this._isMutaSession()) {
+      this._active = false;
+      return;
+    }
+    this._active = true;
     this._settings = this.getSettings();
     this._daemon = new DaemonClient();
     this._overlays = new WindowOverlayManager();
@@ -48,6 +63,7 @@ export default class MutaExtension extends Extension {
     this._daemon.connectSignals({
       onPolicyChanged: (pol) => this._sidebar?.setPolicy(pol),
       onChatMessage: (role, text, meta) => this._sidebar?.appendChatMessage(role, text, meta),
+      onDaemonReady: () => this._sidebar?.refreshFromDaemon(),
     });
 
     this._overlays.enable();
@@ -69,6 +85,8 @@ export default class MutaExtension extends Extension {
   }
 
   override disable(): void {
+    if (!this._active) return;
+    this._active = false;
     this._unbindKeybindings();
     this._windowMenuPatch?.disable();
     this._windowMenuPatch = null;

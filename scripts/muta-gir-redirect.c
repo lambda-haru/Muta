@@ -19,6 +19,62 @@
 
 typedef void (*gi_prepend_fn) (void *repository, const char *directory);
 
+/*
+ * Remove this shim from LD_PRELOAD once ld.so has loaded it into gnome-shell.
+ * gnome-shell keeps the intercepted symbols for its entire lifetime, while child
+ * processes (Snap/Flatpak apps, terminals, portals, bwrap) inherit a clean LD_PRELOAD.
+ */
+__attribute__((constructor))
+static void
+muta_strip_self_from_ld_preload (void)
+{
+  const char *preload = getenv ("LD_PRELOAD");
+  const char *needle = "libmuta-gir-redirect.so";
+  size_t nlen;
+  char out[4096];
+  size_t out_len = 0;
+  const char *p;
+
+  if (!preload || !strstr (preload, needle))
+    return;
+
+  nlen = strlen (needle);
+  out[0] = '\0';
+  p = preload;
+
+  while (*p)
+    {
+      const char *start;
+      size_t len;
+
+      while (*p == ':' || *p == ' ' || *p == '\t')
+        p++;
+      if (!*p)
+        break;
+      start = p;
+      while (*p && *p != ':' && *p != ' ' && *p != '\t')
+        p++;
+      len = (size_t) (p - start);
+
+      if (len >= nlen && memcmp (start + len - nlen, needle, nlen) == 0)
+        continue;
+
+      if (out_len > 0 && out_len + 1 < sizeof (out))
+        out[out_len++] = ':';
+      if (out_len + len < sizeof (out))
+        {
+          memcpy (out + out_len, start, len);
+          out_len += len;
+          out[out_len] = '\0';
+        }
+    }
+
+  if (out_len == 0)
+    unsetenv ("LD_PRELOAD");
+  else
+    setenv ("LD_PRELOAD", out, 1);
+}
+
 static const char *
 maybe_redirect_mutter_dir (const char *directory, char *buf, size_t buf_size)
 {

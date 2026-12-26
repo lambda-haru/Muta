@@ -9,15 +9,31 @@ const DAEMON_IFACE = 'org.muta.AiDesktop.Daemon';
 
 export class DaemonClient {
   private _signalSubs: number[] = [];
+  private _nameWatchId = 0;
   private _onPolicyChanged?: (policy: PolicyConfig) => void;
   private _onChatMessage?: (role: string, text: string, meta: Record<string, string>) => void;
+  private _onDaemonReady?: () => void;
 
   connectSignals(handlers: {
     onPolicyChanged?: (policy: PolicyConfig) => void;
     onChatMessage?: (role: string, text: string, meta: Record<string, string>) => void;
+    onDaemonReady?: () => void;
   }): void {
     this._onPolicyChanged = handlers.onPolicyChanged;
     this._onChatMessage = handlers.onChatMessage;
+    this._onDaemonReady = handlers.onDaemonReady;
+
+    if (!this._nameWatchId) {
+      this._nameWatchId = Gio.bus_watch_name(
+        Gio.BusType.SESSION,
+        DAEMON_BUS,
+        Gio.BusNameWatcherFlags.NONE,
+        () => {
+          this._onDaemonReady?.();
+        },
+        null
+      );
+    }
 
     this._signalSubs.push(
       Gio.DBus.session.signal_subscribe(
@@ -59,6 +75,10 @@ export class DaemonClient {
   }
 
   destroy(): void {
+    if (this._nameWatchId) {
+      Gio.bus_unwatch_name(this._nameWatchId);
+      this._nameWatchId = 0;
+    }
     for (const id of this._signalSubs) {
       Gio.DBus.session.signal_unsubscribe(id);
     }
