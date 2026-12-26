@@ -234,6 +234,17 @@ export class MutaSidebar {
         return Clutter.EVENT_PROPAGATE;
       }
       const [ex, ey] = event.get_coords();
+      // Clicking inside the floating quick-menu overlay keeps both menu and sidebar open
+      if (this._quickMenuOpen && this._quickMenuBox && this._isPointInsideActor(this._quickMenuBox, ex, ey)) {
+        return Clutter.EVENT_PROPAGATE;
+      }
+      // Clicking anywhere else (except the ⋮ button itself) closes the floating quick-menu overlay
+      if (
+        this._quickMenuOpen &&
+        !(this._moreBtn && this._isPointInsideActor(this._moreBtn, ex, ey))
+      ) {
+        this._closeQuickMenu();
+      }
       if (this._isPointInsideActor(this._root, ex, ey)) {
         if (this._hasFocusedTextInput()) {
           let cur: any = event.get_source?.() ?? null;
@@ -352,6 +363,11 @@ export class MutaSidebar {
       Main.layoutManager.disconnect(this._monitorsChangedId);
       this._monitorsChangedId = 0;
     }
+    if (this._quickMenuBox) {
+      this._quickMenuBox.get_parent()?.remove_child(this._quickMenuBox);
+      this._quickMenuBox.destroy();
+      this._quickMenuBox = null;
+    }
     if (this._edgeTrigger) {
       Main.layoutManager.removeChrome(this._edgeTrigger);
       this._edgeTrigger.destroy();
@@ -388,6 +404,7 @@ export class MutaSidebar {
 
   hideOverlay(): void {
     this._cancelAutoHide();
+    this._closeQuickMenu();
     if (this._hasFocusedTextInput()) {
       global.stage.set_key_focus(null);
     }
@@ -462,6 +479,7 @@ export class MutaSidebar {
       const [px, py] = global.get_pointer();
       if (
         this._isPointInsideActor(this._root, px, py) ||
+        (this._quickMenuOpen && this._isPointInsideActor(this._quickMenuBox, px, py)) ||
         this._hasFocusedTextInput() ||
         this._approvals.length > 0 ||
         this._pendingHandover !== null
@@ -480,7 +498,11 @@ export class MutaSidebar {
   private _applyFontScale(): void {
     if (!this._root || this._root.is_destroyed?.()) return;
     const clamped = Math.max(10, Math.min(20, Math.round(this._fontSize || 12)));
-    this._root.set_style(`font-size: ${clamped}px;`);
+    const css = `font-size: ${clamped}px;`;
+    this._root.set_style(css);
+    if (this._quickMenuBox && !this._quickMenuBox.is_destroyed?.()) {
+      this._quickMenuBox.set_style(css);
+    }
   }
 
   private _refreshLocalizedStaticControls(): void {
@@ -1262,6 +1284,9 @@ export class MutaSidebar {
       this._edgeTrigger.set_position(monitor.x + monitor.width - triggerW, monitor.y + topBarHeight);
       this._edgeTrigger.set_size(triggerW, monitor.height - topBarHeight);
     }
+    if (this._quickMenuOpen) {
+      this._positionQuickMenu();
+    }
   }
 
   private _buildHeader(): void {
@@ -1331,16 +1356,57 @@ export class MutaSidebar {
       vertical: true,
       style_class: 'muta-quick-menu',
       visible: false,
-      x_expand: true,
+      reactive: true,
+      track_hover: true,
     });
-    this._root.add_child(this._quickMenuBox);
+    this._quickMenuBox.connect('enter-event', () => {
+      this._cancelAutoHide();
+      return Clutter.EVENT_PROPAGATE;
+    });
+    this._quickMenuBox.connect('leave-event', () => {
+      this._scheduleAutoHide();
+      return Clutter.EVENT_PROPAGATE;
+    });
+    Main.layoutManager.uiGroup.add_child(this._quickMenuBox);
+  }
+
+  private _closeQuickMenu(): void {
+    if (!this._quickMenuOpen) return;
+    this._quickMenuOpen = false;
+    this._updateHeaderLabels();
+    if (this._quickMenuBox && !this._quickMenuBox.is_destroyed?.()) {
+      this._quickMenuBox.visible = false;
+    }
+  }
+
+  private _positionQuickMenu(): void {
+    if (!this._quickMenuBox || !this._root || this._quickMenuBox.is_destroyed?.()) return;
+    const [rx, ry] = this._root.get_transformed_position();
+    const [rw] = this._root.get_transformed_size();
+    const menuW = Math.max(210, Math.min(270, Math.round(rw - 20)));
+    let topY = ry + 42;
+    if (this._moreBtn && !this._moreBtn.is_destroyed?.()) {
+      const [, by] = this._moreBtn.get_transformed_position();
+      const [, bh] = this._moreBtn.get_transformed_size();
+      if (bh > 0) topY = by + bh + 6;
+    }
+    this._quickMenuBox.set_width(menuW);
+    this._quickMenuBox.set_position(Math.round(rx + rw - menuW - 10), Math.round(topY));
+    try {
+      const parent = this._quickMenuBox.get_parent();
+      parent?.set_child_above_sibling(this._quickMenuBox, null);
+    } catch {
+      // Ignore stacking error
+    }
   }
 
   private _renderQuickMenu(): void {
     if (!this._quickMenuBox || this._quickMenuBox.is_destroyed?.()) return;
-    this._quickMenuBox.visible = this._quickMenuOpen;
+    this._quickMenuBox.visible = this._quickMenuOpen && this._visible;
     this._quickMenuBox.destroy_all_children();
-    if (!this._quickMenuOpen) return;
+    if (!this._quickMenuOpen || !this._visible) return;
+    this._applyFontScale();
+    this._positionQuickMenu();
 
     const addRow = (label: string, btnText: string, active: boolean, onClick: () => void) => {
       const row = new St.BoxLayout({ style_class: 'muta-quick-row', x_expand: true });
