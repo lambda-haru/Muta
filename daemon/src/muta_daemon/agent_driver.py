@@ -521,6 +521,8 @@ class CodexCliDriver(_SubprocessCliDriver):
         "babbage",
         "davinci",
         "instruct",
+        "deep-research",
+        "computer-use",
     )
 
     def __init__(self, project_dir: str | None = None, codex_home: Path | None = None) -> None:
@@ -880,12 +882,20 @@ class GeminiApiDriver(AgentDriver):
         "aqa",
         "imagen",
         "veo",
-        "-tts",
-        "image-generation",
-        "native-audio",
+        "tts",
+        "image",
+        "banana",
+        "audio",
+        "live",
+        "dialog",
         "robotics",
+        "computer-use",
+        "deep-research",
+        "vision",
         "lyria",
         "chirp",
+        "learnlm",
+        "gemma",
     )
 
     def __init__(self, tool_executor: Callable[[str, dict[str, Any]], Any] | None = None) -> None:
@@ -948,12 +958,16 @@ class GeminiApiDriver(AgentDriver):
                 raw_name = str(item.get("name") or "").strip()
                 mid = raw_name[7:] if raw_name.startswith("models/") else raw_name
                 low = mid.lower()
+                label = str(item.get("displayName") or mid).strip()
+                label_low = label.lower()
                 if not mid or mid in seen:
                     continue
-                if any(tok in low for tok in self._EXCLUDE_TOKENS):
+                # Keep only general Gemini chat/tool-calling models (excludes Nano Banana, Gemma, Imagen, Veo, etc.)
+                if not low.startswith("gemini-"):
+                    continue
+                if any(tok in low or tok in label_low for tok in self._EXCLUDE_TOKENS):
                     continue
                 seen.add(mid)
-                label = str(item.get("displayName") or mid).strip()
                 out.append({"id": mid, "label": label})
             page_token = str(payload.get("nextPageToken") or "").strip()
             if not page_token:

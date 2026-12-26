@@ -53,6 +53,26 @@ def test_gemini_api_dynamic_model_fetch_filters_sorts_and_caches(monkeypatch: An
                     "displayName": "Gemini 2.5 Flash TTS",
                     "supportedGenerationMethods": ["generateContent"],
                 },
+                {
+                    "name": "models/nano-banana-pro-preview",
+                    "displayName": "Nano Banana Pro",
+                    "supportedGenerationMethods": ["generateContent"],
+                },
+                {
+                    "name": "models/gemini-2.5-flash-image",
+                    "displayName": "Gemini 2.5 Flash Image",
+                    "supportedGenerationMethods": ["generateContent"],
+                },
+                {
+                    "name": "models/gemma-3-27b-it",
+                    "displayName": "Gemma 3 27B",
+                    "supportedGenerationMethods": ["generateContent"],
+                },
+                {
+                    "name": "models/gemini-2.5-computer-use-preview",
+                    "displayName": "Gemini 2.5 Computer Use",
+                    "supportedGenerationMethods": ["generateContent"],
+                },
             ]
         }
 
