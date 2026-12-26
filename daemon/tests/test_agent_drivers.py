@@ -1,0 +1,168 @@
+"""Unit tests for dynamic model discovery across Gemini API, Codex CLI, and Claude Code drivers."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+from muta_daemon import agent_driver
+from muta_daemon.agent_driver import ClaudeCliDriver, CodexCliDriver, GeminiApiDriver
+
+
+def test_gemini_api_dynamic_model_fetch_filters_sorts_and_caches(monkeypatch: Any) -> None:
+    calls: list[tuple[str, dict[str, str]]] = []
+
+    def fake_get(url: str, headers: dict[str, str] | None = None, timeout: int = 12) -> Any:
+        calls.append((url, dict(headers or {})))
+        if "pageToken=" not in url:
+            return {
+                "models": [
+                    {
+                        "name": "models/text-embedding-004",
+                        "displayName": "Text Embedding 004",
+                        "supportedGenerationMethods": ["embedContent"],
+                    },
+                    {
+                        "name": "models/gemini-2.0-flash",
+                        "displayName": "Gemini 2.0 Flash",
+                        "supportedGenerationMethods": ["generateContent"],
+                    },
+                    {
+                        "name": "models/imagen-3.0-generate-002",
+                        "displayName": "Imagen 3",
+                        "supportedGenerationMethods": ["generateContent"],
+                    },
+                    {
+                        "name": "models/gemini-2.5-pro-preview-05-06",
+                        "displayName": "Gemini 2.5 Pro Preview",
+                        "supportedGenerationMethods": ["generateContent"],
+                    },
+                ],
+                "nextPageToken": "page2",
+            }
+        return {
+            "models": [
+                {
+                    "name": "models/gemini-2.5-pro",
+                    "displayName": "Gemini 2.5 Pro",
+                    "supportedGenerationMethods": ["generateContent", "countTokens"],
+                },
+                {
+                    "name": "models/gemini-2.5-flash-tts",
+                    "displayName": "Gemini 2.5 Flash TTS",
+                    "supportedGenerationMethods": ["generateContent"],
+                },
+            ]
+        }
+
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key-123")
+    monkeypatch.setattr(agent_driver, "_http_get_json", fake_get)
+
+    drv = GeminiApiDriver()
+    models = drv.list_models(refresh=False)
+    ids = [m["id"] for m in models]
+
+    assert ids == ["gemini-2.5-pro", "gemini-2.5-pro-preview-05-06", "gemini-2.0-flash"]
+    assert models[0]["label"] == "Gemini 2.5 Pro"
+    assert calls[0][1]["x-goog-api-key"] == "test-key-123"
+    assert len(calls) == 2
+
+    # Second call uses cache
+    assert [m["id"] for m in drv.list_models(refresh=False)] == ids
+    assert len(calls) == 2
+
+    # Refresh re-queries API
+    assert [m["id"] for m in drv.list_models(refresh=True)] == ids
+    assert len(calls) == 4
+
+
+def test_codex_dynamic_catalog_with_reasoning_efforts_and_openai_api(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    codex_home = tmp_path / ".codex"
+    codex_home.mkdir()
+    (codex_home / "models_cache.json").write_text(
+        json.dumps({
+            "models": [
+                {
+                    "slug": "gpt-5.4-codex",
+                    "display_name": "GPT-5.4 Codex",
+                    "supported_reasoning_levels": [
+                        {"effort": "high"},
+                        {"effort": "low"},
+                        {"effort": "medium"},
+                    ],
+                },
+                {
+                    "slug": "hidden-model",
+                    "display_name": "Hidden",
+                    "visibility": "hide",
+                },
+            ]
+        }),
+        encoding="utf-8",
+    )
+    (codex_home / "config.toml").write_text('model = "custom-local-coder"\n', encoding="utf-8")
+    (codex_home / "auth.json").write_text(json.dumps({"OPENAI_API_KEY": "sk-test"}), encoding="utf-8")
+
+    def fake_get(url: str, headers: dict[str, str] | None = None, timeout: int = 12) -> Any:
+        assert url.endswith("/models")
+        assert (headers or {}).get("Authorization") == "Bearer sk-test"
+        return {
+            "data": [
+                {"id": "gpt-5.4-codex", "created": 300},
+                {"id": "o4-mini", "created": 200},
+                {"id": "whisper-1", "created": 400},
+                {"id": "text-embedding-3-large", "created": 400},
+                {"id": "gpt-4o-realtime-preview", "created": 400},
+            ]
+        }
+
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.setattr(agent_driver, "_http_get_json", fake_get)
+
+    drv = CodexCliDriver(codex_home=codex_home)
+    models = drv.list_models(refresh=True)
+    ids = [m["id"] for m in models]
+
+    assert ids == [
+        "",
+        "custom-local-coder",
+        "gpt-5.4-codex@low",
+        "gpt-5.4-codex@medium",
+        "gpt-5.4-codex@high",
+        "o4-mini",
+    ]
+    low_entry = next(m for m in models if m["id"] == "gpt-5.4-codex@low")
+    assert low_entry["base"] == "GPT-5.4 Codex"
+    assert low_entry["effort"] == "Low"
+
+
+def test_claude_dynamic_anthropic_api_and_settings(tmp_path: Path, monkeypatch: Any) -> None:
+    claude_home = tmp_path / ".claude"
+    claude_home.mkdir()
+    (claude_home / "settings.json").write_text(
+        json.dumps({"model": "claude-opus-4-6", "env": {"ANTHROPIC_API_KEY": "ant-key"}}),
+        encoding="utf-8",
+    )
+
+    def fake_get(url: str, headers: dict[str, str] | None = None, timeout: int = 12) -> Any:
+        assert (headers or {}).get("x-api-key") == "ant-key"
+        assert (headers or {}).get("anthropic-version") == "2023-06-01"
+        return {
+            "data": [
+                {"id": "claude-sonnet-4-6", "display_name": "Claude Sonnet 4.6", "lifecycle": "active"},
+                {"id": "claude-old", "display_name": "Claude Old", "lifecycle": "retired"},
+            ],
+            "has_more": False,
+        }
+
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.delenv("ANTHROPIC_AUTH_TOKEN", raising=False)
+    monkeypatch.setattr(agent_driver, "_http_get_json", fake_get)
+
+    drv = ClaudeCliDriver(claude_home=claude_home)
+    models = drv.list_models(refresh=True)
+    assert [m["id"] for m in models] == ["", "claude-opus-4-6", "claude-sonnet-4-6"]
+    assert models[2]["label"] == "Claude Sonnet 4.6"

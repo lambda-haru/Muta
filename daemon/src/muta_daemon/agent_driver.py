@@ -16,7 +16,9 @@ import re
 import shutil
 import subprocess
 import threading
+import tomllib
 import urllib.error
+import urllib.parse
 import urllib.request
 from abc import ABC, abstractmethod
 from collections.abc import Callable
@@ -29,6 +31,17 @@ EventCallback = Callable[[str, str, dict[str, Any]], None]
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[a-zA-Z]")
 _EFFORT_SUFFIX_RE = re.compile(r"\s*\((None|Low|Medium|High|XHigh|Max)\)\s*$", re.IGNORECASE)
 _EFFORT_ORDER = {"none": 0, "low": 1, "medium": 2, "high": 3, "xhigh": 4, "max": 5}
+_EFFORT_LABELS = {"none": "None", "low": "Low", "medium": "Medium", "high": "High", "xhigh": "XHigh", "max": "Max"}
+
+
+def _http_get_json(
+    url: str,
+    headers: dict[str, str] | None = None,
+    timeout: int = 12,
+) -> Any:
+    req = urllib.request.Request(url, headers=headers or {}, method="GET")
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
 
 
 def _split_model_effort(label: str) -> tuple[str, str]:
@@ -38,8 +51,7 @@ def _split_model_effort(label: str) -> tuple[str, str]:
         return label.strip(), ""
     base = label[: m.start()].strip()
     raw_eff = m.group(1)
-    norm = {"none": "None", "low": "Low", "medium": "Medium", "high": "High", "xhigh": "XHigh", "max": "Max"}
-    return base, norm.get(raw_eff.lower(), raw_eff)
+    return base, _EFFORT_LABELS.get(raw_eff.lower(), raw_eff)
 
 
 def _enrich_models(items: list[dict[str, str]]) -> list[dict[str, str]]:
@@ -136,6 +148,9 @@ class AgentDriver(ABC):
 
     def list_models(self, refresh: bool = False) -> list[dict[str, str]]:
         return [{"id": "", "label": "Default"}]
+
+    def invalidate_model_cache(self) -> None:
+        """Clear any cached dynamically fetched model list."""
 
     @abstractmethod
     def submit(
@@ -408,6 +423,9 @@ class AgyCliDriver(_SubprocessCliDriver):
             )
         return ordered
 
+    def invalidate_model_cache(self) -> None:
+        self._cached_models = None
+
     def list_models(self, refresh: bool = False) -> list[dict[str, str]]:
         if self._cached_models is not None and not refresh:
             return list(self._cached_models)
@@ -480,7 +498,7 @@ class CodexCliDriver(_SubprocessCliDriver):
     label = "Codex CLI"
     setup_hint = "Install via `npm i -g @openai/codex` and sign in (`codex login`)."
 
-    _MODELS: list[dict[str, str]] = [
+    _FALLBACK_MODELS: list[dict[str, str]] = [
         {"id": "", "label": "Default (Codex)"},
         {"id": "gpt-5.3-codex", "label": "GPT-5.3 Codex"},
         {"id": "gpt-5-codex", "label": "GPT-5 Codex"},
@@ -488,11 +506,179 @@ class CodexCliDriver(_SubprocessCliDriver):
         {"id": "o4-mini", "label": "o4-mini"},
     ]
 
+    _OPENAI_EXCLUDE_TOKENS = (
+        "embedding",
+        "whisper",
+        "tts",
+        "dall-e",
+        "moderation",
+        "audio",
+        "realtime",
+        "transcribe",
+        "image",
+        "search",
+        "sora",
+        "babbage",
+        "davinci",
+        "instruct",
+    )
+
+    def __init__(self, project_dir: str | None = None, codex_home: Path | None = None) -> None:
+        super().__init__(project_dir=project_dir)
+        self._codex_home = codex_home or Path(os.environ.get("CODEX_HOME") or (Path.home() / ".codex"))
+        self._cached_models: list[dict[str, str]] | None = None
+
     def is_available(self) -> bool:
         return shutil.which("codex") is not None
 
+    def invalidate_model_cache(self) -> None:
+        self._cached_models = None
+
+    def _read_codex_config(self) -> dict[str, Any]:
+        cfg_path = self._codex_home / "config.toml"
+        if not cfg_path.is_file():
+            return {}
+        try:
+            return tomllib.loads(cfg_path.read_text(encoding="utf-8", errors="ignore"))
+        except Exception:
+            return {}
+
+    def _resolve_openai_api_key(self) -> str:
+        key = os.environ.get("OPENAI_API_KEY", "").strip()
+        if key:
+            return key
+        auth_path = self._codex_home / "auth.json"
+        if auth_path.is_file():
+            try:
+                data = json.loads(auth_path.read_text(encoding="utf-8", errors="ignore"))
+                if isinstance(data, dict):
+                    val = str(data.get("OPENAI_API_KEY") or "").strip()
+                    if val:
+                        return val
+            except Exception:
+                pass
+        return ""
+
+    @staticmethod
+    def _parse_codex_catalog(data: Any) -> list[dict[str, str]]:
+        """Parse Codex CLI `models_cache.json` / `model_catalog_json` schema."""
+        entries = data.get("models") if isinstance(data, dict) else None
+        if not isinstance(entries, list):
+            return []
+        out: list[dict[str, str]] = []
+        seen: set[str] = set()
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            slug = str(entry.get("slug") or entry.get("id") or "").strip()
+            if not slug:
+                continue
+            if str(entry.get("visibility") or "").lower() == "hide":
+                continue
+            display = str(entry.get("display_name") or slug).strip()
+            raw_levels = entry.get("supported_reasoning_levels")
+            efforts: list[str] = []
+            if isinstance(raw_levels, list):
+                for lv in raw_levels:
+                    eff = str(lv.get("effort") if isinstance(lv, dict) else lv).strip().lower()
+                    if eff in _EFFORT_LABELS and eff not in efforts:
+                        efforts.append(eff)
+            if len(efforts) > 1:
+                efforts.sort(key=lambda e: _EFFORT_ORDER.get(e, 99))
+                for eff in efforts:
+                    norm = _EFFORT_LABELS[eff]
+                    mid = f"{slug}@{eff}"
+                    if mid not in seen:
+                        seen.add(mid)
+                        out.append({
+                            "id": mid,
+                            "label": f"{display} ({norm})",
+                            "base": display,
+                            "effort": norm,
+                        })
+            else:
+                if slug not in seen:
+                    seen.add(slug)
+                    out.append({"id": slug, "label": display, "base": display, "effort": ""})
+        return out
+
+    def _fetch_openai_api_models(self) -> list[dict[str, str]]:
+        api_key = self._resolve_openai_api_key()
+        if not api_key:
+            return []
+        base_url = (os.environ.get("OPENAI_BASE_URL") or "https://api.openai.com/v1").rstrip("/")
+        url = f"{base_url}/models"
+        try:
+            payload = _http_get_json(url, headers={"Authorization": f"Bearer {api_key}"}, timeout=12)
+        except Exception:
+            return []
+        raw_items = payload.get("data") if isinstance(payload, dict) else None
+        if not isinstance(raw_items, list):
+            return []
+        filtered: list[tuple[int, str]] = []
+        for item in raw_items:
+            if not isinstance(item, dict):
+                continue
+            mid = str(item.get("id") or "").strip()
+            low = mid.lower()
+            if not mid:
+                continue
+            if not (
+                low.startswith("gpt-")
+                or low.startswith("codex")
+                or re.match(r"^o[1-9](?:$|-)", low)
+            ):
+                continue
+            if any(tok in low for tok in self._OPENAI_EXCLUDE_TOKENS):
+                continue
+            created = int(item.get("created") or 0)
+            filtered.append((created, mid))
+        filtered.sort(key=lambda x: (-x[0], x[1]))
+        return [{"id": mid, "label": mid, "base": mid, "effort": ""} for _, mid in filtered]
+
     def list_models(self, refresh: bool = False) -> list[dict[str, str]]:
-        return _enrich_models(self._MODELS)
+        if self._cached_models is not None and not refresh:
+            return list(self._cached_models)
+
+        cfg = self._read_codex_config()
+        dynamic: list[dict[str, str]] = []
+
+        # 1. Codex CLI's live local model catalog (includes account-specific slugs + reasoning levels)
+        catalog_paths: list[Path] = []
+        custom_cat = cfg.get("model_catalog_json")
+        if isinstance(custom_cat, str) and custom_cat.strip():
+            catalog_paths.append(Path(os.path.expanduser(custom_cat.strip())))
+        catalog_paths.append(self._codex_home / "models_cache.json")
+        for cp in catalog_paths:
+            if not cp.is_file():
+                continue
+            try:
+                parsed = self._parse_codex_catalog(json.loads(cp.read_text(encoding="utf-8", errors="ignore")))
+                if parsed:
+                    dynamic.extend(parsed)
+                    break
+            except Exception:
+                continue
+
+        # 2. Live OpenAI /v1/models endpoint (when OPENAI_API_KEY is available)
+        api_models = self._fetch_openai_api_models()
+        if api_models:
+            existing_slugs = {m["id"].split("@", 1)[0] for m in dynamic}
+            for m in api_models:
+                if m["id"] not in existing_slugs:
+                    dynamic.append(m)
+
+        # 3. User's configured default model in ~/.codex/config.toml
+        cfg_model = str(cfg.get("model") or "").strip()
+        if cfg_model and not any(m["id"].split("@", 1)[0] == cfg_model for m in dynamic):
+            dynamic.insert(0, {"id": cfg_model, "label": cfg_model, "base": cfg_model, "effort": ""})
+
+        if dynamic:
+            result = _enrich_models([{"id": "", "label": "Default (Codex)"}, *dynamic])
+            self._cached_models = result
+            return list(result)
+
+        return _enrich_models(self._cached_models or self._FALLBACK_MODELS)
 
     def submit(
         self,
@@ -519,7 +705,14 @@ class CodexCliDriver(_SubprocessCliDriver):
             f'mcp_servers.muta-desktop.command="{mcp_bin}"',
         ]
         if self.model:
-            argv.extend(["-m", self.model])
+            if "@" in self.model:
+                slug, effort = self.model.split("@", 1)
+                if slug:
+                    argv.extend(["-m", slug])
+                if effort:
+                    argv.extend(["-c", f'model_reasoning_effort="{effort}"'])
+            else:
+                argv.extend(["-m", self.model])
         argv.append(prompt)
         self._run_subprocess(argv, on_message, timeout_sec=None)
 
@@ -531,18 +724,104 @@ class ClaudeCliDriver(_SubprocessCliDriver):
     label = "Claude Code"
     setup_hint = "Install Claude Code CLI (`claude`) and sign in."
 
-    _MODELS: list[dict[str, str]] = [
+    _FALLBACK_MODELS: list[dict[str, str]] = [
         {"id": "", "label": "Default (Claude)"},
         {"id": "sonnet", "label": "Claude Sonnet"},
         {"id": "opus", "label": "Claude Opus"},
         {"id": "haiku", "label": "Claude Haiku"},
     ]
 
+    def __init__(self, project_dir: str | None = None, claude_home: Path | None = None) -> None:
+        super().__init__(project_dir=project_dir)
+        self._claude_home = claude_home or (Path.home() / ".claude")
+        self._cached_models: list[dict[str, str]] | None = None
+
     def is_available(self) -> bool:
         return shutil.which("claude") is not None
 
+    def invalidate_model_cache(self) -> None:
+        self._cached_models = None
+
+    def _read_claude_settings(self) -> dict[str, Any]:
+        for path in (self._claude_home / "settings.json", self._claude_home / "settings.local.json"):
+            if path.is_file():
+                try:
+                    data = json.loads(path.read_text(encoding="utf-8", errors="ignore"))
+                    if isinstance(data, dict):
+                        return data
+                except Exception:
+                    pass
+        return {}
+
+    def _resolve_anthropic_auth(self, settings: dict[str, Any]) -> tuple[str, str, str]:
+        env_map = settings.get("env") if isinstance(settings.get("env"), dict) else {}
+        api_key = (os.environ.get("ANTHROPIC_API_KEY") or str(env_map.get("ANTHROPIC_API_KEY") or "")).strip()
+        auth_token = (os.environ.get("ANTHROPIC_AUTH_TOKEN") or str(env_map.get("ANTHROPIC_AUTH_TOKEN") or "")).strip()
+        base_url = (
+            os.environ.get("ANTHROPIC_BASE_URL")
+            or str(env_map.get("ANTHROPIC_BASE_URL") or "")
+            or "https://api.anthropic.com"
+        ).strip().rstrip("/")
+        return api_key, auth_token, base_url
+
+    def _fetch_anthropic_api_models(self, settings: dict[str, Any]) -> list[dict[str, str]]:
+        api_key, auth_token, base_url = self._resolve_anthropic_auth(settings)
+        if not api_key and not auth_token:
+            return []
+        headers = {"anthropic-version": "2023-06-01"}
+        if api_key:
+            headers["x-api-key"] = api_key
+        else:
+            headers["Authorization"] = f"Bearer {auth_token}"
+
+        out: list[dict[str, str]] = []
+        seen: set[str] = set()
+        after_id = ""
+        for _page in range(3):
+            qs = "limit=100" + (f"&after_id={urllib.parse.quote(after_id)}" if after_id else "")
+            url = f"{base_url}/v1/models?{qs}"
+            try:
+                payload = _http_get_json(url, headers=headers, timeout=12)
+            except Exception:
+                break
+            items = payload.get("data") if isinstance(payload, dict) else None
+            if not isinstance(items, list):
+                break
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                if str(item.get("lifecycle") or "").lower() == "retired":
+                    continue
+                mid = str(item.get("id") or "").strip()
+                if not mid or mid in seen:
+                    continue
+                seen.add(mid)
+                label = str(item.get("display_name") or mid).strip()
+                out.append({"id": mid, "label": label})
+            if not payload.get("has_more"):
+                break
+            after_id = str(payload.get("last_id") or "").strip()
+            if not after_id:
+                break
+        return out
+
     def list_models(self, refresh: bool = False) -> list[dict[str, str]]:
-        return _enrich_models(self._MODELS)
+        if self._cached_models is not None and not refresh:
+            return list(self._cached_models)
+
+        settings = self._read_claude_settings()
+        dynamic = self._fetch_anthropic_api_models(settings)
+
+        cfg_model = str(settings.get("model") or "").strip()
+        if cfg_model and not any(m["id"] == cfg_model for m in dynamic):
+            dynamic.insert(0, {"id": cfg_model, "label": cfg_model})
+
+        if dynamic:
+            result = _enrich_models([{"id": "", "label": "Default (Claude)"}, *dynamic])
+            self._cached_models = result
+            return list(result)
+
+        return _enrich_models(self._cached_models or self._FALLBACK_MODELS)
 
     def submit(
         self,
@@ -590,22 +869,39 @@ class GeminiApiDriver(AgentDriver):
     label = "Gemini API"
     setup_hint = "Set `GEMINI_API_KEY` env var or save your key in `~/.config/muta/gemini_api_key`."
 
-    _MODELS: list[dict[str, str]] = [
+    _FALLBACK_MODELS: list[dict[str, str]] = [
         {"id": "gemini-2.5-flash", "label": "Gemini 2.5 Flash"},
         {"id": "gemini-2.5-pro", "label": "Gemini 2.5 Pro"},
         {"id": "gemini-2.5-flash-lite", "label": "Gemini 2.5 Flash-Lite"},
     ]
+
+    _EXCLUDE_TOKENS = (
+        "embedding",
+        "aqa",
+        "imagen",
+        "veo",
+        "-tts",
+        "image-generation",
+        "native-audio",
+        "robotics",
+        "lyria",
+        "chirp",
+    )
 
     def __init__(self, tool_executor: Callable[[str, dict[str, Any]], Any] | None = None) -> None:
         super().__init__()
         self.model = "gemini-2.5-flash"
         self._tool_executor = tool_executor
         self._history: list[dict[str, Any]] = []
+        self._cached_models: list[dict[str, str]] | None = None
         self._lock = threading.Lock()
         self._cancelled = False
 
     def set_tool_executor(self, fn: Callable[[str, dict[str, Any]], Any]) -> None:
         self._tool_executor = fn
+
+    def invalidate_model_cache(self) -> None:
+        self._cached_models = None
 
     def _get_api_key(self) -> str:
         key = os.environ.get("GEMINI_API_KEY", "").strip()
@@ -619,8 +915,64 @@ class GeminiApiDriver(AgentDriver):
     def is_available(self) -> bool:
         return bool(self._get_api_key())
 
+    @classmethod
+    def _sort_key_gemini(cls, model_id: str) -> tuple[int, tuple[int, ...], int, str]:
+        low = model_id.lower()
+        is_gemini = 0 if low.startswith("gemini-") else 1
+        m = re.search(r"(\d+)(?:\.(\d+))?", low)
+        ver = (int(m.group(1)), int(m.group(2) or 0)) if m else (0, 0)
+        is_preview = 1 if ("preview" in low or "exp" in low) else 0
+        # Higher version first, stable before preview/exp
+        return (is_gemini, (-ver[0], -ver[1]), is_preview, low)
+
+    def _fetch_gemini_api_models(self, api_key: str) -> list[dict[str, str]]:
+        out: list[dict[str, str]] = []
+        seen: set[str] = set()
+        page_token = ""
+        for _page in range(5):
+            qs = "pageSize=200" + (f"&pageToken={urllib.parse.quote(page_token)}" if page_token else "")
+            url = f"https://generativelanguage.googleapis.com/v1beta/models?{qs}"
+            try:
+                payload = _http_get_json(url, headers={"x-goog-api-key": api_key}, timeout=12)
+            except Exception:
+                break
+            items = payload.get("models") if isinstance(payload, dict) else None
+            if not isinstance(items, list):
+                break
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                methods = item.get("supportedGenerationMethods") or []
+                if "generateContent" not in methods:
+                    continue
+                raw_name = str(item.get("name") or "").strip()
+                mid = raw_name[7:] if raw_name.startswith("models/") else raw_name
+                low = mid.lower()
+                if not mid or mid in seen:
+                    continue
+                if any(tok in low for tok in self._EXCLUDE_TOKENS):
+                    continue
+                seen.add(mid)
+                label = str(item.get("displayName") or mid).strip()
+                out.append({"id": mid, "label": label})
+            page_token = str(payload.get("nextPageToken") or "").strip()
+            if not page_token:
+                break
+        out.sort(key=lambda m: self._sort_key_gemini(m["id"]))
+        return out
+
     def list_models(self, refresh: bool = False) -> list[dict[str, str]]:
-        return _enrich_models(self._MODELS)
+        if self._cached_models is not None and not refresh:
+            return list(self._cached_models)
+        api_key = self._get_api_key()
+        if not api_key:
+            return _enrich_models(self._FALLBACK_MODELS)
+        fetched = self._fetch_gemini_api_models(api_key)
+        if fetched:
+            enriched = _enrich_models(fetched)
+            self._cached_models = enriched
+            return list(enriched)
+        return _enrich_models(self._cached_models or self._FALLBACK_MODELS)
 
     def reset_session(self) -> None:
         with self._lock:
@@ -902,3 +1254,12 @@ class AgentDriverRegistry:
 
     def active(self) -> AgentDriver:
         return self._drivers[self._active]
+
+    def invalidate_model_cache(self, driver_name: str | None = None) -> None:
+        if driver_name is not None:
+            drv = self._drivers.get(driver_name)
+            if drv is not None:
+                drv.invalidate_model_cache()
+            return
+        for drv in self._drivers.values():
+            drv.invalidate_model_cache()

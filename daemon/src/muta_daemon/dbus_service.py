@@ -947,6 +947,7 @@ class MutaDaemonService:
                 key_file.parent.mkdir(parents=True, exist_ok=True)
                 key_file.write_text(key_val + "\n", encoding="utf-8")
                 os.chmod(key_file, 0o600)
+            self.agents.invalidate_model_cache("gemini-api")
             self.audit.log("settings", "set_gemini_api_key", "allow", actor="user", detail={"cleared": not bool(key_val)})
             return GLib.Variant("(b)", (True,))
 
