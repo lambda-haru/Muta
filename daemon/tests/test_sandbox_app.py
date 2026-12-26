@@ -277,3 +277,97 @@ def test_find_busy_commands_ignores_background_daemons_and_catches_tty_jobs() ->
         205: (202, "Z", "defunct", 34816, "defunct"),  # zombie ignored
     }
     assert _find_busy_commands(200, busy_term_tree) == ["ffmpeg", "python3"]
+
+
+def test_ptyxis_sandbox_argv_uses_supported_flags(monkeypatch, tmp_path: Path) -> None:
+    import shutil
+
+    proj = tmp_path / "work_dir"
+    proj.mkdir()
+    orig_which = shutil.which
+
+    def fake_which(name: str) -> str | None:
+        if name == "ptyxis":
+            return "/usr/bin/ptyxis"
+        return orig_which(name)
+
+    monkeypatch.setattr(shutil, "which", fake_which)
+    argv = build_sandbox_gui_bwrap_argv(
+        kind="terminal",
+        target_dir=str(proj),
+        dir_mode="ro",
+        policy=PolicyConfig.for_profile("balanced"),
+        wayland_display="wayland-0",
+        sandbox_id="sbx_ptyxis",
+    )
+    inner = argv[argv.index("--") + 1 :]
+    assert "--title-prefix" not in inner
+    assert "--standalone" in inner
+    assert "--new-window" in inner
+    assert "-d" in inner
+    assert inner[inner.index("-d") + 1] == str(proj.resolve())
+    assert "-T" in inner
+    assert "[Muta Sandbox RO]" in inner[inner.index("-T") + 1]
+
+
+def test_nautilus_filemanager1_detection_and_disambiguation(monkeypatch, tmp_path: Path) -> None:
+    from muta_daemon import sandbox_app
+    from muta_daemon.sandbox_app import _match_nautilus_locations_by_title, detect_window_directory
+
+    dir_a = tmp_path / "alpha" / "レポート"
+    dir_b = tmp_path / "beta" / "src"
+    dir_c = tmp_path / "gamma" / "src"
+    dir_a.mkdir(parents=True)
+    dir_b.mkdir(parents=True)
+    dir_c.mkdir(parents=True)
+
+    # 1. Single open Nautilus window with non-ASCII path resolves directly via FileManager1
+    resolved, ambig = _match_nautilus_locations_by_title(
+        {"/org/gnome/Nautilus/window/1": [dir_a.as_uri()]},
+        [dir_a.as_uri()],
+        "レポート",
+    )
+    assert resolved == str(dir_a.resolve())
+    assert ambig == []
+
+    # 2. Multiple windows with distinct names select the matching window
+    resolved2, ambig2 = _match_nautilus_locations_by_title(
+        {
+            "/org/gnome/Nautilus/window/1": [dir_a.as_uri()],
+            "/org/gnome/Nautilus/window/2": [dir_b.as_uri()],
+        },
+        [dir_a.as_uri(), dir_b.as_uri()],
+        "src",
+    )
+    assert resolved2 == str(dir_b.resolve())
+    assert ambig2 == []
+
+    # 3. Two windows with identical folder name ("src") return candidates for AT-SPI2 disambiguation
+    resolved3, ambig3 = _match_nautilus_locations_by_title(
+        {
+            "/org/gnome/Nautilus/window/1": [dir_b.as_uri()],
+            "/org/gnome/Nautilus/window/2": [dir_c.as_uri()],
+        },
+        [dir_b.as_uri(), dir_c.as_uri()],
+        "src",
+    )
+    assert resolved3 is None
+    assert {p.resolve() for p in ambig3} == {dir_b.resolve(), dir_c.resolve()}
+
+    # 4. detect_window_directory uses FileManager1 as primary source
+    monkeypatch.setattr(
+        sandbox_app,
+        "_query_nautilus_filemanager1_locations",
+        lambda: ({"/org/gnome/Nautilus/window/1": [dir_a.as_uri()]}, [dir_a.as_uri()]),
+    )
+    det = detect_window_directory(
+        window_id=1,
+        pid=1234,
+        app_id="org.gnome.Nautilus",
+        title="レポート",
+        kind="nautilus",
+        a11y_service=None,
+    )
+    assert det["confident"] is True
+    assert det["source"] == "filemanager1_dbus"
+    assert det["path"] == str(dir_a.resolve())

@@ -512,7 +512,161 @@ def _extract_path_from_title(title: str) -> str | None:
     return None
 
 
-def _reconstruct_nautilus_path_from_tree(tree: dict[str, Any], title: str) -> str | None:
+def _uri_to_local_dir(uri: str) -> Path | None:
+    """Convert a file:// URI to an existing local directory Path, or None."""
+    u = (uri or "").strip()
+    if not u.startswith("file://"):
+        return None
+    if Gio is not None:
+        try:
+            raw = Gio.File.new_for_uri(u).get_path()
+            if raw:
+                p = Path(raw)
+                if p.is_dir():
+                    return p
+        except Exception:
+            pass
+    try:
+        parsed = urlparse(u)
+        if parsed.scheme == "file" and parsed.path:
+            p = Path(unquote(parsed.path))
+            if p.is_dir():
+                return p
+    except Exception:
+        pass
+    return None
+
+
+def _query_nautilus_filemanager1_locations() -> tuple[dict[str, list[str]], list[str]]:
+    """Query org.freedesktop.FileManager1 for Nautilus's live open window/tab URIs."""
+    if Gio is None or GLib is None:
+        return {}, []
+    try:
+        bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        res = bus.call_sync(
+            "org.freedesktop.FileManager1",
+            "/org/freedesktop/FileManager1",
+            "org.freedesktop.DBus.Properties",
+            "GetAll",
+            GLib.Variant("(s)", ("org.freedesktop.FileManager1",)),
+            GLib.VariantType("(a{sv})"),
+            Gio.DBusCallFlags.NO_AUTO_START,
+            800,
+            None,
+        )
+        props = res.unpack()[0]
+        raw_win = props.get("OpenWindowsWithLocations") or {}
+        raw_loc = props.get("OpenLocations") or []
+        win_map: dict[str, list[str]] = {
+            str(k): [str(u) for u in (v or [])] for k, v in raw_win.items()
+        }
+        locs: list[str] = [str(u) for u in raw_loc]
+        return win_map, locs
+    except Exception:
+        return {}, []
+
+
+def _score_path_against_title(path: Path, title: str, aliases: dict[str, Path]) -> int:
+    """Score how well a local directory matches a Nautilus window title (higher is better)."""
+    t = (title or "").strip()
+    if not t:
+        return 0
+    t_low = t.lower()
+    try:
+        resolved = path.resolve()
+    except OSError:
+        resolved = path
+
+    if path.name == t or resolved.name == t or str(path) == t or str(resolved) == t:
+        return 4
+    if path.name.lower() == t_low or resolved.name.lower() == t_low:
+        return 3
+
+    alias = aliases.get(t_low)
+    if alias is not None:
+        try:
+            if alias.resolve() == resolved or alias == path:
+                return 3
+        except OSError:
+            pass
+
+    disp = _gio_display_name(path)
+    if disp and disp.strip().lower() == t_low:
+        return 3
+
+    if any(tr.lower() == t_low for tr in _dgettext_variants(path.name)):
+        return 3
+    if resolved.name != path.name and any(tr.lower() == t_low for tr in _dgettext_variants(resolved.name)):
+        return 3
+
+    if "…" in t or "..." in t:
+        parts = re.split(r"…|\.\.\.", t)
+        prefix = parts[0].strip().lower()
+        suffix = parts[-1].strip(" —–-").lower() if len(parts) > 1 else ""
+        for cand_name in (path.name.lower(), resolved.name.lower()):
+            if (not prefix or cand_name.startswith(prefix)) and (not suffix or cand_name.endswith(suffix)):
+                return 2
+
+    return 0
+
+
+def _match_nautilus_locations_by_title(
+    win_map: dict[str, list[str]],
+    locs: list[str],
+    title: str,
+) -> tuple[str | None, list[Path]]:
+    """Select the open Nautilus directory matching `title` from FileManager1 D-Bus data.
+
+    Returns (resolved_path_or_none, ambiguous_candidates).
+    """
+    all_uris: list[str] = []
+    for uris in win_map.values():
+        all_uris.extend(uris)
+    for u in locs:
+        if u not in all_uris:
+            all_uris.append(u)
+
+    if not all_uris:
+        return None, []
+
+    has_virtual_uri = any(not (u or "").startswith("file://") for u in all_uris)
+    unique_paths: list[Path] = []
+    seen_resolved: set[str] = set()
+    for u in all_uris:
+        p = _uri_to_local_dir(u)
+        if p is None:
+            continue
+        rstr = str(p.resolve())
+        if rstr not in seen_resolved:
+            seen_resolved.add(rstr)
+            unique_paths.append(p)
+
+    if not unique_paths:
+        return None, []
+
+    home = Path.home()
+    aliases = _dynamic_root_aliases(home)
+
+    scored = [(_score_path_against_title(p, title, aliases), p) for p in unique_paths]
+    best_score = max(s for s, _ in scored)
+    if best_score > 0:
+        winners = [p for s, p in scored if s == best_score]
+        if len(winners) == 1:
+            return str(winners[0].resolve()), []
+        return None, winners
+
+    # Only one local directory is open and no virtual location (recent/trash/search) is open
+    if len(unique_paths) == 1 and not has_virtual_uri:
+        return str(unique_paths[0].resolve()), []
+
+    return None, unique_paths
+
+
+def _reconstruct_nautilus_path_from_tree(
+    tree: dict[str, Any],
+    title: str,
+    candidate_paths: list[Path] | None = None,
+) -> str | None:
     """Reconstruct Nautilus's open directory path from a serialized AT-SPI2 tree."""
     # Collect button/label texts in document order, collapsing consecutive duplicates
     # (GTK4 pathbar buttons contain a child label with identical text).
@@ -530,6 +684,21 @@ def _reconstruct_nautilus_path_from_tree(tree: dict[str, Any], title: str) -> st
     _walk(tree)
     if not segments:
         return None
+
+    # If FileManager1 narrowed down ambiguous candidates (e.g. two windows with identical folder name),
+    # pick the candidate whose path components match the most pathbar segments.
+    if candidate_paths:
+        seg_lows = {s.lower() for s in segments}
+        best_cand: Path | None = None
+        best_hits = 0
+        for cand in candidate_paths:
+            parts = [pt.lower() for pt in cand.resolve().parts if pt and pt != "/"]
+            hits = sum(1 for pt in parts if pt in seg_lows)
+            if hits > best_hits:
+                best_hits = hits
+                best_cand = cand
+        if best_cand is not None and best_hits > 0:
+            return str(best_cand.resolve())
 
     home = Path.home()
     aliases = _dynamic_root_aliases(home)
@@ -558,6 +727,15 @@ def _reconstruct_nautilus_path_from_tree(tree: dict[str, Any], title: str) -> st
 
     for idx, seg in enumerate(segments):
         start_dir = aliases.get(seg.lower())
+        from_root_child = False
+        if start_dir is None or not start_dir.is_dir():
+            # Also allow starting from any real top-level directory under `/`
+            # (e.g. `mnt / data / ...` when the root disk label itself isn't in aliases).
+            if "/" not in seg and seg not in (".", ".."):
+                root_cand = Path("/") / seg
+                if root_cand.is_dir():
+                    start_dir = root_cand
+                    from_root_child = True
         if start_dir is None or not start_dir.is_dir():
             continue
 
@@ -575,7 +753,7 @@ def _reconstruct_nautilus_path_from_tree(tree: dict[str, Any], title: str) -> st
             else:
                 break
 
-        if steps > 0 or _matches_title(cur):
+        if (steps > 0) or (not from_root_child and _matches_title(cur)):
             score = (1 if _matches_title(cur) else 0, steps, len(cur.resolve().parts))
             if score > best_score:
                 best_score = score
@@ -586,7 +764,14 @@ def _reconstruct_nautilus_path_from_tree(tree: dict[str, Any], title: str) -> st
     return None
 
 
-def _reconstruct_nautilus_path_from_a11y(a11y_service: Any, window_id: int, pid: int, title: str, app_id: str) -> str | None:
+def _reconstruct_nautilus_path_from_a11y(
+    a11y_service: Any,
+    window_id: int,
+    pid: int,
+    title: str,
+    app_id: str,
+    candidate_paths: list[Path] | None = None,
+) -> str | None:
     """Inspect Nautilus AT-SPI2 breadcrumb buttons to recover the exact open directory."""
     if a11y_service is None:
         return None
@@ -598,14 +783,14 @@ def _reconstruct_nautilus_path_from_a11y(a11y_service: Any, window_id: int, pid:
             pid=pid or None,
             title=title or None,
             app_id=app_id or None,
-            max_depth=16,
-            max_nodes=350,
+            max_depth=24,
+            max_nodes=500,
         )
         data = json.loads(tree_json)
         tree = data.get("tree")
         if not tree:
             return None
-        return _reconstruct_nautilus_path_from_tree(tree, title)
+        return _reconstruct_nautilus_path_from_tree(tree, title, candidate_paths=candidate_paths)
     except Exception:
         pass
     return None
@@ -647,9 +832,26 @@ def detect_window_directory(
         return {"path": str(Path.home()), "confident": False, "source": "fallback_home"}
 
     if kind == "nautilus":
-        from_a11y = _reconstruct_nautilus_path_from_a11y(a11y_service, window_id, pid, title, app_id)
+        # 1. Primary: query org.freedesktop.FileManager1 (exact file:// URIs, locale- and
+        #    ellipsization-independent, zero AT-SPI2 depth/truncation issues).
+        fm_win_map, fm_locs = _query_nautilus_filemanager1_locations()
+        from_fm1, fm_candidates = _match_nautilus_locations_by_title(fm_win_map, fm_locs, title)
+        if from_fm1:
+            return {"path": from_fm1, "confident": True, "source": "filemanager1_dbus"}
+
+        # 2. Secondary: AT-SPI2 pathbar reconstruction (also disambiguates FileManager1 ties).
+        from_a11y = _reconstruct_nautilus_path_from_a11y(
+            a11y_service,
+            window_id,
+            pid,
+            title,
+            app_id,
+            candidate_paths=fm_candidates or None,
+        )
         if from_a11y:
             return {"path": from_a11y, "confident": True, "source": "atspi_pathbar"}
+
+        # 3. Tertiary: window title resolution.
         from_title = _extract_path_from_title(title)
         if from_title:
             return {"path": from_title, "confident": True, "source": "window_title"}
@@ -820,8 +1022,19 @@ def build_sandbox_gui_bwrap_argv(
     else:
         ptyxis = shutil.which("ptyxis")
         if ptyxis:
-            title_tag = f"[Muta Sandbox {dir_mode.upper()}] "
-            inner_cmd = ["dbus-run-session", "--", ptyxis, "--standalone", "--title-prefix", title_tag]
+            dir_name = resolved_target.name or target_str
+            title_tag = f"[Muta Sandbox {dir_mode.upper()}] {dir_name}"
+            inner_cmd = [
+                "dbus-run-session",
+                "--",
+                ptyxis,
+                "--standalone",
+                "--new-window",
+                "-d",
+                target_str,
+                "-T",
+                title_tag,
+            ]
         else:
             term = (
                 shutil.which("kgx")
