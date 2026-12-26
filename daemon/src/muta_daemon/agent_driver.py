@@ -545,6 +545,45 @@ class CodexCliDriver(_SubprocessCliDriver):
     def invalidate_model_cache(self) -> None:
         self._cached_models = None
 
+    @staticmethod
+    def _supports_reasoning(model_id: str) -> bool:
+        low = model_id.strip().lower()
+        if not low:
+            return False
+        return (
+            low.startswith("gpt-5")
+            or low.startswith("codex")
+            or bool(re.match(r"^o[1-9](?:$|-)", low))
+        )
+
+    @classmethod
+    def _expand_reasoning_variants(cls, slug: str, display: str) -> list[dict[str, str]]:
+        if not cls._supports_reasoning(slug):
+            return [{"id": slug, "label": display, "base": display, "effort": ""}]
+        return [
+            {
+                "id": f"{slug}@{key}",
+                "label": f"{display} ({eff_label})",
+                "base": display,
+                "effort": eff_label,
+            }
+            for key, eff_label in (("low", "Low"), ("medium", "Medium"), ("high", "High"))
+        ]
+
+    def get_model(self) -> str:
+        raw = self.model.strip()
+        if not raw or "@" in raw:
+            return raw
+        if self._supports_reasoning(raw):
+            return f"{raw}@medium"
+        return raw
+
+    def set_model(self, model_id: str) -> None:
+        raw = model_id.strip()
+        if raw and "@" not in raw and self._supports_reasoning(raw):
+            raw = f"{raw}@medium"
+        self.model = raw
+
     def _read_codex_config(self) -> dict[str, Any]:
         cfg_path = self._codex_home / "config.toml"
         if not cfg_path.is_file():
@@ -645,7 +684,19 @@ class CodexCliDriver(_SubprocessCliDriver):
             created = int(item.get("created") or 0)
             filtered.append((created, mid))
         filtered.sort(key=lambda x: (-x[0], x[1]))
-        return [{"id": mid, "label": mid, "base": mid, "effort": ""} for _, mid in filtered]
+        out: list[dict[str, str]] = []
+        for _, mid in filtered:
+            out.extend(self._expand_reasoning_variants(mid, mid))
+        return out
+
+    def _fallback_expanded(self) -> list[dict[str, str]]:
+        out: list[dict[str, str]] = []
+        for m in self._FALLBACK_MODELS:
+            if not m["id"]:
+                out.append(dict(m))
+            else:
+                out.extend(self._expand_reasoning_variants(m["id"], m["label"]))
+        return _enrich_models(out)
 
     def list_models(self, refresh: bool = False) -> list[dict[str, str]]:
         if self._cached_models is not None and not refresh:
@@ -676,20 +727,20 @@ class CodexCliDriver(_SubprocessCliDriver):
         if api_models:
             existing_slugs = {m["id"].split("@", 1)[0] for m in dynamic}
             for m in api_models:
-                if m["id"] not in existing_slugs:
+                if m["id"].split("@", 1)[0] not in existing_slugs:
                     dynamic.append(m)
 
         # 3. User's configured default model in ~/.codex/config.toml
         cfg_model = str(cfg.get("model") or "").strip()
         if cfg_model and not any(m["id"].split("@", 1)[0] == cfg_model for m in dynamic):
-            dynamic.insert(0, {"id": cfg_model, "label": cfg_model, "base": cfg_model, "effort": ""})
+            dynamic = self._expand_reasoning_variants(cfg_model, cfg_model) + dynamic
 
         if dynamic:
             result = _enrich_models([{"id": "", "label": "Default (Codex)"}, *dynamic])
             self._cached_models = result
             return list(result)
 
-        return _enrich_models(self._cached_models or self._FALLBACK_MODELS)
+        return list(self._cached_models) if self._cached_models else self._fallback_expanded()
 
     def submit(
         self,
@@ -715,15 +766,16 @@ class CodexCliDriver(_SubprocessCliDriver):
             "-c",
             f'mcp_servers.muta-desktop.command="{mcp_bin}"',
         ]
-        if self.model:
-            if "@" in self.model:
-                slug, effort = self.model.split("@", 1)
+        selected = self.get_model()
+        if selected:
+            if "@" in selected:
+                slug, effort = selected.split("@", 1)
                 if slug:
                     argv.extend(["-m", slug])
                 if effort:
                     argv.extend(["-c", f'model_reasoning_effort="{effort}"'])
             else:
-                argv.extend(["-m", self.model])
+                argv.extend(["-m", selected])
         argv.append(prompt)
         self._run_subprocess(argv, on_message, timeout_sec=None)
 
@@ -752,6 +804,60 @@ class ClaudeCliDriver(_SubprocessCliDriver):
 
     def invalidate_model_cache(self) -> None:
         self._cached_models = None
+
+    @staticmethod
+    def _supports_effort(model_id: str) -> bool:
+        low = model_id.strip().lower()
+        if not low:
+            return False
+        if low in ("sonnet", "opus", "haiku"):
+            return True
+        if low.startswith("claude-2") or low.startswith("claude-3-5") or low.startswith("claude-3-opus") or low.startswith("claude-3-sonnet") or low.startswith("claude-3-haiku"):
+            return False
+        if low.startswith("claude-3-7"):
+            return True
+        m = re.search(r"claude-(?:opus|sonnet|haiku)-(\d+)", low)
+        if m and int(m.group(1)) >= 4:
+            return True
+        m2 = re.search(r"claude-(\d+)", low)
+        if m2 and int(m2.group(1)) >= 4:
+            return True
+        return False
+
+    @classmethod
+    def _effort_specs(cls, model_id: str) -> list[tuple[str, str]]:
+        low = model_id.strip().lower()
+        if "haiku" in low:
+            return [("low", "Low"), ("medium", "Medium"), ("high", "High")]
+        return [("low", "Low"), ("medium", "Medium"), ("high", "High"), ("max", "Max")]
+
+    @classmethod
+    def _expand_effort_variants(cls, model_id: str, label: str) -> list[dict[str, str]]:
+        if not cls._supports_effort(model_id):
+            return [{"id": model_id, "label": label, "base": label, "effort": ""}]
+        return [
+            {
+                "id": f"{model_id}@{key}",
+                "label": f"{label} ({eff_label})",
+                "base": label,
+                "effort": eff_label,
+            }
+            for key, eff_label in cls._effort_specs(model_id)
+        ]
+
+    def get_model(self) -> str:
+        raw = self.model.strip()
+        if not raw or "@" in raw:
+            return raw
+        if self._supports_effort(raw):
+            return f"{raw}@high"
+        return raw
+
+    def set_model(self, model_id: str) -> None:
+        raw = model_id.strip()
+        if raw and "@" not in raw and self._supports_effort(raw):
+            raw = f"{raw}@high"
+        self.model = raw
 
     def _read_claude_settings(self) -> dict[str, Any]:
         for path in (self._claude_home / "settings.json", self._claude_home / "settings.local.json"):
@@ -808,13 +914,22 @@ class ClaudeCliDriver(_SubprocessCliDriver):
                     continue
                 seen.add(mid)
                 label = str(item.get("display_name") or mid).strip()
-                out.append({"id": mid, "label": label})
+                out.extend(self._expand_effort_variants(mid, label))
             if not payload.get("has_more"):
                 break
             after_id = str(payload.get("last_id") or "").strip()
             if not after_id:
                 break
         return out
+
+    def _fallback_expanded(self) -> list[dict[str, str]]:
+        out: list[dict[str, str]] = []
+        for m in self._FALLBACK_MODELS:
+            if not m["id"]:
+                out.append(dict(m))
+            else:
+                out.extend(self._expand_effort_variants(m["id"], m["label"]))
+        return _enrich_models(out)
 
     def list_models(self, refresh: bool = False) -> list[dict[str, str]]:
         if self._cached_models is not None and not refresh:
@@ -824,15 +939,15 @@ class ClaudeCliDriver(_SubprocessCliDriver):
         dynamic = self._fetch_anthropic_api_models(settings)
 
         cfg_model = str(settings.get("model") or "").strip()
-        if cfg_model and not any(m["id"] == cfg_model for m in dynamic):
-            dynamic.insert(0, {"id": cfg_model, "label": cfg_model})
+        if cfg_model and not any(m["id"].split("@", 1)[0] == cfg_model for m in dynamic):
+            dynamic = self._expand_effort_variants(cfg_model, cfg_model) + dynamic
 
         if dynamic:
             result = _enrich_models([{"id": "", "label": "Default (Claude)"}, *dynamic])
             self._cached_models = result
             return list(result)
 
-        return _enrich_models(self._cached_models or self._FALLBACK_MODELS)
+        return list(self._cached_models) if self._cached_models else self._fallback_expanded()
 
     def submit(
         self,
@@ -864,8 +979,16 @@ class ClaudeCliDriver(_SubprocessCliDriver):
         ]
         if continue_flag:
             argv.append("-c")
-        if self.model:
-            argv.extend(["--model", self.model])
+        selected = self.get_model()
+        if selected:
+            if "@" in selected:
+                base_model, effort = selected.split("@", 1)
+                if base_model:
+                    argv.extend(["--model", base_model])
+                if effort:
+                    argv.extend(["--effort", effort])
+            else:
+                argv.extend(["--model", selected])
         self._run_subprocess(argv, on_message, timeout_sec=None)
 
 

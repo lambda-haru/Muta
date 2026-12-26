@@ -174,11 +174,15 @@ def test_codex_dynamic_catalog_with_reasoning_efforts_and_openai_api(
         "gpt-5.4-codex@low",
         "gpt-5.4-codex@medium",
         "gpt-5.4-codex@high",
-        "o4-mini",
+        "o4-mini@low",
+        "o4-mini@medium",
+        "o4-mini@high",
     ]
     low_entry = next(m for m in models if m["id"] == "gpt-5.4-codex@low")
     assert low_entry["base"] == "GPT-5.4 Codex"
     assert low_entry["effort"] == "Low"
+    drv.set_model("o4-mini")
+    assert drv.get_model() == "o4-mini@medium"
 
 
 def test_claude_dynamic_anthropic_api_and_settings(tmp_path: Path, monkeypatch: Any) -> None:
@@ -195,6 +199,7 @@ def test_claude_dynamic_anthropic_api_and_settings(tmp_path: Path, monkeypatch: 
         return {
             "data": [
                 {"id": "claude-sonnet-4-6", "display_name": "Claude Sonnet 4.6", "lifecycle": "active"},
+                {"id": "claude-3-5-sonnet-20241022", "display_name": "Claude 3.5 Sonnet", "lifecycle": "active"},
                 {"id": "claude-old", "display_name": "Claude Old", "lifecycle": "retired"},
             ],
             "has_more": False,
@@ -206,5 +211,29 @@ def test_claude_dynamic_anthropic_api_and_settings(tmp_path: Path, monkeypatch: 
 
     drv = ClaudeCliDriver(claude_home=claude_home)
     models = drv.list_models(refresh=True)
-    assert [m["id"] for m in models] == ["", "claude-opus-4-6", "claude-sonnet-4-6"]
-    assert models[2]["label"] == "Claude Sonnet 4.6"
+    assert [m["id"] for m in models] == [
+        "",
+        "claude-opus-4-6@low",
+        "claude-opus-4-6@medium",
+        "claude-opus-4-6@high",
+        "claude-opus-4-6@max",
+        "claude-sonnet-4-6@low",
+        "claude-sonnet-4-6@medium",
+        "claude-sonnet-4-6@high",
+        "claude-sonnet-4-6@max",
+        "claude-3-5-sonnet-20241022",
+    ]
+    sonnet_high = next(m for m in models if m["id"] == "claude-sonnet-4-6@high")
+    assert sonnet_high["base"] == "Claude Sonnet 4.6"
+    assert sonnet_high["effort"] == "High"
+    legacy = next(m for m in models if m["id"] == "claude-3-5-sonnet-20241022")
+    assert legacy["effort"] == ""
+
+    # Verify CLI argv passes --model and --effort cleanly
+    captured_argv: list[str] = []
+    monkeypatch.setattr(agent_driver.shutil, "which", lambda name: "/usr/bin/claude" if name == "claude" else None)
+    monkeypatch.setattr(drv, "_run_subprocess", lambda argv, *_a, **_kw: captured_argv.extend(argv))
+    drv.set_model("claude-sonnet-4-6@max")
+    drv.submit("hello", [], lambda *_a: None)
+    assert "--model" in captured_argv and captured_argv[captured_argv.index("--model") + 1] == "claude-sonnet-4-6"
+    assert "--effort" in captured_argv and captured_argv[captured_argv.index("--effort") + 1] == "max"
