@@ -57,6 +57,7 @@ declare module 'resource:///org/gnome/shell/ui/main.js' {
   export const panel: any;
   export const wm: any;
   export const overview: any;
+  export const sessionMode: any;
   export function notify(title: string, body: string): void;
 }
 

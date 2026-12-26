@@ -87,12 +87,17 @@ export default class MutaExtension extends Extension {
   override disable(): void {
     if (!this._active) return;
     this._active = false;
+    const isSessionLock = Boolean(
+      Main.sessionMode?.isLocked ||
+      Main.sessionMode?.currentMode === 'unlock-dialog' ||
+      Main.sessionMode?.parentMode === 'unlock-dialog'
+    );
     this._unbindKeybindings();
     this._windowMenuPatch?.disable();
     this._windowMenuPatch = null;
     this._indicator?.destroy();
     this._indicator = null;
-    this._sidebar?.disable();
+    this._sidebar?.disable(isSessionLock);
     this._sidebar = null;
     this._compositor?.disable();
     this._compositor = null;

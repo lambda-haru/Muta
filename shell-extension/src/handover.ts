@@ -1,4 +1,5 @@
 import GLib from 'gi://GLib';
+import Shell from 'gi://Shell';
 
 import type { CompositorDbusService } from './compositorDbus.js';
 import type { DaemonClient } from './daemonClient.js';
@@ -12,10 +13,18 @@ export interface SandboxWindowMeta {
   targetOwner: AiOwner;
   originalWindowId: number;
   originalMetaWindow: any | null;
+  sandboxMetaWindow?: any | null;
   lastX: number;
   lastY: number;
+  positionSignalId?: number;
   unmanagedSignalId: number;
+  origUnmanagedSignalId?: number;
 }
+
+// Preserved across GNOME Shell screen-lock / suspend (disable -> enable cycle)
+// so sandboxed AI windows stay alive and parked originals stay hidden on unlock.
+const _persistedSandboxes = new Map<number, SandboxWindowMeta>();
+const _persistedParkedIds = new Set<number>();
 
 interface PendingSwap {
   sandboxId: string;
@@ -93,14 +102,156 @@ export class HandoverManager {
     this._compositor = compositor;
     this._daemon = daemon;
     this._onChanged = onChanged;
+    this._hydratePersisted();
   }
 
-  destroy(): void {
+  private _isWindowAlive(win: any): boolean {
+    if (!win) return false;
+    try {
+      for (const actor of global.get_window_actors()) {
+        if (!actor || actor.is_destroyed?.()) continue;
+        if (actor.get_meta_window?.() === win) {
+          return true;
+        }
+      }
+    } catch {
+      return false;
+    }
+    return false;
+  }
+
+  private _notifyAppWindowsChanged(metaWindow: any): void {
+    if (!metaWindow) return;
+    try {
+      const app = Shell.WindowTracker.get_default().get_window_app(metaWindow);
+      app?.emit('windows-changed');
+    } catch {
+      // Ignore if tracker/app unavailable
+    }
+  }
+
+  private _disconnectMetaSignals(meta: SandboxWindowMeta): void {
+    const sbWin = meta.sandboxMetaWindow;
+    if (sbWin) {
+      if (meta.positionSignalId) {
+        try {
+          sbWin.disconnect(meta.positionSignalId);
+        } catch {
+          // Ignore
+        }
+        meta.positionSignalId = 0;
+      }
+      if (meta.unmanagedSignalId) {
+        try {
+          sbWin.disconnect(meta.unmanagedSignalId);
+        } catch {
+          // Ignore
+        }
+        meta.unmanagedSignalId = 0;
+      }
+    }
+    const orig = meta.originalMetaWindow;
+    if (orig && meta.origUnmanagedSignalId) {
+      try {
+        orig.disconnect(meta.origUnmanagedSignalId);
+      } catch {
+        // Ignore
+      }
+      meta.origUnmanagedSignalId = 0;
+    }
+  }
+
+  private _attachMetaSignals(winId: number, sbWin: any, meta: SandboxWindowMeta): void {
+    meta.sandboxMetaWindow = sbWin;
+    try {
+      meta.positionSignalId = sbWin.connect('position-changed', () => {
+        try {
+          const r = sbWin.get_frame_rect();
+          meta.lastX = r.x;
+          meta.lastY = r.y;
+        } catch {
+          // Ignore
+        }
+      });
+      meta.unmanagedSignalId = sbWin.connect('unmanaged', () => {
+        if (this._sandboxByWinId.has(winId)) {
+          this._sandboxByWinId.delete(winId);
+          this._disconnectMetaSignals(meta);
+          if (meta.sandboxId) {
+            this._daemon.closeSandbox(meta.sandboxId).catch(() => {});
+          }
+          // Defer move_frame/activate out of unmanaged callback so session shutdown /
+          // wl_client_destroy never touches an unmanaging MetaWindow synchronously.
+          this._restoreOriginal(meta, true, true);
+          this._onChanged();
+        }
+      });
+    } catch {
+      // Ignore
+    }
+
+    const orig = meta.originalMetaWindow;
+    if (orig && this._isWindowAlive(orig)) {
+      try {
+        meta.origUnmanagedSignalId = orig.connect('unmanaged', () => {
+          meta.origUnmanagedSignalId = 0;
+          meta.originalMetaWindow = null;
+          this._parkedOriginalIds.delete(meta.originalWindowId);
+        });
+      } catch {
+        // Ignore
+      }
+    }
+  }
+
+  private _hydratePersisted(): void {
+    if (_persistedSandboxes.size === 0 && _persistedParkedIds.size === 0) return;
+
+    for (const [winId, meta] of _persistedSandboxes.entries()) {
+      const sbWin = meta.sandboxMetaWindow;
+      if (sbWin && this._isWindowAlive(sbWin)) {
+        this._sandboxByWinId.set(winId, meta);
+        if (meta.originalWindowId && meta.originalMetaWindow && this._isWindowAlive(meta.originalMetaWindow)) {
+          this._parkedOriginalIds.add(meta.originalWindowId);
+        } else {
+          meta.originalMetaWindow = null;
+        }
+        this._attachMetaSignals(winId, sbWin, meta);
+      } else {
+        // Sandbox exited while screen was locked -> restore parked original safely
+        this._restoreOriginal(meta, false, true);
+      }
+    }
+    _persistedSandboxes.clear();
+    _persistedParkedIds.clear();
+  }
+
+  destroy(preserveSandboxes = false): void {
+    if (preserveSandboxes) {
+      // Screen lock / suspend: keep sandboxed AI windows alive and parked originals hidden
+      _persistedSandboxes.clear();
+      _persistedParkedIds.clear();
+      for (const [winId, meta] of this._sandboxByWinId.entries()) {
+        this._disconnectMetaSignals(meta);
+        _persistedSandboxes.set(winId, meta);
+      }
+      for (const id of this._parkedOriginalIds) {
+        _persistedParkedIds.add(id);
+      }
+      this._sandboxByWinId.clear();
+      this._pendingSwaps.clear();
+      this._parkedOriginalIds.clear();
+      return;
+    }
+
+    _persistedSandboxes.clear();
+    _persistedParkedIds.clear();
     for (const meta of this._sandboxByWinId.values()) {
+      this._disconnectMetaSignals(meta);
       if (meta.sandboxId) {
         this._daemon.closeSandbox(meta.sandboxId).catch(() => {});
       }
-      this._restoreOriginal(meta, false);
+      this._restoreOriginal(meta, false, false);
     }
     this._sandboxByWinId.clear();
     this._pendingSwaps.clear();
@@ -122,13 +273,34 @@ export class HandoverManager {
     dirMode: SandboxDirMode,
     targetOwner: AiOwner
   ): Promise<void> {
-    const inst = await this._daemon.launchSandboxedApp(
-      kind,
-      targetDir,
-      dirMode,
-      targetOwner,
-      origWin.id
-    );
+    // Hide the original window from the window list BEFORE spawning the sandboxed
+    // window so when the sandboxed window maps and ShellApp emits 'windows-changed',
+    // Ubuntu Dock / Dash immediately sees only 1 non-skipTaskbar window (1 dot, "Quit").
+    try {
+      origWin.metaWindow?.hide_from_window_list?.();
+    } catch {
+      // Ignore
+    }
+
+    let inst;
+    try {
+      inst = await this._daemon.launchSandboxedApp(
+        kind,
+        targetDir,
+        dirMode,
+        targetOwner,
+        origWin.id
+      );
+    } catch (err) {
+      try {
+        origWin.metaWindow?.show_in_window_list?.();
+        this._notifyAppWindowsChanged(origWin.metaWindow);
+      } catch {
+        // Ignore
+      }
+      throw err;
+    }
+
     this._pendingSwaps.set(inst.sandbox_id, {
       sandboxId: inst.sandbox_id,
       kind,
@@ -154,10 +326,11 @@ export class HandoverManager {
       return;
     }
 
+    const sbWin = metaWindow ?? meta.sandboxMetaWindow;
     // Record latest position of sandbox window before closing it
     try {
-      if (metaWindow && typeof metaWindow.get_frame_rect === 'function') {
-        const r = metaWindow.get_frame_rect();
+      if (sbWin && typeof sbWin.get_frame_rect === 'function') {
+        const r = sbWin.get_frame_rect();
         meta.lastX = r.x;
         meta.lastY = r.y;
       }
@@ -166,30 +339,29 @@ export class HandoverManager {
     }
 
     this._sandboxByWinId.delete(windowId);
-    if (meta.unmanagedSignalId && metaWindow) {
-      try {
-        metaWindow.disconnect(meta.unmanagedSignalId);
-      } catch {
-        // Already destroyed
-      }
-    }
+    this._disconnectMetaSignals(meta);
+
+    // Un-hide original BEFORE closing sandbox window so when sandbox unmaps and
+    // ShellApp emits 'windows-changed', Dock transitions cleanly 1 -> 1 without flicker.
+    this._restoreOriginal(meta, true, false);
 
     this._daemon.closeSandbox(meta.sandboxId).catch(() => {});
     try {
-      metaWindow?.delete?.(global.get_current_time());
+      sbWin?.delete?.(global.get_current_time());
     } catch {
       // Ignore
     }
 
-    this._restoreOriginal(meta, true);
     this._onChanged();
   }
 
-  private _restoreOriginal(meta: SandboxWindowMeta, activate: boolean): void {
+  private _restoreOriginal(meta: SandboxWindowMeta, activate: boolean, deferGeom: boolean): void {
     if (!meta.originalWindowId) return;
     this._parkedOriginalIds.delete(meta.originalWindowId);
     const orig = meta.originalMetaWindow;
-    if (!orig) return;
+    meta.originalMetaWindow = null;
+    if (!orig || !this._isWindowAlive(orig)) return;
+
     try {
       if (orig.is_mapped_inhibited?.()) {
         orig.uninhibit_mapped?.();
@@ -198,14 +370,32 @@ export class HandoverManager {
       if (orig.minimized) {
         orig.unminimize();
       }
-      if (typeof orig.move_frame === 'function') {
-        orig.move_frame(true, Math.round(meta.lastX), Math.round(meta.lastY));
-      }
-      if (activate && typeof orig.activate === 'function') {
-        orig.activate(global.get_current_time());
-      }
     } catch {
-      // Original window may have been closed externally
+      return;
+    }
+
+    const finishRestore = () => {
+      if (!this._isWindowAlive(orig)) return;
+      try {
+        if (typeof orig.move_frame === 'function') {
+          orig.move_frame(true, Math.round(meta.lastX), Math.round(meta.lastY));
+        }
+        if (activate && typeof orig.activate === 'function') {
+          orig.activate(global.get_current_time());
+        }
+        this._notifyAppWindowsChanged(orig);
+      } catch {
+        // Original window may have been closed externally
+      }
+    };
+
+    if (deferGeom) {
+      GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
+        finishRestore();
+        return GLib.SOURCE_REMOVE;
+      });
+    } else {
+      finishRestore();
     }
   }
 
@@ -257,48 +447,33 @@ export class HandoverManager {
               targetOwner: pending.targetOwner,
               originalWindowId: pending.originalWindowId,
               originalMetaWindow: pending.originalMetaWindow,
+              sandboxMetaWindow: metaWindow,
               lastX: ox,
               lastY: oy,
+              positionSignalId: 0,
               unmanagedSignalId: 0,
+              origUnmanagedSignalId: 0,
             };
 
-            // Track latest position and auto-restore original if sandbox window is closed
-            try {
-              metaWindow.connect('position-changed', () => {
-                try {
-                  const r = metaWindow.get_frame_rect();
-                  meta.lastX = r.x;
-                  meta.lastY = r.y;
-                } catch {
-                  // Ignore
-                }
-              });
-              meta.unmanagedSignalId = metaWindow.connect('unmanaged', () => {
-                if (this._sandboxByWinId.has(winId)) {
-                  this._sandboxByWinId.delete(winId);
-                  this._daemon.closeSandbox(meta.sandboxId).catch(() => {});
-                  this._restoreOriginal(meta, true);
-                  this._onChanged();
-                }
-              });
-            } catch {
-              // Ignore
-            }
-
+            this._attachMetaSignals(winId, metaWindow, meta);
             this._sandboxByWinId.set(winId, meta);
             this._parkedOriginalIds.add(pending.originalWindowId);
             try {
+              const orig = pending.originalMetaWindow;
               // Suppress mapping/rendering directly at the Mutter compositor level
               // (META_COMP_EFFECT_NONE -> immediate clutter_actor_hide with no minimize
-              // animation or icon-geometry race) and remove from Dock/Alt+Tab/Overview.
-              if (typeof pending.originalMetaWindow?.inhibit_mapped === 'function') {
-                if (!pending.originalMetaWindow.is_mapped_inhibited?.()) {
-                  pending.originalMetaWindow.inhibit_mapped();
+              // animation or icon-geometry race) and keep hidden from Dock/Alt+Tab/Overview.
+              if (orig && this._isWindowAlive(orig)) {
+                orig.hide_from_window_list?.();
+                if (typeof orig.inhibit_mapped === 'function') {
+                  if (!orig.is_mapped_inhibited?.()) {
+                    orig.inhibit_mapped();
+                  }
+                } else {
+                  orig.minimize?.();
                 }
-              } else {
-                pending.originalMetaWindow?.minimize?.();
+                this._notifyAppWindowsChanged(orig);
               }
-              pending.originalMetaWindow?.hide_from_window_list?.();
             } catch {
               // Ignore
             }
@@ -318,9 +493,12 @@ export class HandoverManager {
               targetOwner: 'OWNER_AI',
               originalWindowId: 0,
               originalMetaWindow: null,
+              sandboxMetaWindow: metaWindow,
               lastX: 0,
               lastY: 0,
+              positionSignalId: 0,
               unmanagedSignalId: 0,
+              origUnmanagedSignalId: 0,
             });
             this._onChanged();
           }

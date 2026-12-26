@@ -381,10 +381,10 @@ export class MutaSidebar {
     this.render();
   }
 
-  disable(): void {
+  disable(preserveSandboxes = false): void {
     this._cancelAutoHide();
     this._stopThinkingTimer();
-    this._handover.destroy();
+    this._handover.destroy(preserveSandboxes);
     if (this._overviewShowingId) {
       Main.overview.disconnect(this._overviewShowingId);
       this._overviewShowingId = 0;
