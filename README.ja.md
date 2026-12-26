@@ -186,6 +186,12 @@ sudo ./scripts/install-session.sh --system
 導入後：
 1. 現在のデスクトップから**ログアウト**します。
 2. GDM ログイン画面でユーザーを選び、右下の**歯車アイコン（⚙）**から **`Muta AI Desktop (Wayland)`** を選択してログインします。
+3. **初回ログイン時の拡張機能有効化（重要）**：
+   > **注意**: Wayland 環境の GNOME Shell は新規配置された拡張機能をログイン後に認識するため、初回ログイン直後はサイドバーやトップバーの **`Muta`** が自動的に表示されない場合があります。その場合は **GNOME Shell Extensions（拡張機能）アプリ**（または Extension Manager）を開いて **`Muta AI Desktop`** をオンにするか、端末で次を実行してください：
+   > ```bash
+   > gnome-extensions enable muta@muta.local
+   > ```
+   > 通常の Ubuntu / GNOME セッションに戻った際は Muta セッション外であることを自動判定して休止するため、有効のままにしておいて問題ありません。
 
 #### ログ確認・元に戻す・アンインストール
 

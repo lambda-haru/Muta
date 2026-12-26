@@ -45,11 +45,33 @@ install_user() {
 
   echo "=== [1/4] Building and installing GNOME Shell extension (muta@muta.local) ==="
   "$ROOT_DIR/scripts/install-extension.sh"
-  if command -v gnome-extensions >/dev/null 2>&1; then
-    gnome-extensions enable muta@muta.local 2>/dev/null || true
-  fi
   if command -v gsettings >/dev/null 2>&1; then
     gsettings set org.gnome.desktop.interface toolkit-accessibility true 2>/dev/null || true
+    gsettings set org.gnome.shell disable-user-extensions false 2>/dev/null || true
+    # Pre-register muta@muta.local in dconf so first login discovers & enables it immediately
+    python3 - <<'PY' 2>/dev/null || true
+import ast, subprocess
+
+def get_list(key: str) -> list[str]:
+    raw = subprocess.check_output(["gsettings", "get", "org.gnome.shell", key], text=True).strip()
+    if raw.startswith("@as "):
+        raw = raw[4:].strip()
+    return list(ast.literal_eval(raw))
+
+uuid = "muta@muta.local"
+enabled = get_list("enabled-extensions")
+if uuid not in enabled:
+    enabled.append(uuid)
+    subprocess.run(["gsettings", "set", "org.gnome.shell", "enabled-extensions", repr(enabled)], check=False)
+
+disabled = get_list("disabled-extensions")
+if uuid in disabled:
+    disabled.remove(uuid)
+    subprocess.run(["gsettings", "set", "org.gnome.shell", "disabled-extensions", repr(disabled)], check=False)
+PY
+  fi
+  if command -v gnome-extensions >/dev/null 2>&1; then
+    gnome-extensions enable muta@muta.local 2>/dev/null || true
   fi
 
   echo "=== [2/4] Writing systemd user session drop-ins into $systemd_user ==="

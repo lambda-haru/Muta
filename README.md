@@ -186,6 +186,12 @@ sudo ./scripts/install-session.sh --system
 Then:
 1. Log out of your current desktop session.
 2. On the GDM login screen, select your user, click the **gear icon (⚙)** in the bottom-right corner, and choose **`Muta AI Desktop (Wayland)`**.
+3. **Enable the GNOME Shell extension (first login)**:
+   > **Important**: On Wayland, GNOME Shell discovers newly installed extensions only after logging in. If the top-bar **`Muta`** indicator and right-edge sidebar do not appear automatically on your first login, open the **GNOME Extensions** app (or Extension Manager) and enable **`Muta AI Desktop`**, or run:
+   > ```bash
+   > gnome-extensions enable muta@muta.local
+   > ```
+   > You can safely leave `Muta AI Desktop` enabled—when you log back into your regular Ubuntu/GNOME session, the extension detects the non-Muta session and stays completely dormant.
 
 #### Logs & Rollback / Uninstall
 
