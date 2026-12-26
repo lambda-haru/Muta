@@ -281,6 +281,14 @@ export class MutaSidebar {
       ) {
         this._closeQuickMenu();
       }
+      // Clicking outside the model picker popup (except the model pill toggle itself) closes it
+      if (
+        this._pickerOpen &&
+        !(this._chatPickerBox && this._isPointInsideActor(this._chatPickerBox, ex, ey)) &&
+        !(this._chatModelBtn && this._isPointInsideActor(this._chatModelBtn, ex, ey))
+      ) {
+        this._closeModelPicker();
+      }
       if (this._isPointInsideActor(this._root, ex, ey)) {
         if (this._hasFocusedTextInput()) {
           let cur: any = event.get_source?.() ?? null;
@@ -350,8 +358,14 @@ export class MutaSidebar {
       }
     });
 
-    // Focusing another application window also dismisses an unpinned Overlay sidebar
+    // Focusing another application window also dismisses open popups and an unpinned Overlay sidebar
     this._focusWindowId = global.display.connect('notify::focus-window', () => {
+      if (this._pickerOpen) {
+        this._closeModelPicker();
+      }
+      if (this._quickMenuOpen) {
+        this._closeQuickMenu();
+      }
       if (!this._visible || this._pushMode || this._pinned || this._approvals.length > 0 || this._pendingHandover !== null) {
         return;
       }
@@ -450,6 +464,7 @@ export class MutaSidebar {
   hideOverlay(): void {
     this._cancelAutoHide();
     this._closeQuickMenu();
+    this._closeModelPicker();
     if (this._hasFocusedTextInput()) {
       global.stage.set_key_focus(null);
     }
@@ -1097,6 +1112,13 @@ export class MutaSidebar {
         this._updateChatComposerControls();
         this._renderModelPicker();
       });
+  }
+
+  private _closeModelPicker(): void {
+    if (!this._pickerOpen) return;
+    this._pickerOpen = false;
+    this._updateChatComposerControls();
+    this._renderModelPicker();
   }
 
   private _renderModelPicker(): void {
@@ -1753,6 +1775,7 @@ export class MutaSidebar {
           this._consoleScrollPending = true;
         }
         this._quickMenuOpen = false;
+        this._closeModelPicker();
         this._renderQuickMenu();
         this._updateTabStyles();
         this.render();

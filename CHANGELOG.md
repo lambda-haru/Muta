@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **Layer 2 (`shell-extension/src/sidebar.ts`)**: Dismiss the Chat model picker popup automatically when clicking outside its bounds, focusing an external application window, switching tabs, or hiding the sidebar.
+
 ## [0.2.0] - 2026-12-26
 
 ### Added
