@@ -180,9 +180,10 @@ export class HandoverManager {
           if (meta.sandboxId) {
             this._daemon.closeSandbox(meta.sandboxId).catch(() => {});
           }
-          // Defer move_frame/activate out of unmanaged callback so session shutdown /
-          // wl_client_destroy never touches an unmanaging MetaWindow synchronously.
-          this._restoreOriginal(meta, true, true);
+          // When the user/app explicitly closes the sandboxed window itself (rather than
+          // reclaiming it to User), close the hidden original window as well so it does
+          // not unexpectedly resurrect like a duplicate window.
+          this._closeOriginal(meta);
           this._onChanged();
         }
       });
@@ -353,6 +354,49 @@ export class HandoverManager {
     }
 
     this._onChanged();
+  }
+
+  private _closeOriginal(meta: SandboxWindowMeta): void {
+    if (!meta.originalWindowId) return;
+    this._parkedOriginalIds.delete(meta.originalWindowId);
+    const orig = meta.originalMetaWindow;
+    meta.originalMetaWindow = null;
+    if (!orig) return;
+
+    // Defer out of the sandbox window's `unmanaged` callback so session shutdown /
+    // wl_client_destroy never touches an unmanaging MetaWindow synchronously.
+    GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
+      if (!this._isWindowAlive(orig)) return GLib.SOURCE_REMOVE;
+      try {
+        orig.delete?.(global.get_current_time());
+      } catch {
+        return GLib.SOURCE_REMOVE;
+      }
+
+      // Safety net: if the original app refuses to close (e.g. a running-process or
+      // unsaved-changes confirmation dialog), unhide it so the prompt is visible.
+      GLib.timeout_add(GLib.PRIORITY_DEFAULT, 450, () => {
+        if (!this._isWindowAlive(orig)) return GLib.SOURCE_REMOVE;
+        try {
+          if (orig.is_mapped_inhibited?.()) {
+            orig.uninhibit_mapped?.();
+          }
+          orig.show_in_window_list?.();
+          if (orig.minimized) {
+            orig.unminimize();
+          }
+          if (typeof orig.move_frame === 'function') {
+            orig.move_frame(true, Math.round(meta.lastX), Math.round(meta.lastY));
+          }
+          orig.activate?.(global.get_current_time());
+          this._notifyAppWindowsChanged(orig);
+        } catch {
+          // Ignore
+        }
+        return GLib.SOURCE_REMOVE;
+      });
+      return GLib.SOURCE_REMOVE;
+    });
   }
 
   private _restoreOriginal(meta: SandboxWindowMeta, activate: boolean, deferGeom: boolean): void {

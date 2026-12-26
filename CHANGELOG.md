@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Use Mutter's compositor-level `MetaWindow.inhibit_mapped()` / `uninhibit_mapped()` (paired with `hide_from_window_list()` / `show_in_window_list()`) to completely suppress rendering and input of the parked original window during sandboxed handover without triggering GNOME Shell's minimize animation or icon-geometry `NaN` race.
   - Call `hide_from_window_list()` before spawning the sandboxed window (and `show_in_window_list()` before closing it on reclaim) plus notify `Shell.App` `windows-changed` so Ubuntu Dock / Dash accurately shows 1 dot and "Quit" (never "Quit 2 Windows").
   - Preserve active sandboxed AI windows and parked original window state across GNOME Shell screen-lock / suspend (`disable()` during `unlock-dialog` → `enable()` on unlock) instead of closing sandboxes on lock, and guard `_restoreOriginal()` against already-unmanaged windows during session shutdown (`wl_client_destroy`) to prevent SIGSEGV.
+  - Close the hidden original window when the user or app directly closes a sandboxed (`OWNER_AI` / `OWNER_SHARED`) window instead of resurrecting it (while still restoring the original window on explicit "Reclaim / User" handover, and revealing it after 450ms only if the original app refuses close with a confirmation prompt).
 
 ## [0.2.1] - 2026-12-26
 
