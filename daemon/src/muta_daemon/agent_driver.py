@@ -1045,6 +1045,7 @@ class GeminiApiDriver(AgentDriver):
         self._tool_executor = tool_executor
         self._history: list[dict[str, Any]] = []
         self._cached_models: list[dict[str, str]] | None = None
+        self._active_resp: Any = None
         self._lock = threading.Lock()
         self._cancelled = False
 
@@ -1260,6 +1261,45 @@ class GeminiApiDriver(AgentDriver):
     def stop(self) -> None:
         with self._lock:
             self._cancelled = True
+            resp = self._active_resp
+        if resp is not None:
+            try:
+                resp.close()
+            except Exception:
+                pass
+
+    @staticmethod
+    def _collect_sse_parts(resp: Any, is_cancelled: Callable[[], bool]) -> tuple[list[dict[str, Any]], bool]:
+        """Read Gemini `streamGenerateContent?alt=sse` chunks into a merged parts list."""
+        parts: list[dict[str, Any]] = []
+        for raw_line in resp:
+            if is_cancelled():
+                return parts, True
+            line = raw_line.decode("utf-8", errors="replace").strip()
+            if not line or not line.startswith("data:"):
+                continue
+            payload_str = line[5:].strip()
+            if not payload_str or payload_str == "[DONE]":
+                continue
+            try:
+                chunk = json.loads(payload_str)
+            except Exception:
+                continue
+            cand = (chunk.get("candidates") or [{}])[0]
+            content = cand.get("content") or {}
+            for p in content.get("parts") or []:
+                if not isinstance(p, dict):
+                    continue
+                # Merge consecutive plain text chunks while preserving thought / thoughtSignature / functionCall parts intact
+                if (
+                    parts
+                    and set(p.keys()) == {"text"}
+                    and set(parts[-1].keys()) == {"text"}
+                ):
+                    parts[-1]["text"] += p["text"]
+                else:
+                    parts.append(p)
+        return parts, False
 
     @staticmethod
     def _tool_declarations() -> list[dict[str, Any]]:
@@ -1380,11 +1420,14 @@ class GeminiApiDriver(AgentDriver):
         def _worker() -> None:
             url = (
                 f"https://generativelanguage.googleapis.com/v1beta/models/"
-                f"{model_id}:generateContent"
+                f"{model_id}:streamGenerateContent?alt=sse"
             )
+            raw_t = os.environ.get("MUTA_AGENT_TIMEOUT_SEC", "").strip()
+            read_timeout = int(raw_t) if raw_t.isdigit() and int(raw_t) > 0 else 300
+            read_timeout = max(read_timeout, 120)
+
             with self._lock:
-                self._history.append({"role": "user", "parts": [{"text": text}]})
-                contents = list(self._history)
+                contents = [*self._history, {"role": "user", "parts": [{"text": text}]}]
 
             sys_text = (
                 "You are Muta AI Desktop assistant. Use tools to inspect/operate AI-owned windows "
@@ -1409,16 +1452,29 @@ class GeminiApiDriver(AgentDriver):
                         data=body,
                         headers={
                             "Content-Type": "application/json",
+                            "Accept": "text/event-stream",
                             "x-goog-api-key": api_key,
                         },
                         method="POST",
                     )
-                    with urllib.request.urlopen(req, timeout=60) as resp:
-                        data = json.loads(resp.read().decode("utf-8"))
 
-                    cand = (data.get("candidates") or [{}])[0]
-                    content = cand.get("content") or {}
-                    parts = content.get("parts") or []
+                    def _check_cancelled() -> bool:
+                        with self._lock:
+                            return self._cancelled
+
+                    with urllib.request.urlopen(req, timeout=read_timeout) as resp:
+                        with self._lock:
+                            self._active_resp = resp
+                        try:
+                            parts, was_cancelled = self._collect_sse_parts(resp, _check_cancelled)
+                        finally:
+                            with self._lock:
+                                self._active_resp = None
+
+                    if was_cancelled or _check_cancelled():
+                        on_message("system", "Generation stopped.", {"driver": self.name, "status": "stopped"})
+                        return
+
                     contents.append({"role": "model", "parts": parts})
 
                     fn_calls = [p["functionCall"] for p in parts if "functionCall" in p]
@@ -1468,11 +1524,16 @@ class GeminiApiDriver(AgentDriver):
                     {"driver": self.name, "status": "error"},
                 )
             except Exception as exc:
-                on_message(
-                    "system",
-                    f"[gemini-api error] {exc}",
-                    {"driver": self.name, "status": "error"},
-                )
+                with self._lock:
+                    was_cancelled = self._cancelled
+                if was_cancelled:
+                    on_message("system", "Generation stopped.", {"driver": self.name, "status": "stopped"})
+                else:
+                    on_message(
+                        "system",
+                        f"[gemini-api error] {exc}",
+                        {"driver": self.name, "status": "error"},
+                    )
 
         threading.Thread(target=_worker, name="muta-agent-gemini-api", daemon=True).start()
 

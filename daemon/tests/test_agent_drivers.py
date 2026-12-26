@@ -237,3 +237,21 @@ def test_claude_dynamic_anthropic_api_and_settings(tmp_path: Path, monkeypatch: 
     drv.submit("hello", [], lambda *_a: None)
     assert "--model" in captured_argv and captured_argv[captured_argv.index("--model") + 1] == "claude-sonnet-4-6"
     assert "--effort" in captured_argv and captured_argv[captured_argv.index("--effort") + 1] == "max"
+
+
+def test_gemini_sse_part_collection_merges_text_and_preserves_thought_and_calls() -> None:
+    sse_lines = [
+        b'data: {"candidates":[{"content":{"parts":[{"thought":true,"text":"internal plan"}]}}]}\n',
+        b'\n',
+        b'data: {"candidates":[{"content":{"parts":[{"text":"Hello, "}]}}]}\n',
+        b'data: {"candidates":[{"content":{"parts":[{"text":"world!"}]}}]}\n',
+        b'data: {"candidates":[{"content":{"parts":[{"functionCall":{"name":"desktop_list_windows","args":{}},"thoughtSignature":"sig123"}]}}]}\n',
+    ]
+    parts, cancelled = GeminiApiDriver._collect_sse_parts(sse_lines, lambda: False)
+    assert not cancelled
+    assert len(parts) == 3
+    assert parts[0] == {"thought": True, "text": "internal plan"}
+    assert parts[1] == {"text": "Hello, world!"}
+    assert parts[2]["functionCall"]["name"] == "desktop_list_windows"
+    assert parts[2]["thoughtSignature"] == "sig123"
+
