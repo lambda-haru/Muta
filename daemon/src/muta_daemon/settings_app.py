@@ -699,6 +699,7 @@ class MutaSettingsWindow(Adw.ApplicationWindow):
             description=self._t("pol.group.dirs.desc"),
         )
         add_dir_btn = Gtk.Button(label=self._t("pol.dirs.add"))
+        add_dir_btn.set_valign(Gtk.Align.CENTER)
         add_dir_btn.add_css_class("suggested-action")
         add_dir_btn.connect("clicked", self._on_add_directory_clicked)
         grp_dirs.set_header_suffix(add_dir_btn)
@@ -833,7 +834,9 @@ class MutaSettingsWindow(Adw.ApplicationWindow):
         pat_entry = Gtk.Entry(placeholder_text=self._t("pol.cmd_rules.pattern"), hexpand=True)
         dec_vals = ["ask", "deny", "allow"]
         dec_dd = Gtk.DropDown.new_from_strings([self._t(f"dec.{d}") for d in dec_vals])
+        dec_dd.set_valign(Gtk.Align.CENTER)
         add_cmd_btn = Gtk.Button(label=self._t("btn.add"))
+        add_cmd_btn.set_valign(Gtk.Align.CENTER)
 
         def _add_cmd(_b: Gtk.Button) -> None:
             pat = pat_entry.get_text().strip()
@@ -1035,6 +1038,7 @@ class MutaSettingsWindow(Adw.ApplicationWindow):
         box.set_margin_end(12)
         entry = Gtk.Entry(placeholder_text=placeholder, hexpand=True)
         add_btn = Gtk.Button(label=self._t("btn.add"))
+        add_btn.set_valign(Gtk.Align.CENTER)
 
         def _add(_b: Gtk.Button) -> None:
             v = entry.get_text().strip()
@@ -1077,7 +1081,9 @@ class MutaSettingsWindow(Adw.ApplicationWindow):
         pat_entry = Gtk.Entry(placeholder_text=self._t("apps.pattern_hint"), hexpand=True)
         dec_vals = ["deny", "ask", "allow"]
         dec_dd = Gtk.DropDown.new_from_strings([self._t(f"dec.{d}") for d in dec_vals])
+        dec_dd.set_valign(Gtk.Align.CENTER)
         add_btn = Gtk.Button(label=self._t("btn.add"))
+        add_btn.set_valign(Gtk.Align.CENTER)
 
         def _add(_b: Gtk.Button) -> None:
             pat = pat_entry.get_text().strip()
