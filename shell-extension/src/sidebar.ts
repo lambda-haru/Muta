@@ -711,6 +711,7 @@ export class MutaSidebar {
     const prevDriver = this._policy?.agent?.driver ?? this._activeDriver;
     this._policy = policy;
     this._compositor.setReadScopeAll(policy.windows.ai_read_scope === 'all_windows');
+    this._compositor.setSharedAutoResumeSec(policy.windows.shared_auto_resume_sec ?? 0);
 
     let geomChanged = false;
     let chromeChanged = false;

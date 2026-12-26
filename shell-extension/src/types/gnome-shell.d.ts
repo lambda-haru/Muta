@@ -108,3 +108,12 @@ declare module 'resource:///org/gnome/shell/ui/windowMenu.js' {
 declare const global: any;
 declare function log(msg: string): void;
 declare function logError(err: any, msg?: string): void;
+
+declare class TextEncoder {
+  encode(input?: string): Uint8Array;
+}
+
+declare class TextDecoder {
+  constructor(label?: string, options?: { fatal?: boolean; ignoreBOM?: boolean });
+  decode(input?: Uint8Array | ArrayBuffer): string;
+}

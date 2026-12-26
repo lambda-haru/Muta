@@ -1024,6 +1024,7 @@ class GeminiApiDriver(AgentDriver):
         "imagen",
         "veo",
         "tts",
+        "transcribe",
         "image",
         "banana",
         "audio",
@@ -1423,8 +1424,8 @@ class GeminiApiDriver(AgentDriver):
                 f"{model_id}:streamGenerateContent?alt=sse"
             )
             raw_t = os.environ.get("MUTA_AGENT_TIMEOUT_SEC", "").strip()
-            read_timeout = int(raw_t) if raw_t.isdigit() and int(raw_t) > 0 else 300
-            read_timeout = max(read_timeout, 120)
+            read_timeout = int(raw_t) if raw_t.isdigit() and int(raw_t) > 0 else 90
+            read_timeout = max(read_timeout, 30)
 
             with self._lock:
                 contents = [*self._history, {"role": "user", "parts": [{"text": text}]}]
@@ -1495,6 +1496,11 @@ class GeminiApiDriver(AgentDriver):
                     for call in fn_calls:
                         fname = call.get("name", "")
                         fargs = call.get("args") or {}
+                        on_message(
+                            "system",
+                            f"Gemini API: running {fname}...",
+                            {"driver": self.name, "model": selected_id, "status": "running"},
+                        )
                         try:
                             res = (
                                 self._tool_executor(fname, fargs)
@@ -1510,6 +1516,11 @@ class GeminiApiDriver(AgentDriver):
                             }
                         })
                     contents.append({"role": "user", "parts": fn_responses})
+                    on_message(
+                        "system",
+                        f"Gemini API ({selected_id}) thinking...",
+                        {"driver": self.name, "model": selected_id, "status": "running"},
+                    )
 
                 on_message(
                     "system",
@@ -1523,6 +1534,18 @@ class GeminiApiDriver(AgentDriver):
                     f"[gemini-api HTTP {exc.code}] {err_body}",
                     {"driver": self.name, "status": "error"},
                 )
+            except TimeoutError:
+                with self._lock:
+                    was_cancelled = self._cancelled
+                if was_cancelled:
+                    on_message("system", "Generation stopped.", {"driver": self.name, "status": "stopped"})
+                else:
+                    on_message(
+                        "system",
+                        f"[gemini-api timeout] `{model_id}` did not respond within {read_timeout}s "
+                        "(API server may be overloaded; try another model or retry).",
+                        {"driver": self.name, "status": "error"},
+                    )
             except Exception as exc:
                 with self._lock:
                     was_cancelled = self._cancelled

@@ -2,8 +2,36 @@ import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import Meta from 'gi://Meta';
 import Mtk from 'gi://Mtk';
+import St from 'gi://St';
 
 import type { AiOwner, ApprovalRequest, WindowInfo } from './types.js';
+
+const XKB_KEY_Control_L = 0xffe3;
+const XKB_KEY_Shift_L = 0xffe1;
+const XKB_KEY_v = 0x0076;
+
+const TERMINAL_APP_TOKENS = [
+  'ptyxis',
+  'gnome-terminal',
+  'org.gnome.terminal',
+  'org.gnome.console',
+  'kgx',
+  'ghostty',
+  'alacritty',
+  'kitty',
+  'wezterm',
+  'konsole',
+  'xfce4-terminal',
+  'tilix',
+  'terminator',
+  'foot',
+  'urxvt',
+  'rxvt',
+  'xterm',
+  'sakura',
+  'guake',
+  'yakuake',
+];
 
 export const COMPOSITOR_BUS_NAME = 'org.muta.AiDesktop.Compositor';
 export const COMPOSITOR_OBJ_PATH = '/org/muta/AiDesktop/Compositor';
@@ -133,7 +161,10 @@ export class CompositorDbusService {
   private _trackedWindows = new Map<number, TrackedSignal[]>();
   private _xwaylandOwner: AiOwner = 'OWNER_USER';
   private _readScopeAll = false;
+  private _sharedAutoResumeSec = 0;
+  private _autoResumeTimers = new Map<number, number>();
   private _clipboard = new Map<string, Uint8Array>();
+  private _pasteQueue: Promise<void> = Promise.resolve();
   private _callbacks: CompositorCallbacks;
   private _globalSignals: TrackedSignal[] = [];
   private _refreshTimeoutId = 0;
@@ -168,6 +199,7 @@ export class CompositorDbusService {
     const onChange = () => this._scheduleWindowsChanged();
     const onClose = () => {
       this._closingIds.add(id);
+      this._cancelAutoResume(id);
       this._untrackWindow(id);
       this._localState.delete(id);
       this._scheduleWindowsChanged();
@@ -264,6 +296,7 @@ export class CompositorDbusService {
         if (win) {
           const id = this._windowId(win);
           this._closingIds.add(id);
+          this._cancelAutoResume(id);
           this._untrackWindow(id);
           this._localState.delete(id);
         }
@@ -282,7 +315,8 @@ export class CompositorDbusService {
       this._globalSignals.push({
         obj: mgr,
         id: mgr.connect('user-intervened', (_m: any, windowId: number) => {
-          this.emitUserIntervened(windowId);
+          this._scheduleAutoResume(Number(windowId));
+          this.emitUserIntervened(Number(windowId));
           this._scheduleWindowsChanged();
         }),
       });
@@ -296,6 +330,7 @@ export class CompositorDbusService {
   }
 
   disable(): void {
+    this._cancelAllAutoResume();
     if (this._refreshTimeoutId) {
       GLib.source_remove(this._refreshTimeoutId);
       this._refreshTimeoutId = 0;
@@ -424,6 +459,13 @@ export class CompositorDbusService {
     if (current && this.isProtectedApp(current.appId) && owner !== 'OWNER_USER') {
       return;
     }
+    if (current?.isXwayland) {
+      for (const w of this.getManagedWindows()) {
+        if (w.isXwayland) this._cancelAutoResume(w.id);
+      }
+    } else {
+      this._cancelAutoResume(windowId);
+    }
     const mgr = this._getAiSeatManager();
     if (mgr) {
       const enumVal = owner === 'OWNER_AI' ? 1 : owner === 'OWNER_SHARED' ? 2 : 0;
@@ -491,7 +533,55 @@ export class CompositorDbusService {
     this._callbacks.onWindowsChanged();
   }
 
+  setSharedAutoResumeSec(sec: number): void {
+    const next = Math.max(0, Math.floor(Number(sec) || 0));
+    const prev = this._sharedAutoResumeSec;
+    this._sharedAutoResumeSec = next;
+    if (next <= 0) {
+      this._cancelAllAutoResume();
+      return;
+    }
+    if (next !== prev) {
+      for (const w of this.getManagedWindows()) {
+        if (w.owner === 'OWNER_SHARED' && w.paused) {
+          this._scheduleAutoResume(w.id);
+        }
+      }
+    }
+  }
+
+  private _cancelAutoResume(windowId: number): void {
+    const tid = this._autoResumeTimers.get(windowId);
+    if (tid) {
+      GLib.source_remove(tid);
+      this._autoResumeTimers.delete(windowId);
+    }
+  }
+
+  private _cancelAllAutoResume(): void {
+    for (const tid of this._autoResumeTimers.values()) {
+      GLib.source_remove(tid);
+    }
+    this._autoResumeTimers.clear();
+  }
+
+  private _scheduleAutoResume(windowId: number): void {
+    this._cancelAutoResume(windowId);
+    if (this._sharedAutoResumeSec <= 0 || !windowId) return;
+    const delaySec = this._sharedAutoResumeSec;
+    const tid = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, delaySec, () => {
+      this._autoResumeTimers.delete(windowId);
+      const target = this.getManagedWindows().find((w) => w.id === windowId);
+      if (target && target.owner === 'OWNER_SHARED' && target.paused) {
+        this.resumeSharedWindow(windowId);
+      }
+      return GLib.SOURCE_REMOVE;
+    });
+    this._autoResumeTimers.set(windowId, tid);
+  }
+
   resumeSharedWindow(windowId: number): void {
+    this._cancelAutoResume(windowId);
     const mgr = this._getAiSeatManager();
     if (mgr) {
       mgr.resume_shared_window(windowId);
@@ -647,30 +737,275 @@ export class CompositorDbusService {
     this._getAiSeatManager()?.inject_key_event(windowId, keyval, pressed);
   }
 
-  CommitText(windowId: number, text: string): void {
-    this._requireAiWritable(windowId);
-    this._getAiSeatManager()?.commit_text(windowId, text);
+  private _isTerminalApp(appId: string): boolean {
+    const low = (appId || '').trim().toLowerCase();
+    if (!low) return false;
+    return TERMINAL_APP_TOKENS.some((tok) => low.includes(tok));
   }
 
-  GetClipboard(mime: string): Uint8Array {
+  private _isTextMime(mime: string): boolean {
+    const low = (mime || '').trim().toLowerCase();
+    return (
+      low === '' ||
+      low.startsWith('text/') ||
+      low === 'utf8_string' ||
+      low === 'string' ||
+      low === 'compound_text'
+    );
+  }
+
+  private _sleepMs(ms: number): Promise<void> {
+    return new Promise((resolve) => {
+      GLib.timeout_add(GLib.PRIORITY_DEFAULT, Math.max(1, ms), () => {
+        resolve();
+        return GLib.SOURCE_REMOVE;
+      });
+    });
+  }
+
+  private _clipboardGetText(timeoutMs = 500): Promise<string | null> {
+    return new Promise((resolve) => {
+      let settled = false;
+      const done = (val: string | null) => {
+        if (settled) return;
+        settled = true;
+        if (tid) {
+          GLib.source_remove(tid);
+          tid = 0;
+        }
+        resolve(val);
+      };
+      let tid = GLib.timeout_add(GLib.PRIORITY_DEFAULT, timeoutMs, () => {
+        tid = 0;
+        done(null);
+        return GLib.SOURCE_REMOVE;
+      });
+      try {
+        St.Clipboard.get_default().get_text(St.ClipboardType.CLIPBOARD, (_cb: any, text: string | null) => {
+          done(text ?? null);
+        });
+      } catch {
+        done(null);
+      }
+    });
+  }
+
+  private _clipboardGetContent(mime: string, timeoutMs = 500): Promise<Uint8Array | null> {
+    return new Promise((resolve) => {
+      let settled = false;
+      const done = (val: Uint8Array | null) => {
+        if (settled) return;
+        settled = true;
+        if (tid) {
+          GLib.source_remove(tid);
+          tid = 0;
+        }
+        resolve(val);
+      };
+      let tid = GLib.timeout_add(GLib.PRIORITY_DEFAULT, timeoutMs, () => {
+        tid = 0;
+        done(null);
+        return GLib.SOURCE_REMOVE;
+      });
+      try {
+        St.Clipboard.get_default().get_content(
+          St.ClipboardType.CLIPBOARD,
+          mime,
+          (_cb: any, bytes: any) => {
+            if (!bytes) {
+              done(null);
+              return;
+            }
+            const data = typeof bytes.get_data === 'function' ? bytes.get_data() : bytes;
+            done(data ? new Uint8Array(data) : null);
+          }
+        );
+      } catch {
+        done(null);
+      }
+    });
+  }
+
+  private async _commitTextViaClipboardPaste(
+    windowId: number,
+    target: WindowInfo,
+    text: string
+  ): Promise<void> {
     const mgr = this._getAiSeatManager();
-    if (mgr && typeof mgr.get_clipboard === 'function') {
-      const bytes = mgr.get_clipboard(mime);
-      return bytes ? bytes.get_data() : new Uint8Array();
+    if (!mgr) {
+      throw new Error('ERR_BACKEND_UNAVAILABLE: Mutter AI seat manager unavailable');
     }
-    return this._clipboard.get(mime) ?? new Uint8Array();
+
+    const cb = St.Clipboard.get_default();
+    let prevText: string | null = null;
+    let prevMime: string | null = null;
+    let prevBytes: Uint8Array | null = null;
+
+    try {
+      const mimes: string[] = cb.get_mimetypes?.(St.ClipboardType.CLIPBOARD) ?? [];
+      if (mimes.some((m) => this._isTextMime(m))) {
+        prevText = await this._clipboardGetText();
+      } else if (mimes.length > 0) {
+        prevMime = mimes[0];
+        prevBytes = await this._clipboardGetContent(prevMime);
+      }
+    } catch {
+      // Best-effort snapshot
+    }
+
+    try {
+      cb.set_text(St.ClipboardType.CLIPBOARD, text);
+      mgr.sync_clipboard_to_window?.(windowId);
+      await this._sleepMs(30);
+
+      // Re-verify writable right before injecting paste keys (human may have intervened)
+      this._requireAiWritable(windowId);
+
+      const useShift = this._isTerminalApp(target.appId);
+      mgr.inject_key_event(windowId, XKB_KEY_Control_L, true);
+      if (useShift) {
+        mgr.inject_key_event(windowId, XKB_KEY_Shift_L, true);
+      }
+      mgr.inject_key_event(windowId, XKB_KEY_v, true);
+      mgr.inject_key_event(windowId, XKB_KEY_v, false);
+      if (useShift) {
+        mgr.inject_key_event(windowId, XKB_KEY_Shift_L, false);
+      }
+      mgr.inject_key_event(windowId, XKB_KEY_Control_L, false);
+
+      // Give target app time to complete selection transfer before restoring human clipboard
+      await this._sleepMs(180);
+    } finally {
+      try {
+        const cur = await this._clipboardGetText(250);
+        if (cur === text) {
+          if (prevText !== null) {
+            cb.set_text(St.ClipboardType.CLIPBOARD, prevText);
+          } else if (prevMime && prevBytes && prevBytes.length > 0) {
+            cb.set_content(St.ClipboardType.CLIPBOARD, prevMime, new GLib.Bytes(prevBytes));
+          } else {
+            cb.set_text(St.ClipboardType.CLIPBOARD, '');
+          }
+        }
+      } catch {
+        // Ignore restore errors
+      }
+    }
+  }
+
+  private _returnDbusError(invocation: any, err: any): void {
+    const msg = String(err?.message ?? err);
+    const errName = msg.includes('ERR_PAUSED_BY_USER')
+      ? 'org.muta.AiDesktop.Error.ERR_PAUSED_BY_USER'
+      : msg.includes('ERR_SEAT_GRABBED')
+        ? 'org.muta.AiDesktop.Error.ERR_SEAT_GRABBED'
+        : msg.includes('ERR_NOT_FOUND') || msg.includes('not found')
+          ? 'org.muta.AiDesktop.Error.ERR_NOT_FOUND'
+          : msg.includes('ERR_PERMISSION_DENIED')
+            ? 'org.muta.AiDesktop.Error.ERR_PERMISSION_DENIED'
+            : 'org.muta.AiDesktop.Error.ERR_FAILED';
+    invocation.return_dbus_error(errName, msg);
+  }
+
+  CommitTextAsync(params: [number, string], invocation: any): void {
+    const [rawWindowId, text] = params;
+    const windowId = Number(rawWindowId);
+    let target: WindowInfo;
+    try {
+      target = this._requireAiWritable(windowId);
+    } catch (err) {
+      this._returnDbusError(invocation, err);
+      return;
+    }
+
+    if (!text) {
+      invocation.return_value(null);
+      return;
+    }
+
+    const mgr = this._getAiSeatManager();
+    if (!mgr) {
+      invocation.return_value(null);
+      return;
+    }
+
+    try {
+      mgr.commit_text(windowId, text);
+      invocation.return_value(null);
+      return;
+    } catch (err: any) {
+      const msg = String(err?.message ?? err);
+      const isFallbackNeeded =
+        msg.includes('ERR_UNSUPPORTED_TEXT_FALLBACK') ||
+        msg.includes('text-input-v3');
+      if (!isFallbackNeeded) {
+        this._returnDbusError(invocation, err);
+        return;
+      }
+    }
+
+    // Fallback for non-ASCII text on apps without zwp_text_input_v3
+    // (e.g. VS Code / Electron / XWayland / terminals): serialized atomic paste
+    // with automatic save & restore of the user's clipboard.
+    const run = this._pasteQueue.then(() =>
+      this._commitTextViaClipboardPaste(windowId, target, text)
+    );
+    this._pasteQueue = run.catch(() => {});
+    run
+      .then(() => invocation.return_value(null))
+      .catch((err) => this._returnDbusError(invocation, err));
+  }
+
+  GetClipboardAsync(params: [string], invocation: any): void {
+    const [mime] = params;
+    const run = async (): Promise<Uint8Array> => {
+      if (this._isTextMime(mime)) {
+        const txt = await this._clipboardGetText();
+        if (txt !== null) {
+          return new TextEncoder().encode(txt);
+        }
+      } else {
+        const raw = await this._clipboardGetContent(mime);
+        if (raw && raw.length > 0) {
+          return raw;
+        }
+      }
+      const mgr = this._getAiSeatManager();
+      if (mgr && typeof mgr.get_clipboard === 'function') {
+        const bytes = mgr.get_clipboard(mime);
+        return bytes ? new Uint8Array(bytes.get_data()) : new Uint8Array();
+      }
+      return this._clipboard.get(mime) ?? new Uint8Array();
+    };
+    run()
+      .then((data) => invocation.return_value(new GLib.Variant('(ay)', [data])))
+      .catch((err) => this._returnDbusError(invocation, err));
   }
 
   SetClipboard(mime: string, data: Uint8Array): void {
+    const arr = data instanceof Uint8Array ? data : new Uint8Array(data);
     const mgr = this._getAiSeatManager();
     if (mgr && typeof mgr.set_clipboard === 'function') {
-      mgr.set_clipboard(mime, new GLib.Bytes(data));
-      return;
+      mgr.set_clipboard(mime, new GLib.Bytes(arr));
+    } else {
+      this._clipboard.set(mime, arr);
     }
-    this._clipboard.set(mime, data);
+    try {
+      const cb = St.Clipboard.get_default();
+      if (this._isTextMime(mime)) {
+        const text = new TextDecoder('utf-8').decode(arr);
+        cb.set_text(St.ClipboardType.CLIPBOARD, text);
+      } else {
+        cb.set_content(St.ClipboardType.CLIPBOARD, mime, new GLib.Bytes(arr));
+      }
+      mgr?.sync_clipboard_to_window?.(0);
+    } catch (err) {
+      logError(err as any, 'Muta: St.Clipboard sync failed');
+    }
   }
 
   EmergencyResetSeat(): void {
+    this._cancelAllAutoResume();
     this._getAiSeatManager()?.emergency_reset_seat();
     // Pause all OWNER_SHARED windows locally as well
     for (const w of this.getManagedWindows()) {

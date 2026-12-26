@@ -131,6 +131,10 @@ GBytes * meta_ai_seat_manager_get_clipboard (MetaAiSeatManager *manager,
                                              const char        *mime);
 
 META_EXPORT
+gboolean meta_ai_seat_manager_sync_clipboard_to_window (MetaAiSeatManager *manager,
+                                                        uint64_t           window_id);
+
+META_EXPORT
 int meta_ai_seat_manager_capture_window_memfd (MetaAiSeatManager  *manager,
                                                uint64_t            window_id,
                                                MtkRectangle       *crop,

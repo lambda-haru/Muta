@@ -40,6 +40,8 @@ struct _MetaAiSeatManager
   MetaWindow *ai_focus_window;
   double last_abs_x;
   double last_abs_y;
+  int64_t last_intervened_us;
+  uint64_t last_intervened_window_id;
   GHashTable *clipboard; /* char *mime -> GBytes * */
 };
 
@@ -814,16 +816,16 @@ meta_ai_seat_manager_commit_text (MetaAiSeatManager  *manager,
       g_clear_error (&local_err);
     }
 
-  /* 3. Client does not bind/enable zwp_text_input_v3 (e.g. terminal/non-IM widget):
-   * fall back to seat1 keyval injection for printable characters (safe because
-   * sensitive/password check above already ran).
+  /* 3. Client does not bind/enable zwp_text_input_v3 (e.g. XWayland/Electron/terminal):
+   * fall back to seat1 keyval injection ONLY when every character maps to an XKB keycode
+   * (safe because sensitive/password check above already ran).
    */
   if (manager->ai_seat &&
       meta_ai_wayland_seat_type_utf8_fallback (manager->ai_seat, surface, utf8_text))
     return TRUE;
 
   g_set_error (error, META_AI_SEAT_ERROR, META_AI_SEAT_ERROR_UNSUPPORTED,
-               "Client does not support text-input-v3 or key fallback");
+               "ERR_UNSUPPORTED_TEXT_FALLBACK: client does not support text-input-v3 for non-ASCII characters");
   return FALSE;
 }
 
@@ -870,6 +872,41 @@ meta_ai_seat_manager_get_clipboard (MetaAiSeatManager *manager,
 
   bytes = g_hash_table_lookup (manager->clipboard, mime);
   return bytes ? g_bytes_ref (bytes) : NULL;
+}
+
+/**
+ * meta_ai_seat_manager_sync_clipboard_to_window:
+ * @manager: a #MetaAiSeatManager
+ * @window_id: target window ID (0 to use current AI focus window)
+ *
+ * Delivers a fresh Wayland clipboard offer to the target window's client
+ * without altering seat0's keyboard or data-device focus.
+ *
+ * Returns: %TRUE if an offer was synced.
+ */
+gboolean
+meta_ai_seat_manager_sync_clipboard_to_window (MetaAiSeatManager *manager,
+                                               uint64_t           window_id)
+{
+  MetaWindow *window;
+  MetaWaylandSurface *surface;
+
+  g_return_val_if_fail (META_IS_AI_SEAT_MANAGER (manager), FALSE);
+
+  if (window_id != 0)
+    window = find_window_by_id (manager, window_id);
+  else
+    window = manager->ai_focus_window;
+
+  if (!window || meta_window_get_ai_owner (window) == META_AI_OWNER_USER)
+    return FALSE;
+
+  ensure_ai_wayland_seat (manager);
+  surface = meta_window_get_wayland_surface (window);
+  if (!surface || !manager->ai_seat)
+    return FALSE;
+
+  return meta_ai_wayland_seat_sync_clipboard_offer (manager->ai_seat, surface);
 }
 
 /**
@@ -1242,26 +1279,44 @@ meta_ai_seat_manager_filter_user_event (MetaAiSeatManager  *manager,
   if (owner == META_AI_OWNER_SHARED &&
       meta_window_get_ai_shared_mode (window) == META_AI_SHARED_MODE_MEDIATED)
     {
-      /* Preempt AI immediately on human input into OWNER_SHARED (MEDIATED) */
+      /* Preempt AI immediately on human input into OWNER_SHARED (MEDIATED),
+       * and keep resetting Layer 2's inactivity auto-resume timer while the
+       * user continues typing or clicking in the paused shared window.
+       */
       switch (ev_type)
         {
         case CLUTTER_BUTTON_PRESS:
         case CLUTTER_KEY_PRESS:
         case CLUTTER_SCROLL:
         case CLUTTER_TOUCH_BEGIN:
-          if (!meta_window_is_ai_paused_by_user (window))
-            {
-              dismiss_ai_popups_for_window (manager, window);
-              if (manager->ai_seat)
-                meta_ai_wayland_seat_release_all (manager->ai_seat);
-              meta_window_set_ai_state_internal (window,
-                                                 META_AI_OWNER_SHARED,
-                                                 meta_window_get_ai_readable (window),
-                                                 TRUE,
-                                                 META_AI_SHARED_MODE_MEDIATED);
-              g_signal_emit (manager, signals[SIGNAL_USER_INTERVENED], 0,
-                             meta_window_get_id (window));
-            }
+        case CLUTTER_IM_COMMIT:
+        case CLUTTER_IM_PREEDIT:
+          {
+            int64_t now = g_get_monotonic_time ();
+            uint64_t wid = meta_window_get_id (window);
+
+            if (!meta_window_is_ai_paused_by_user (window))
+              {
+                dismiss_ai_popups_for_window (manager, window);
+                if (manager->ai_seat)
+                  meta_ai_wayland_seat_release_all (manager->ai_seat);
+                meta_window_set_ai_state_internal (window,
+                                                   META_AI_OWNER_SHARED,
+                                                   meta_window_get_ai_readable (window),
+                                                   TRUE,
+                                                   META_AI_SHARED_MODE_MEDIATED);
+                manager->last_intervened_us = now;
+                manager->last_intervened_window_id = wid;
+                g_signal_emit (manager, signals[SIGNAL_USER_INTERVENED], 0, wid);
+              }
+            else if (wid != manager->last_intervened_window_id ||
+                     now - manager->last_intervened_us >= 250000)
+              {
+                manager->last_intervened_us = now;
+                manager->last_intervened_window_id = wid;
+                g_signal_emit (manager, signals[SIGNAL_USER_INTERVENED], 0, wid);
+              }
+          }
           break;
         default:
           break;

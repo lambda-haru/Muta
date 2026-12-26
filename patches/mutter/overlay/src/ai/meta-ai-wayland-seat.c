@@ -336,11 +336,13 @@ ensure_keyboard_focus (MetaAiWaylandSeat  *ai_seat,
         meta_wayland_keyboard_ai_send_enter (kb, surface, serial);
       if (ai_seat->base.text_input)
         meta_wayland_text_input_set_focus (ai_seat->base.text_input, surface);
+      meta_wayland_data_device_set_focus (&ai_seat->base.data_device, surface);
     }
   else
     {
       if (ai_seat->base.text_input)
         meta_wayland_text_input_set_focus (ai_seat->base.text_input, NULL);
+      meta_wayland_data_device_set_focus (&ai_seat->base.data_device, NULL);
     }
 }
 
@@ -635,6 +637,35 @@ meta_ai_wayland_seat_type_utf8_fallback (MetaAiWaylandSeat  *ai_seat,
   if (!ai_seat || !surface || !surface->resource || !ai_seat->base.keyboard || !utf8_text)
     return FALSE;
 
+  if (utf8_text[0] == '\0')
+    return TRUE;
+
+  /* Pre-validate that EVERY character can be typed via XKB keycodes before
+   * sending any keys; otherwise reject cleanly so callers can fall back to
+   * clipboard-based paste without dropping non-ASCII characters (e.g. Japanese).
+   */
+  for (const char *p = utf8_text; *p; p = g_utf8_next_char (p))
+    {
+      gunichar ch = g_utf8_get_char (p);
+      uint32_t keyval;
+      uint32_t keycode = 0;
+      gboolean needs_shift = FALSE;
+
+      if (ch == '\n' || ch == '\r')
+        keyval = XKB_KEY_Return;
+      else if (ch == '\t')
+        keyval = XKB_KEY_Tab;
+      else
+        keyval = (uint32_t) xkb_utf32_to_keysym ((uint32_t) ch);
+
+      if (keyval == XKB_KEY_NoSymbol)
+        return FALSE;
+
+      if (!meta_wayland_keyboard_find_keycode_for_keyval (ai_seat->base.keyboard,
+                                                          keyval, &keycode, &needs_shift))
+        return FALSE;
+    }
+
   have_shift = meta_wayland_keyboard_find_keycode_for_keyval (ai_seat->base.keyboard,
                                                               XKB_KEY_Shift_L,
                                                               &shift_kc, NULL);
@@ -653,12 +684,9 @@ meta_ai_wayland_seat_type_utf8_fallback (MetaAiWaylandSeat  *ai_seat,
       else
         keyval = (uint32_t) xkb_utf32_to_keysym ((uint32_t) ch);
 
-      if (keyval == XKB_KEY_NoSymbol)
-        continue;
-
       if (!meta_wayland_keyboard_find_keycode_for_keyval (ai_seat->base.keyboard,
                                                           keyval, &keycode, &needs_shift))
-        continue;
+        return FALSE;
 
       if (needs_shift && have_shift)
         send_evdev_keycode (ai_seat, surface, shift_kc, TRUE);
@@ -680,6 +708,33 @@ MetaWaylandTextInput *
 meta_ai_wayland_seat_get_text_input (MetaAiWaylandSeat *ai_seat)
 {
   return ai_seat ? ai_seat->base.text_input : NULL;
+}
+
+gboolean
+meta_ai_wayland_seat_sync_clipboard_offer (MetaAiWaylandSeat  *ai_seat,
+                                           MetaWaylandSurface *surface)
+{
+  struct wl_client *client;
+
+  if (!ai_seat || !surface || !surface->resource || !ai_seat->compositor)
+    return FALSE;
+
+  client = wl_resource_get_client (surface->resource);
+  if (!client)
+    return FALSE;
+
+  /* Deliver clipboard offer to seat1 data_device if client bound it,
+   * and also to seat0 data_device for single-seat Wayland clients without
+   * altering seat0's focus_client.
+   */
+  meta_wayland_data_device_ai_send_selection (&ai_seat->base.data_device, client);
+  if (ai_seat->compositor->seat)
+    meta_wayland_data_device_ai_send_selection (&ai_seat->compositor->seat->data_device, client);
+
+  if (ai_seat->compositor->wayland_display)
+    wl_display_flush_clients (ai_seat->compositor->wayland_display);
+
+  return TRUE;
 }
 
 void
