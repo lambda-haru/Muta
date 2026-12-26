@@ -15,14 +15,14 @@
 ## 主な特徴
 
 - **デュアルシートによる真の並行操作（`seat0` + `seat1`）**
-  - Mutter 50.1 への独自拡張により仮想 AI シート（`seat1`）を実装。人間がテキストエディタやブラウザで入力・操作している裏側で、フォーカスや日本語 IME（`IBus`）を奪わずに AI が担当ウィンドウへポインタ・キーボード・UTF-8 テキスト入力を行えます。
+  - Mutter 50.1 への独自拡張により仮想 AI シート（`seat1`）を実装。人間がテキストエディタやブラウザで入力・操作している裏側で、フォーカスや日本語 IME（Wayland `IBus` / `zwp_text_input_v3` および X11/XWayland `fcitx5` / XIM）を奪わずに AI が担当ウィンドウへポインタ・キーボード・クリップボード・UTF-8 テキスト入力を行えます。VS Code / Electron / XWayland / 端末など `zwp_text_input_v3` 非対応アプリへの日本語入力も、人間のクリップボードを自動退避・復元しながら確実に注入できます。
 - **ウィンドウ単位の所有権管理と安全制御**
-  - 各ウィンドウを **`User`**（コンポジタ C 層で AI 入力を完全遮断）、**`AI`**（AI 専用操作。人間による移動・最小化のみ許可しリサイズ・最大化・タイル化を禁止）、**`Shared`**（人間が操作すると自動で AI を一時停止する共同モード）に切り替え可能。
+  - 各ウィンドウを **`User`**（コンポジタ C 層で AI 入力を完全遮断。閲覧のみ許可する **`Read`** は 3px 緑枠で表示）、**`AI`**（3px 水色枠。AI 専用操作で `seat0` のキーボード／IME／ホバーを完全遮断し、クリック時は最前面表示・移動・最小化・安全な WM メニューのみ実行。リサイズ・最大化・タイル化は禁止）、**`Shared`**（3px 黄色枠。人間操作で自動一時停止し、設定秒数の無操作で自動復帰可能な共同モード）に切り替え可能。
   - **サイドバー**だけでなく、任意ウィンドウの **タイトルバー右クリックメニュー（`Muta AI ▸`）** から直接譲渡・共有・読み取り許可が行えます。
   - **`Super+Shift+Escape`** またはサイドバーの **`KILL`** ボタンで AI 入力を即座に全停止できます。
 - **Bubblewrap（`bwrap`）隔離コンソールと高権限アプリの隔離譲渡**
   - 標準でホストの `$HOME` を一切見せず、明示的に許可したディレクトリのみ（`rw` / `ro` / `deny`）をマウントする隔離 PTY コンソール（`console_exec` / `console_interactive` / `muta-attach`）を内蔵。
-  - Nautilus や端末エミュレータを AI へ渡す際は、現在開いているディレクトリを自動検出し、**そのフォルダだけに閉じた `bwrap` 隔離ウィンドウ（RW / RO）** として起動できます。隔離対象フォルダは自動的に `console_exec` にも同権限で同期され、`$HOME` 許可時の機密ディレクトリ（`.ssh` / `.gnupg` / `.aws` 等）自動マスクや、返還時の実行中プロセス検知も備えています。
+  - Nautilus や端末エミュレータ（Ptyxis 等）を AI へ渡す際は、現在開いているディレクトリを自動検出（`org.freedesktop.FileManager1` D-Bus / `/proc` / AT-SPI2）し、**そのフォルダだけに閉じた `bwrap` 隔離ウィンドウ（RW / RO）** でシームレスに置き換えます。元のウィンドウはコンポジタ層で完全に非表示化（`inhibit_mapped` + `hide_from_window_list`、Dock 上も 1 ウィンドウのまま）され、画面ロック・サスペンド復帰後も維持されるほか、隔離対象フォルダは `console_exec` へ自動同期され、`$HOME` 許可時の機密ディレクトリ（`.ssh` / `.gnupg` / `.aws` 等）自動マスクや返還時の実行中プロセス検知も備えています。
 - **ネイティブ GNOME Shell サイドバー & GTK4/libadwaita 設定画面**
   - 画面右端への**カーソル押し込み（`Meta.Barrier` + `PressureBarrier`）**、またはトップバーの `Muta` ボタンで開閉するオーバーレイ／プッシュ両対応サイドバー。
   - 3 タブ構成（ライブプレビュー付き **Windows** / **Console** / Markdown・履歴・IME 対応複数行入力・モデル＋思考レベル分離選択付き **Chat**）。日本語／英語の即時切替、フォントサイズ・サイドバー幅のリアルタイム変更に対応。
@@ -84,7 +84,8 @@ Muta/
 ├── CHANGELOG.md           # 変更履歴
 ├── LICENSE                # GNU General Public License v2.0 or later
 ├── docs/
-│   └── AIWindowManager.md # 詳細設計仕様書
+│   ├── AIWindowManager.md # 詳細設計仕様書
+│   └── VERSIONING.md      # バージョニング・リリース方針
 ├── mutter/                # Layer 1: アップストリーム GNOME mutter (tag 50.1) git submodule
 ├── patches/mutter/        # Layer 1: Muta C オーバーレイ (src/ai/) ＋最小フックパッチ
 ├── shell-extension/       # Layer 2: GNOME Shell 50 拡張機能 (TypeScript → ESM GJS)
@@ -214,10 +215,10 @@ sudo ./scripts/install-session.sh --system
 
 | ドライバ | 説明 |
 |---|---|
-| `agy` | Google Antigravity CLI（`PATH` または `~/.local/bin/agy`） |
-| `gemini-api` | Gemini API 直接接続（API キーは `~/.config/muta/gemini_api_key` に権限 `0600` で保存） |
-| `codex` | OpenAI Codex CLI |
-| `claude` | Anthropic Claude Code CLI |
+| `agy` | Google Antigravity CLI（`PATH` または `~/.local/bin/agy`）。モデル一覧・思考レベルを動的取得 |
+| `gemini-api` | Gemini REST API 直接接続（SSE ストリーミング・チャット対応モデル動的取得・世代別思考量制御対応。API キーは `~/.config/muta/gemini_api_key` に権限 `0600` で保存） |
+| `codex` | OpenAI Codex CLI（カタログ／`/v1/models` 動的取得・推論強度設定対応） |
+| `claude` | Anthropic Claude Code CLI（`/v1/models` 動的取得・`--effort` 思考量設定対応） |
 | `mock` | オフライン UI 確認用のモックドライバ |
 
 外部の MCP 対応クライアントから Layer 4 MCP サーバーへ直接接続する場合は、`.venv/bin/muta-mcp` を指定してください（[.agents/mcp_config.json](.agents/mcp_config.json) 参照）：
@@ -275,7 +276,7 @@ Muta は [Semantic Versioning](https://semver.org/) を採用しています。�
 .venv/bin/muta-mcp --version
 
 # 全マニフェストのバージョン一括更新（--tag を付けると annotated tag vX.Y.Z も作成）
-./scripts/bump-version.sh 0.2.0 --tag
+./scripts/bump-version.sh 0.2.3 --tag
 ```
 
 ---

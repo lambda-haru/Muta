@@ -15,14 +15,14 @@
 ## Key Features
 
 - **True Dual-Seat Parallel Operation (`seat0` + `seat1`)**
-  - Custom Mutter 50.1 patches introduce a virtual AI seat (`seat1`) that injects pointer, keyboard, and UTF-8 text events directly into AI-owned windows while you continue typing and clicking in your own windows (`seat0`)—including Japanese IME (`IBus`) isolation.
+  - Custom Mutter 50.1 patches introduce a virtual AI seat (`seat1`) that injects pointer, keyboard, clipboard, and UTF-8 text events directly into AI-owned windows while you continue typing and clicking in your own windows (`seat0`)—with full IME isolation across both Wayland (`IBus` / `zwp_text_input_v3`) and X11/XWayland (`fcitx5` / XIM), plus automatic non-ASCII (e.g., Japanese) paste fallback with clipboard snapshot & restore for apps without `zwp_text_input_v3` (VS Code, Electron, XWayland, terminals).
 - **Explicit Per-Window Ownership & Safety**
-  - Assign any window to **`User`** (AI input blocked at compositor C-level), **`AI`** (AI controls window, human drag/minimize allowed while resize/maximize/tile are locked), or **`Shared`** (collaborative mode with automatic AI pause on human intervention).
+  - Assign any window to **`User`** (AI input blocked at compositor C-level; optional **`Read`** flag with a 3px green border for view-only access), **`AI`** (3px blue border; AI controls window while `seat0` keyboard/IME/hover focus stays off it—clicking only raises, moves, minimizes, or opens the safe WM menu, with resize/maximize/tile locked), or **`Shared`** (3px amber border; collaborative mode with automatic AI pause on human intervention and configurable inactivity auto-resume).
   - Manage ownership from the **sidebar** or directly from any window's **titlebar right-click menu (`Muta AI ▸`)**.
   - Instant emergency stop via **`Super+Shift+Escape`** or the red **`KILL`** button.
 - **Bubblewrap (`bwrap`) Isolated Console & Sandboxed App Handover**
   - Built-in isolated PTY console (`console_exec` / `console_interactive` / `muta-attach`) with zero host `$HOME` exposure by default—only explicitly allowed folders are mounted (`rw` / `ro` / `deny`).
-  - Handing over high-privilege apps (Nautilus or terminal emulators) can automatically detect the current directory and launch a **directory-scoped `bwrap` sandbox** (RW or RO) that mirrors cleanly into `console_exec`, masks sensitive `$HOME` credential directories (`.ssh`, `.gnupg`, `.aws`, etc.), and checks for running foreground commands on reclaim.
+  - Handing over high-privilege apps (Nautilus or terminal emulators such as Ptyxis) automatically detects the current directory (via `org.freedesktop.FileManager1` D-Bus / `/proc` / AT-SPI2) and seamlessly replaces the window with a **directory-scoped `bwrap` sandbox** (RW or RO): the original window is completely hidden at the compositor level (`inhibit_mapped` + `hide_from_window_list`, keeping Dock at a single window), survives screen lock/suspend, mirrors cleanly into `console_exec`, masks sensitive `$HOME` credential directories (`.ssh`, `.gnupg`, `.aws`, etc.), and checks for running foreground commands on reclaim.
 - **Native GNOME Shell Sidebar & Standalone GTK4/libadwaita Settings**
   - Right-edge overlay/push sidebar revealed via **cursor push pressure (`Meta.Barrier` + `PressureBarrier`)** or the top-bar `Muta` indicator.
   - Three tabs (**Windows** with live previews, **Console**, **Chat** with Markdown, thread history, IME-safe multi-line composer, and separated model + thinking-level selectors) with live English/Japanese UI switching, font scaling, and width adjustment.
@@ -84,7 +84,8 @@ Muta/
 ├── CHANGELOG.md           # Release history
 ├── LICENSE                # GNU General Public License v2.0 or later
 ├── docs/
-│   └── AIWindowManager.md # Detailed architecture & design specification (Japanese)
+│   ├── AIWindowManager.md # Detailed architecture & design specification (Japanese)
+│   └── VERSIONING.md      # SemVer & release policy
 ├── mutter/                # Layer 1: Upstream GNOME mutter (tag 50.1) git submodule
 ├── patches/mutter/        # Layer 1: Muta C overlay (src/ai/) + minimal hook patch
 ├── shell-extension/       # Layer 2: GNOME Shell 50 extension (TypeScript → ESM GJS)
@@ -214,10 +215,10 @@ Open **Settings (⚙)** from the Muta sidebar (or run `.venv/bin/muta-settings`)
 
 | Driver | Notes |
 |---|---|
-| `agy` | Google Antigravity CLI (`agy` in `PATH` / `~/.local/bin/agy`) |
-| `gemini-api` | Direct Gemini API (API key stored in `~/.config/muta/gemini_api_key` with `0600` permissions) |
-| `codex` | OpenAI Codex CLI |
-| `claude` | Anthropic Claude Code CLI |
+| `agy` | Google Antigravity CLI (`agy` in `PATH` / `~/.local/bin/agy`) with live model & thinking-level discovery |
+| `gemini-api` | Direct Gemini REST API with SSE streaming, live chat-model discovery (`GET /v1beta/models`), and per-generation thinking controls (API key stored in `~/.config/muta/gemini_api_key` with `0600` permissions) |
+| `codex` | OpenAI Codex CLI with live catalog / `/v1/models` discovery and reasoning effort controls |
+| `claude` | Anthropic Claude Code CLI with `/v1/models` discovery and `--effort` thinking controls |
 | `mock` | Local echo driver for offline UI/integration testing |
 
 To connect any external MCP-compatible client directly to Muta's Layer 4 MCP server, point it at `.venv/bin/muta-mcp` (see [.agents/mcp_config.json](.agents/mcp_config.json)):
@@ -275,7 +276,7 @@ Muta follows [Semantic Versioning](https://semver.org/). The current version liv
 .venv/bin/muta-mcp --version
 
 # Bump version across all manifests (optionally add --tag to create annotated git tag vX.Y.Z)
-./scripts/bump-version.sh 0.2.0 --tag
+./scripts/bump-version.sh 0.2.3 --tag
 ```
 
 ---
