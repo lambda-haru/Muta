@@ -83,10 +83,32 @@ def test_gemini_api_dynamic_model_fetch_filters_sorts_and_caches(monkeypatch: An
     models = drv.list_models(refresh=False)
     ids = [m["id"] for m in models]
 
-    assert ids == ["gemini-2.5-pro", "gemini-2.5-pro-preview-05-06", "gemini-2.0-flash"]
-    assert models[0]["label"] == "Gemini 2.5 Pro"
+    assert ids == [
+        "gemini-2.5-pro@low",
+        "gemini-2.5-pro@medium",
+        "gemini-2.5-pro@high",
+        "gemini-2.5-pro-preview-05-06@low",
+        "gemini-2.5-pro-preview-05-06@medium",
+        "gemini-2.5-pro-preview-05-06@high",
+        "gemini-2.0-flash",
+    ]
+    assert models[0]["base"] == "Gemini 2.5 Pro"
+    assert models[0]["effort"] == "Low"
+    assert models[-1]["effort"] == ""
     assert calls[0][1]["x-goog-api-key"] == "test-key-123"
     assert len(calls) == 2
+
+    # Thinking config mapping across Gemini 2.5 (thinkingBudget) and Gemini 3 (thinkingLevel)
+    assert GeminiApiDriver._build_thinking_config("gemini-2.5-flash", "off") == {"thinkingBudget": 0}
+    assert GeminiApiDriver._build_thinking_config("gemini-2.5-pro", "high") == {"thinkingBudget": 24576}
+    assert GeminiApiDriver._build_thinking_config("gemini-3-pro-preview", "low") == {"thinkingLevel": "low"}
+    assert GeminiApiDriver._build_thinking_config("gemini-3-pro-preview", "high") == {"thinkingLevel": "high"}
+    assert GeminiApiDriver._build_thinking_config("gemini-3-flash-preview", "minimal") == {"thinkingLevel": "minimal"}
+    assert GeminiApiDriver._build_thinking_config("gemini-3.1-pro-preview", "medium") == {"thinkingLevel": "medium"}
+
+    # Bare thinking model IDs normalize automatically for sidebar matching
+    drv.set_model("gemini-2.5-flash")
+    assert drv.get_model() == "gemini-2.5-flash@medium"
 
     # Second call uses cache
     assert [m["id"] for m in drv.list_models(refresh=False)] == ids

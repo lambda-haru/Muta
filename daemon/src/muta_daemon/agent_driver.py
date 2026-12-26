@@ -29,9 +29,18 @@ from typing import Any
 EventCallback = Callable[[str, str, dict[str, Any]], None]
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[a-zA-Z]")
-_EFFORT_SUFFIX_RE = re.compile(r"\s*\((None|Low|Medium|High|XHigh|Max)\)\s*$", re.IGNORECASE)
-_EFFORT_ORDER = {"none": 0, "low": 1, "medium": 2, "high": 3, "xhigh": 4, "max": 5}
-_EFFORT_LABELS = {"none": "None", "low": "Low", "medium": "Medium", "high": "High", "xhigh": "XHigh", "max": "Max"}
+_EFFORT_SUFFIX_RE = re.compile(r"\s*\((Off|None|Minimal|Low|Medium|High|XHigh|Max)\)\s*$", re.IGNORECASE)
+_EFFORT_ORDER = {"off": 0, "none": 0, "minimal": 1, "low": 2, "medium": 3, "high": 4, "xhigh": 5, "max": 6}
+_EFFORT_LABELS = {
+    "off": "Off",
+    "none": "None",
+    "minimal": "Minimal",
+    "low": "Low",
+    "medium": "Medium",
+    "high": "High",
+    "xhigh": "XHigh",
+    "max": "Max",
+}
 
 
 def _http_get_json(
@@ -877,6 +886,15 @@ class GeminiApiDriver(AgentDriver):
         {"id": "gemini-2.5-flash-lite", "label": "Gemini 2.5 Flash-Lite"},
     ]
 
+    _BUDGET_BY_EFFORT: dict[str, int] = {
+        "off": 0,
+        "none": 0,
+        "minimal": 0,
+        "low": 1024,
+        "medium": 8192,
+        "high": 24576,
+    }
+
     _EXCLUDE_TOKENS = (
         "embedding",
         "aqa",
@@ -900,7 +918,7 @@ class GeminiApiDriver(AgentDriver):
 
     def __init__(self, tool_executor: Callable[[str, dict[str, Any]], Any] | None = None) -> None:
         super().__init__()
-        self.model = "gemini-2.5-flash"
+        self.model = "gemini-2.5-flash@medium"
         self._tool_executor = tool_executor
         self._history: list[dict[str, Any]] = []
         self._cached_models: list[dict[str, str]] | None = None
@@ -912,6 +930,97 @@ class GeminiApiDriver(AgentDriver):
 
     def invalidate_model_cache(self) -> None:
         self._cached_models = None
+
+    @staticmethod
+    def _parse_version(model_id: str) -> tuple[int, int]:
+        m = re.search(r"(\d+)(?:\.(\d+))?", model_id.lower())
+        return (int(m.group(1)), int(m.group(2) or 0)) if m else (0, 0)
+
+    @classmethod
+    def _supports_thinking(cls, model_id: str, item: dict[str, Any] | None = None) -> bool:
+        if item is not None and "thinking" in item:
+            return bool(item.get("thinking"))
+        low = model_id.lower()
+        ver = cls._parse_version(low)
+        return (
+            ver >= (2, 5)
+            or "thinking" in low
+            or low in ("gemini-flash-latest", "gemini-pro-latest", "gemini-flash-lite-latest")
+        )
+
+    @classmethod
+    def _thinking_effort_specs(cls, model_id: str) -> list[tuple[str, str]]:
+        low = model_id.lower()
+        ver = cls._parse_version(low)
+        is_pro = "pro" in low
+        if ver >= (3, 0):
+            if is_pro and ver < (3, 1):
+                return [("low", "Low"), ("high", "High")]
+            if is_pro:
+                return [("low", "Low"), ("medium", "Medium"), ("high", "High")]
+            return [("minimal", "Minimal"), ("low", "Low"), ("medium", "Medium"), ("high", "High")]
+        # Gemini 2.5 / *-latest (thinkingBudget)
+        if is_pro:
+            return [("low", "Low"), ("medium", "Medium"), ("high", "High")]
+        return [("off", "Off"), ("low", "Low"), ("medium", "Medium"), ("high", "High")]
+
+    @classmethod
+    def _expand_model_variants(
+        cls, model_id: str, label: str, *, supports_thinking: bool
+    ) -> list[dict[str, str]]:
+        if not supports_thinking:
+            return [{"id": model_id, "label": label, "base": label, "effort": ""}]
+        specs = cls._thinking_effort_specs(model_id)
+        return [
+            {
+                "id": f"{model_id}@{key}",
+                "label": f"{label} ({eff_label})",
+                "base": label,
+                "effort": eff_label,
+            }
+            for key, eff_label in specs
+        ]
+
+    @classmethod
+    def _build_thinking_config(cls, base_model_id: str, effort_key: str) -> dict[str, Any] | None:
+        eff = effort_key.strip().lower()
+        if not eff:
+            return None
+        low = base_model_id.lower()
+        ver = cls._parse_version(low)
+        is_pro = "pro" in low
+        if ver >= (3, 0):
+            if is_pro and ver < (3, 1):
+                level = "low" if eff in ("off", "none", "minimal", "low") else "high"
+            elif is_pro:
+                level = "low" if eff in ("off", "none", "minimal", "low") else ("medium" if eff == "medium" else "high")
+            else:
+                level = "minimal" if eff in ("off", "none", "minimal") else (eff if eff in ("low", "medium", "high") else "high")
+            return {"thinkingLevel": level}
+        budget = cls._BUDGET_BY_EFFORT.get(eff, 8192)
+        if is_pro and budget == 0:
+            budget = 1024
+        return {"thinkingBudget": budget}
+
+    def get_model(self) -> str:
+        raw = self.model.strip()
+        if not raw or "@" in raw:
+            return raw
+        if self._supports_thinking(raw):
+            specs = self._thinking_effort_specs(raw)
+            keys = [k for k, _ in specs]
+            default_eff = "medium" if "medium" in keys else ("high" if "high" in keys else keys[0])
+            return f"{raw}@{default_eff}"
+        return raw
+
+    def set_model(self, model_id: str) -> None:
+        raw = model_id.strip()
+        if raw and "@" not in raw and self._supports_thinking(raw):
+            specs = self._thinking_effort_specs(raw)
+            keys = [k for k, _ in specs]
+            default_eff = "medium" if "medium" in keys else ("high" if "high" in keys else keys[0])
+            raw = f"{raw}@{default_eff}"
+        self.model = raw
 
     def _get_api_key(self) -> str:
         key = os.environ.get("GEMINI_API_KEY", "").strip()
@@ -929,14 +1038,13 @@ class GeminiApiDriver(AgentDriver):
     def _sort_key_gemini(cls, model_id: str) -> tuple[int, tuple[int, ...], int, str]:
         low = model_id.lower()
         is_gemini = 0 if low.startswith("gemini-") else 1
-        m = re.search(r"(\d+)(?:\.(\d+))?", low)
-        ver = (int(m.group(1)), int(m.group(2) or 0)) if m else (0, 0)
+        ver = cls._parse_version(low)
         is_preview = 1 if ("preview" in low or "exp" in low) else 0
         # Higher version first, stable before preview/exp
         return (is_gemini, (-ver[0], -ver[1]), is_preview, low)
 
     def _fetch_gemini_api_models(self, api_key: str) -> list[dict[str, str]]:
-        out: list[dict[str, str]] = []
+        raw_models: list[tuple[str, str, bool]] = []
         seen: set[str] = set()
         page_token = ""
         for _page in range(5):
@@ -968,25 +1076,38 @@ class GeminiApiDriver(AgentDriver):
                 if any(tok in low or tok in label_low for tok in self._EXCLUDE_TOKENS):
                     continue
                 seen.add(mid)
-                out.append({"id": mid, "label": label})
+                raw_models.append((mid, label, self._supports_thinking(mid, item)))
             page_token = str(payload.get("nextPageToken") or "").strip()
             if not page_token:
                 break
-        out.sort(key=lambda m: self._sort_key_gemini(m["id"]))
+        raw_models.sort(key=lambda m: self._sort_key_gemini(m[0]))
+        out: list[dict[str, str]] = []
+        for mid, label, supports_thinking in raw_models:
+            out.extend(self._expand_model_variants(mid, label, supports_thinking=supports_thinking))
         return out
+
+    def _fallback_expanded(self) -> list[dict[str, str]]:
+        out: list[dict[str, str]] = []
+        for m in self._FALLBACK_MODELS:
+            out.extend(
+                self._expand_model_variants(
+                    m["id"], m["label"], supports_thinking=self._supports_thinking(m["id"])
+                )
+            )
+        return _enrich_models(out)
 
     def list_models(self, refresh: bool = False) -> list[dict[str, str]]:
         if self._cached_models is not None and not refresh:
             return list(self._cached_models)
         api_key = self._get_api_key()
         if not api_key:
-            return _enrich_models(self._FALLBACK_MODELS)
+            return self._fallback_expanded()
         fetched = self._fetch_gemini_api_models(api_key)
         if fetched:
             enriched = _enrich_models(fetched)
             self._cached_models = enriched
             return list(enriched)
-        return _enrich_models(self._cached_models or self._FALLBACK_MODELS)
+        return list(self._cached_models) if self._cached_models else self._fallback_expanded()
 
     def reset_session(self) -> None:
         with self._lock:
@@ -1118,19 +1239,25 @@ class GeminiApiDriver(AgentDriver):
             )
             return
 
-        model_id = self.model or "gemini-2.5-flash"
+        selected_id = self.get_model() or "gemini-2.5-flash@medium"
+        if "@" in selected_id:
+            model_id, effort_key = selected_id.split("@", 1)
+        else:
+            model_id, effort_key = selected_id, ""
+        thinking_cfg = self._build_thinking_config(model_id, effort_key)
+
         with self._lock:
             self._cancelled = False
         on_message(
             "system",
-            f"Gemini API ({model_id}) thinking...",
-            {"driver": self.name, "model": model_id, "status": "running"},
+            f"Gemini API ({selected_id}) thinking...",
+            {"driver": self.name, "model": selected_id, "status": "running"},
         )
 
         def _worker() -> None:
             url = (
                 f"https://generativelanguage.googleapis.com/v1beta/models/"
-                f"{model_id}:generateContent?key={api_key}"
+                f"{model_id}:generateContent"
             )
             with self._lock:
                 self._history.append({"role": "user", "parts": [{"text": text}]})
@@ -1146,13 +1273,22 @@ class GeminiApiDriver(AgentDriver):
                         if self._cancelled:
                             on_message("system", "Generation stopped.", {"driver": self.name, "status": "stopped"})
                             return
-                    body = json.dumps({
+                    payload_body: dict[str, Any] = {
                         "systemInstruction": {"parts": [{"text": sys_text}]},
                         "contents": contents,
                         "tools": self._tool_declarations(),
-                    }).encode("utf-8")
+                    }
+                    if thinking_cfg is not None:
+                        payload_body["generationConfig"] = {"thinkingConfig": thinking_cfg}
+                    body = json.dumps(payload_body).encode("utf-8")
                     req = urllib.request.Request(
-                        url, data=body, headers={"Content-Type": "application/json"}, method="POST"
+                        url,
+                        data=body,
+                        headers={
+                            "Content-Type": "application/json",
+                            "x-goog-api-key": api_key,
+                        },
+                        method="POST",
                     )
                     with urllib.request.urlopen(req, timeout=60) as resp:
                         data = json.loads(resp.read().decode("utf-8"))
@@ -1164,13 +1300,15 @@ class GeminiApiDriver(AgentDriver):
 
                     fn_calls = [p["functionCall"] for p in parts if "functionCall" in p]
                     if not fn_calls:
-                        reply = "\n".join(p.get("text", "") for p in parts if "text" in p).strip()
+                        reply = "\n".join(
+                            p.get("text", "") for p in parts if "text" in p and not p.get("thought")
+                        ).strip()
                         with self._lock:
                             self._history = contents[-24:]
                         on_message(
                             "assistant",
                             reply or "(empty response)",
-                            {"driver": self.name, "model": model_id},
+                            {"driver": self.name, "model": selected_id},
                         )
                         return
 
