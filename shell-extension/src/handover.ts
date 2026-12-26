@@ -188,6 +188,7 @@ export class HandoverManager {
     const orig = meta.originalMetaWindow;
     if (!orig) return;
     try {
+      orig.show_in_window_list?.();
       if (orig.minimized) {
         orig.unminimize();
       }
@@ -281,6 +282,7 @@ export class HandoverManager {
             this._sandboxByWinId.set(winId, meta);
             this._parkedOriginalIds.add(pending.originalWindowId);
             try {
+              pending.originalMetaWindow?.hide_from_window_list?.();
               pending.originalMetaWindow?.minimize?.();
             } catch {
               // Ignore
