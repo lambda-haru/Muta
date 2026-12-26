@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-26
+
 ### Added
 - **Layer 3 (`daemon/src/muta_daemon/agent_driver.py`)**: Dynamic model discovery across all AI drivers:
   - `gemini-api`: Fetches live chat-capable `gemini-*` models from Gemini REST API (`GET /v1beta/models`) with pagination, strict non-chat modality filtering (excluding Nano Banana, image, Gemma, TTS, audio, computer-use, etc.), per-generation thinking controls (`thinkingConfig.thinkingLevel` for Gemini 3+, `thinkingConfig.thinkingBudget` for Gemini 2.5), caching, and automatic cache invalidation on `SetGeminiApiKey`.

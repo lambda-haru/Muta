@@ -160,7 +160,7 @@ def test_mcp_to_daemon_over_real_dbus(tmp_path: Path) -> None:
         ).unpack()
         models_info = json.loads(models_raw)
         assert models_info["driver"] == "gemini-api"
-        assert any(m["id"] == "gemini-2.5-pro" for m in models_info["models"])
+        assert any(m["id"] == "gemini-2.5-pro@high" and m["effort"] == "High" for m in models_info["models"])
         assert {d["name"] for d in models_info["drivers"]} == {"agy", "codex", "claude", "gemini-api", "mock"}
 
         conn.call_sync(
@@ -174,7 +174,7 @@ def test_mcp_to_daemon_over_real_dbus(tmp_path: Path) -> None:
             5000,
             None,
         )
-        assert daemon.agents.active().get_model() == "gemini-2.5-pro"
+        assert daemon.agents.active().get_model() == "gemini-2.5-pro@medium"
 
         # 10. Multi-thread persistent chat history & switching over D-Bus
         conn.call_sync(
