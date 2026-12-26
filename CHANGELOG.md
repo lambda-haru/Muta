@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
-- **Layer 2 (`shell-extension/src/handover.ts`)**: Call `minimize()` before `hide_from_window_list()` when parking the original window during sandboxed handover (Mutter clears `has_minimize_func` once `skip_taskbar` is set, which previously prevented minimizing the original window behind the sandboxed clone).
+- **Layer 2 (`shell-extension/src/handover.ts`)**: Use Mutter's compositor-level `MetaWindow.inhibit_mapped()` / `uninhibit_mapped()` (paired with `hide_from_window_list()` / `show_in_window_list()`) to completely suppress rendering and input of the parked original window during sandboxed handover without triggering GNOME Shell's minimize animation or icon-geometry `NaN` race, and close active sandboxes cleanly on extension `destroy()`.
 
 ## [0.2.1] - 2026-12-26
 

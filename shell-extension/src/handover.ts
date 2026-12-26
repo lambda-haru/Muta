@@ -97,6 +97,9 @@ export class HandoverManager {
 
   destroy(): void {
     for (const meta of this._sandboxByWinId.values()) {
+      if (meta.sandboxId) {
+        this._daemon.closeSandbox(meta.sandboxId).catch(() => {});
+      }
       this._restoreOriginal(meta, false);
     }
     this._sandboxByWinId.clear();
@@ -188,6 +191,9 @@ export class HandoverManager {
     const orig = meta.originalMetaWindow;
     if (!orig) return;
     try {
+      if (orig.is_mapped_inhibited?.()) {
+        orig.uninhibit_mapped?.();
+      }
       orig.show_in_window_list?.();
       if (orig.minimized) {
         orig.unminimize();
@@ -282,10 +288,16 @@ export class HandoverManager {
             this._sandboxByWinId.set(winId, meta);
             this._parkedOriginalIds.add(pending.originalWindowId);
             try {
-              // Must minimize BEFORE hide_from_window_list(): Mutter clears
-              // has_minimize_func once skip_taskbar is set, which makes a
-              // subsequent minimize() call a no-op.
-              pending.originalMetaWindow?.minimize?.();
+              // Suppress mapping/rendering directly at the Mutter compositor level
+              // (META_COMP_EFFECT_NONE -> immediate clutter_actor_hide with no minimize
+              // animation or icon-geometry race) and remove from Dock/Alt+Tab/Overview.
+              if (typeof pending.originalMetaWindow?.inhibit_mapped === 'function') {
+                if (!pending.originalMetaWindow.is_mapped_inhibited?.()) {
+                  pending.originalMetaWindow.inhibit_mapped();
+                }
+              } else {
+                pending.originalMetaWindow?.minimize?.();
+              }
               pending.originalMetaWindow?.hide_from_window_list?.();
             } catch {
               // Ignore
