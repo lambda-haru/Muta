@@ -1,0 +1,71 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Synchronizes Muta's SemVer across VERSION, Python packages, GNOME Shell extension,
+# and optionally creates an annotated git tag.
+#
+# Usage:
+#   ./scripts/bump-version.sh <new-version> [--tag]
+# Example:
+#   ./scripts/bump-version.sh 0.2.0 --tag
+
+if [[ $# -lt 1 ]]; then
+  echo "Usage: $0 <semver> [--tag]" >&2
+  exit 1
+fi
+
+NEW_VER="${1#v}"
+DO_TAG="${2:-}"
+
+if ! [[ "$NEW_VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+  echo "Error: '$NEW_VER' is not a valid SemVer string (e.g. 0.2.0 or 0.2.0-rc.1)." >&2
+  exit 1
+fi
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+OLD_VER="$(tr -d '[:space:]' < "$ROOT_DIR/VERSION" 2>/dev/null || echo "0.0.0")"
+
+echo "$NEW_VER" > "$ROOT_DIR/VERSION"
+
+python3 - "$ROOT_DIR" "$NEW_VER" "$OLD_VER" <<'PY'
+import json
+import re
+import sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+new_ver = sys.argv[2]
+old_ver = sys.argv[3]
+
+def replace_once(path: Path, pattern: str, repl: str) -> None:
+    text = path.read_text(encoding="utf-8")
+    updated, count = re.subn(pattern, repl, text, count=1, flags=re.MULTILINE)
+    if count != 1:
+        raise RuntimeError(f"Expected 1 match in {path}, got {count}")
+    path.write_text(updated, encoding="utf-8")
+
+replace_once(root / "daemon/pyproject.toml", r'^version\s*=\s*"[^"]+"', f'version = "{new_ver}"')
+replace_once(root / "daemon/src/muta_daemon/__init__.py", r'^__version__\s*=\s*"[^"]+"', f'__version__ = "{new_ver}"')
+replace_once(root / "mcp-server/pyproject.toml", r'^version\s*=\s*"[^"]+"', f'version = "{new_ver}"')
+replace_once(root / "mcp-server/src/muta_mcp/__init__.py", r'^__version__\s*=\s*"[^"]+"', f'__version__ = "{new_ver}"')
+
+pkg_path = root / "shell-extension/package.json"
+pkg = json.loads(pkg_path.read_text(encoding="utf-8"))
+pkg["version"] = new_ver
+pkg_path.write_text(json.dumps(pkg, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+meta_path = root / "shell-extension/metadata.json"
+meta = json.loads(meta_path.read_text(encoding="utf-8"))
+if new_ver != old_ver:
+    meta["version"] = int(meta.get("version", 0)) + 1
+meta["version-name"] = new_ver
+meta_path.write_text(json.dumps(meta, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+print(f"Updated all manifests: {old_ver} -> {new_ver} (extension integer version={meta['version']})")
+PY
+
+if [[ "$DO_TAG" == "--tag" ]]; then
+  echo "Creating annotated git tag v$NEW_VER..."
+  git -C "$ROOT_DIR" tag -a "v$NEW_VER" -m "Release v$NEW_VER"
+  echo "Created tag v$NEW_VER. Push with: git push origin main v$NEW_VER"
+fi

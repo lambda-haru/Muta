@@ -1,0 +1,31 @@
+# Changelog
+
+All notable changes to **Muta** will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0/).
+
+## [0.1.0] - 2026-12-26
+
+Initial public preview release of the 4-layer Mutter 50.1-based AI-integrated Wayland desktop environment.
+
+### Added
+- **Layer 1 — Custom Mutter 50.1 Dual-Seat Core (`patches/mutter/`)**
+  - Dedicated virtual AI seat (`seat1`) running in parallel with the human seat (`seat0`) without stealing human pointer or keyboard focus.
+  - Per-window ownership states (`OWNER_USER`, `OWNER_AI`, `OWNER_SHARED`) with strict C-level input isolation, human intervention auto-pause on `OWNER_SHARED`, and resize/maximize/tile lock on `OWNER_AI`.
+  - Window-local visual capture (including Wayland popup/context menu compositing), pointer/keyboard/UTF-8 text injection, and Japanese IME (`IBus` / `ClutterInputMethod`) focus isolation between `seat0`, `seat1`, and GNOME Shell entries.
+- **Layer 2 — GNOME Shell 50 Extension (`shell-extension/`, `muta@muta.local`)**
+  - Right-edge overlay/push sidebar with native `Meta.Barrier` + `Layout.PressureBarrier` edge-push reveal, z-order protection above Ubuntu Dock, and top-bar `Muta` toggle.
+  - Three-tab UI (`Windows`, `Console`, `Chat`) with live Japanese/English i18n, live font-size and sidebar-width scaling, floating quick menu (`⋮`), multi-line edge-wrapping IME-safe chat composer, persistent chat thread history, Markdown rendering, and separated model + thinking-level pickers.
+  - Window titlebar right-click `Muta AI ▸` submenu for direct handover, sharing, read toggling, and safe `OWNER_AI` menu controls.
+  - Live AI ownership border overlays, AI virtual cursor indicator, and emergency stop (`Super+Shift+Escape`).
+- **Layer 3 — System Daemon & Native Settings (`daemon/`)**
+  - `muta-daemon`: Session D-Bus service (`org.muta.AiDesktop.Daemon`) with flexible TOML policy engine (`strict` / `balanced` / `autonomous` profiles, per-directory `rw`/`ro`/`deny`, command regex rules, per-app read/input rules, hard-protected `muta-settings`, and audit logging).
+  - Bubblewrap (`bwrap`) isolated PTY console (`console_exec`, `console_interactive`, `muta-attach` external terminal viewer) and sandboxed high-privilege GUI handover for Nautilus and terminal emulators (automatic directory inheritance, RW/RO isolation, sensitive `$HOME` masking, POSIX busy-process detection on reclaim, and live sync into `console_exec`).
+  - AT-SPI2 structured accessibility inspection with unconditional password/sensitive field redaction.
+  - Standalone GTK4/libadwaita settings application (`muta-settings`) with multi-backend AI driver configuration (`agy`, `gemini-api`, `codex`, `claude`, `mock`).
+- **Layer 4 — MCP Server (`mcp-server/`, `muta-mcp`)**
+  - Standard stdio MCP server exposing GUI observation (`desktop_list_windows`, `desktop_capture_window`, `desktop_zoom_region`, `desktop_get_a11y_tree`), GUI control (`desktop_pointer_action`, `desktop_key_event`, `desktop_type_text`, `desktop_click_ref`, `desktop_batch_actions`, `desktop_clipboard`), isolated console (`console_exec`, `console_interactive`), user approval (`desktop_request_approval`), and desktop resources.
+- **Session & Packaging Tooling (`scripts/`)**
+  - Isolated GNOME 50 systemd GDM Wayland session installer (`scripts/install-session.sh`) and nested `--devkit` launcher (`scripts/run-devkit.sh`).
+  - Portable, distro/arch/locale-agnostic Mutter build & `libmuta-gir-redirect.so` shim (`scripts/build-mutter.sh`, `scripts/muta-gir-redirect.c`), plus `scripts/bump-version.sh`.

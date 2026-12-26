@@ -1,34 +1,56 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-echo "=== Muta 開発環境セットアップ (Ubuntu 26.04 / GNOME 50.1) ==="
+# Installs Muta build/runtime dependencies, sets up the Python workspace (.venv via uv),
+# and installs GNOME Shell extension TypeScript dependencies.
+# Primary target: Ubuntu / Debian with GNOME 50 / Mutter 50.x.
+# For Fedora / Arch Linux equivalents, see README.md.
 
-# 1. deb-src が無効な場合は一時案内または有効化
-if ! grep -Eq 'Types:.*deb-src' /etc/apt/sources.list.d/ubuntu.sources 2>/dev/null; then
-  echo "[1/4] /etc/apt/sources.list.d/ubuntu.sources に deb-src を有効化します..."
-  sudo sed -i 's/^Types: deb$/Types: deb deb-src/' /etc/apt/sources.list.d/ubuntu.sources
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+PREFIX="${MUTA_PREFIX:-/opt/muta}"
+
+echo "=== Muta Development & Runtime Setup (prefix=$PREFIX) ==="
+
+if command -v apt-get >/dev/null 2>&1; then
+  # 1. Enable deb-src if present on Ubuntu/Debian so `apt-get build-dep mutter` works
+  if [[ -f /etc/apt/sources.list.d/ubuntu.sources ]] && ! grep -Eq 'Types:.*deb-src' /etc/apt/sources.list.d/ubuntu.sources; then
+    echo "[1/5] Enabling deb-src in /etc/apt/sources.list.d/ubuntu.sources..."
+    sudo sed -i 's/^Types: deb$/Types: deb deb-src/' /etc/apt/sources.list.d/ubuntu.sources
+  fi
+
+  echo "[2/5] Installing Mutter build deps, GTK4/Adwaita/AT-SPI2 bindings, bwrap, and Node.js..."
+  sudo apt-get update
+  sudo apt-get build-dep -y mutter
+  sudo apt-get install -y \
+    meson \
+    ninja-build \
+    gcc \
+    git \
+    curl \
+    nodejs \
+    npm \
+    python3-venv \
+    python3-gi \
+    python3-gi-cairo \
+    gir1.2-gtk-4.0 \
+    gir1.2-adw-1 \
+    gir1.2-atspi-2.0 \
+    at-spi2-core \
+    bubblewrap \
+    gobject-introspection \
+    libgirepository-2.0-dev \
+    dbus-x11 \
+    libxkbcommon-dev \
+    wayland-protocols
+else
+  echo "Notice: apt-get not found. Please install Mutter 50 build dependencies, bubblewrap, Node.js/npm, Python 3.11+, PyGObject (GTK4, libadwaita, AT-SPI2), and meson/ninja via your distro package manager (see README.md)."
 fi
 
-echo "[2/4] apt update および Mutter ビルド依存・基本ツールのインストール..."
-sudo apt-get update
-sudo apt-get build-dep -y mutter
-sudo apt-get install -y \
-  meson \
-  ninja-build \
-  python3-venv \
-  bubblewrap \
-  gobject-introspection \
-  libgirepository-2.0-dev \
-  dbus-x11 \
-  libxkbcommon-dev \
-  wayland-protocols \
-  git
+echo "[3/5] Preparing $PREFIX (owned by current user for rootless meson install)..."
+sudo mkdir -p "$PREFIX"
+sudo chown -R "$USER:$USER" "$PREFIX"
 
-echo "[3/4] /opt/muta の作成（現在のユーザ所有にして sudo なしで install 可能にする）..."
-sudo mkdir -p /opt/muta
-sudo chown -R "$USER:$USER" /opt/muta
-
-echo "[4/4] uv のインストール確認..."
+echo "[4/5] Ensuring uv is installed..."
 if ! command -v uv >/dev/null 2>&1; then
   if command -v pipx >/dev/null 2>&1; then
     pipx install uv
@@ -36,7 +58,19 @@ if ! command -v uv >/dev/null 2>&1; then
     curl -LsSf https://astral.sh/uv/install.sh | sh
   fi
 fi
+export PATH="$HOME/.local/bin:$PATH"
 
-echo "=== セットアップ完了 ==="
+echo "[5/5] Installing Python workspace (.venv with system PyGObject access) and Shell extension deps..."
+cd "$ROOT_DIR"
+if [[ ! -d "$ROOT_DIR/.venv" ]]; then
+  uv venv --system-site-packages "$ROOT_DIR/.venv"
+fi
+uv sync --inexact
+if command -v npm >/dev/null 2>&1; then
+  npm --prefix "$ROOT_DIR/shell-extension" install
+fi
+
+echo "=== Setup complete ==="
 meson --version
-uv --version || "$HOME/.local/bin/uv" --version
+uv --version
+node --version 2>/dev/null || true

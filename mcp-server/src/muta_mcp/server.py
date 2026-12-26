@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import base64
 import json
+import sys
 import time
 from typing import Any, Literal
 
 from mcp.server.mcpserver import MCPServer
 from mcp.types import ImageContent
 
+from . import __version__
 from .dbus_bridge import MutaBridgeError, MutaDBusBridge
 
 mcp = MCPServer(
@@ -513,6 +515,9 @@ def desktop_request_approval(
 
 
 def main() -> None:
+    if len(sys.argv) > 1 and sys.argv[1] in ("-V", "--version"):
+        print(f"muta-mcp {__version__}")
+        return
     mcp.run(transport="stdio")
 
 

@@ -1,0 +1,281 @@
+# Muta — AI 統合 Wayland デスクトップ環境
+
+[![Version](https://img.shields.io/badge/version-0.1.0-blue.svg)](CHANGELOG.md)
+[![License: GPL v2+](https://img.shields.io/badge/License-GPLv2%2B-green.svg)](LICENSE)
+[![GNOME / Mutter](https://img.shields.io/badge/Mutter%20%2F%20GNOME%20Shell-50.1-informational.svg)](patches/mutter/)
+
+[English](README.md) | **日本語**
+
+**Muta** は、Linux（Wayland / GNOME Shell 50.1 / Mutter 50.1）上で **人間（`seat0`）** と **AI エージェント（`seat1`）** が、マウスカーソル・キーボードフォーカス・日本語 IME を奪い合わずに同じデスクトップ上で並行作業・共同作業できる 4 層構成の AI 統合デスクトップ環境です。
+
+> **ステータス（`v0.1.0`）**: GNOME Shell / Mutter 50.1（Wayland）向けの初期公開プレビュー版です。Mutter 本体は独立プレフィックス（`/opt/muta`）へ導入し、専用の GDM セッション（`Muta AI Desktop (Wayland)`）として登録するため、既存の Ubuntu / GNOME 環境を一切壊さずに導入・切り替えできます。
+
+---
+
+## 主な特徴
+
+- **デュアルシートによる真の並行操作（`seat0` + `seat1`）**
+  - Mutter 50.1 への独自拡張により仮想 AI シート（`seat1`）を実装。人間がテキストエディタやブラウザで入力・操作している裏側で、フォーカスや日本語 IME（`IBus`）を奪わずに AI が担当ウィンドウへポインタ・キーボード・UTF-8 テキスト入力を行えます。
+- **ウィンドウ単位の所有権管理と安全制御**
+  - 各ウィンドウを **`User`**（コンポジタ C 層で AI 入力を完全遮断）、**`AI`**（AI 専用操作。人間による移動・最小化のみ許可しリサイズ・最大化・タイル化を禁止）、**`Shared`**（人間が操作すると自動で AI を一時停止する共同モード）に切り替え可能。
+  - **サイドバー**だけでなく、任意ウィンドウの **タイトルバー右クリックメニュー（`Muta AI ▸`）** から直接譲渡・共有・読み取り許可が行えます。
+  - **`Super+Shift+Escape`** またはサイドバーの **`KILL`** ボタンで AI 入力を即座に全停止できます。
+- **Bubblewrap（`bwrap`）隔離コンソールと高権限アプリの隔離譲渡**
+  - 標準でホストの `$HOME` を一切見せず、明示的に許可したディレクトリのみ（`rw` / `ro` / `deny`）をマウントする隔離 PTY コンソール（`console_exec` / `console_interactive` / `muta-attach`）を内蔵。
+  - Nautilus や端末エミュレータを AI へ渡す際は、現在開いているディレクトリを自動検出し、**そのフォルダだけに閉じた `bwrap` 隔離ウィンドウ（RW / RO）** として起動できます。隔離対象フォルダは自動的に `console_exec` にも同権限で同期され、`$HOME` 許可時の機密ディレクトリ（`.ssh` / `.gnupg` / `.aws` 等）自動マスクや、返還時の実行中プロセス検知も備えています。
+- **ネイティブ GNOME Shell サイドバー & GTK4/libadwaita 設定画面**
+  - 画面右端への**カーソル押し込み（`Meta.Barrier` + `PressureBarrier`）**、またはトップバーの `Muta` ボタンで開閉するオーバーレイ／プッシュ両対応サイドバー。
+  - 3 タブ構成（ライブプレビュー付き **Windows** / **Console** / Markdown・履歴・IME 対応複数行入力・モデル＋思考レベル分離選択付き **Chat**）。日本語／英語の即時切替、フォントサイズ・サイドバー幅のリアルタイム変更に対応。
+  - 独立ウィンドウの **`muta-settings`**（AI からの閲覧・操作・譲渡をハードコードで完全禁止）から、ポリシープロファイル・フォルダ権限・コマンド正規表現ルール・隔離設定・AI プラットフォーム（`agy` / `gemini-api` / `codex` / `claude` / `mock`）を柔軟に設定できます。
+- **標準 MCP サーバー（`muta-mcp`）**
+  - パスワード欄を無条件秘匿する AT-SPI2 構造化ツリー取得、右クリックメニュー合成対応ウィンドウキャプチャ、一括 GUI 操作（`desktop_batch_actions`）、隔離コンソール実行、承認ダイアログを stdio MCP ツールとして提供します。
+
+---
+
+## アーキテクチャ
+
+```mermaid
+flowchart TB
+  subgraph L4["Layer 4: MCP サーバー (Python / stdio)"]
+    MCP["muta-mcp<br/>GUI 観測・操作・バッチ実行・コンソール・承認"]
+  end
+
+  subgraph L3["Layer 3: システムデーモン & 設定アプリ (Python / Gio.DBus)"]
+    DAEMON["muta-daemon<br/>org.muta.AiDesktop.Daemon"]
+    POLICY["ポリシーエンジン & 監査ログ<br/>~/.config/muta/policy.toml"]
+    BWRAP["bwrap PTY コンソール &<br/>高権限アプリ隔離起動"]
+    ATSPI["AT-SPI2 リーダー<br/>(パスワード欄自動秘匿)"]
+    SETTINGS["muta-settings<br/>(GTK4 / libadwaita)"]
+    DAEMON --- POLICY
+    DAEMON --- BWRAP
+    DAEMON --- ATSPI
+  end
+
+  subgraph L2["Layer 2: GNOME Shell 50 拡張機能 (TypeScript → ESM GJS)"]
+    EXT["muta@muta.local<br/>org.muta.AiDesktop.Compositor"]
+    SIDEBAR["右端サイドバー<br/>(Windows / Console / Chat)"]
+    WMENU["タイトルバーメニュー & オーバーレイ<br/>(Muta AI ▸ / 枠線 / AI カーソル)"]
+    EXT --- SIDEBAR
+    EXT --- WMENU
+  end
+
+  subgraph L1["Layer 1: カスタム Mutter 50.1 (C / /opt/muta)"]
+    SEAT0["人間シート (seat0)"]
+    SEAT1["仮想 AI シート (seat1)"]
+    OWN["ウィンドウ所有権<br/>USER / AI / SHARED + IME 分離"]
+    SEAT0 --- OWN
+    SEAT1 --- OWN
+  end
+
+  MCP -- "Session D-Bus" --> DAEMON
+  MCP -- "Session D-Bus" --> EXT
+  SETTINGS -- "Session D-Bus" --> DAEMON
+  EXT -- "Session D-Bus" --> DAEMON
+  EXT -- "GJS / GI" --> L1
+```
+
+---
+
+## リポジトリ構成
+
+```text
+Muta/
+├── VERSION                # SemVer の単一情報源（現在 0.1.0）
+├── CHANGELOG.md           # 変更履歴
+├── LICENSE                # GNU General Public License v2.0 or later
+├── docs/
+│   └── AIWindowManager.md # 詳細設計仕様書
+├── mutter/                # Layer 1: アップストリーム GNOME mutter (tag 50.1) git submodule
+├── patches/mutter/        # Layer 1: Muta C オーバーレイ (src/ai/) ＋最小フックパッチ
+├── shell-extension/       # Layer 2: GNOME Shell 50 拡張機能 (TypeScript → ESM GJS)
+├── daemon/                # Layer 3: muta-daemon / muta-attach / muta-settings (Python / uv)
+├── mcp-server/            # Layer 4: muta-mcp stdio MCP サーバー (Python / uv)
+└── scripts/               # 環境構築・Mutter ビルド・--devkit 起動・GDM 導入・バージョン管理
+```
+
+---
+
+## 動作要件
+
+- **OS / デスクトップ**: **GNOME Shell 50.x（Wayland）** を搭載した Linux（Ubuntu 26.04 / GNOME 50.1 で検証済み。`lib`/`lib64` やマルチアーチパス・セッションモードは動的に検出するため他ディストロでも利用可能です）。
+- **必要なツール・ライブラリ**: `git`, `meson`, `ninja`, `gcc`, Mutter 50 ビルド依存一式、`bubblewrap` (`bwrap`), `nodejs` / `npm`, Python 3.11+, `uv`, PyGObject（`python3-gi`, GTK4, libadwaita, AT-SPI2 typelib）。
+
+<details>
+<summary>Ubuntu / Debian 以外のパッケージ導入目安（Fedora / Arch Linux）</summary>
+
+- **Fedora**:
+  ```bash
+  sudo dnf builddep mutter
+  sudo dnf install meson ninja-build gcc git nodejs npm bubblewrap python3-gobject gtk4 libadwaita at-spi2-core dbus-x11
+  ```
+- **Arch Linux**:
+  ```bash
+  sudo pacman -S --needed base-devel meson ninja git nodejs npm bubblewrap python-gobject gtk4 libadwaita at-spi2-core mutter
+  ```
+
+</details>
+
+---
+
+## インストール手順
+
+### 1. リポジトリのクローン（`mutter` サブモジュール込み）
+
+```bash
+git clone --recurse-submodules git@github.com:lambda-haru/Muta.git
+cd Muta
+```
+
+サブモジュールなしでクローンしてしまった場合：
+
+```bash
+git submodule update --init --recursive
+```
+
+### 2. 依存パッケージと開発環境のセットアップ
+
+```bash
+./scripts/setup-dev.sh
+```
+
+Mutter のビルド依存、`bubblewrap`、GTK4/libadwaita/AT-SPI2 の PyGObject バインディング、`nodejs`/`npm`、`/opt/muta` の作成、`uv` および `.venv`（システム `gi` 継承）・`uv sync`・`npm install` までを一括で準備します。
+
+### 3. Layer 1 パッチ適用と Mutter のビルド・`/opt/muta` への導入
+
+```bash
+./scripts/apply-mutter-patches.sh apply
+./scripts/build-mutter.sh
+```
+
+> **ポイント**: カスタム Mutter 50.1 と軽量シム `libmuta-gir-redirect.so` は `/opt/muta` にのみ配置され、システム標準の `/usr/lib` は一切書き換えません。
+
+### 4. GNOME Shell 拡張機能のビルド・配置
+
+```bash
+./scripts/install-extension.sh
+```
+
+---
+
+## 起動方法
+
+### 方法 A: ネスト環境（`--devkit`）で安全に動作確認（初回推奨）
+
+ログアウトせずに別ウィンドウ内で Muta 一式を起動できます：
+
+```bash
+./scripts/run-devkit.sh full
+```
+
+単体テスト用オプション：
+- `./scripts/run-devkit.sh mutter` — Muta Mutter 単体起動
+- `./scripts/run-devkit.sh gnome-shell` — GNOME Shell + Muta `libmutter`（`muta-daemon` なし）
+
+### 方法 B: 実環境の専用 GDM Wayland セッションとして導入
+
+GNOME 50 の systemd ユーザーセッション機構（`gnome-session@muta.target` + `org.gnome.Shell@muta.service` + `muta-daemon.service`）を使い、通常の Ubuntu / GNOME セッションと完全に分離して登録します。通常セッションへログインし直した際は `muta@muta.local` が自動的に休止します。
+
+```bash
+# 1. ユーザー側設定（systemd user ユニット、拡張機能有効化、アクセシビリティ有効化／sudo 不要）
+./scripts/install-session.sh
+
+# 2. システム側 GDM セッション登録と /opt/muta/bin/muta-gnome-shell ラッパー配置
+sudo ./scripts/install-session.sh --system
+```
+
+導入後：
+1. 現在のデスクトップから**ログアウト**します。
+2. GDM ログイン画面でユーザーを選び、右下の**歯車アイコン（⚙）**から **`Muta AI Desktop (Wayland)`** を選択してログインします。
+
+#### ログ確認・元に戻す・アンインストール
+
+- **実セッションのログ確認**:
+  ```bash
+  journalctl --user -u org.gnome.Shell@muta.service -u muta-daemon.service -b --no-pager
+  ```
+- **通常セッションへ戻す**: ログアウトして GDM の歯車アイコンから通常の `Ubuntu` / `GNOME` を選ぶだけで元に戻ります。
+- **GDM セッション登録を削除する**:
+  ```bash
+  ./scripts/install-session.sh --uninstall
+  sudo ./scripts/install-session.sh --uninstall-system
+  ```
+
+---
+
+## AI バックエンド・MCP 接続設定
+
+サイドバー右上の **設定（⚙）**（または `.venv/bin/muta-settings`）を開き、**AI プラットフォーム**から利用するバックエンドを選択できます：
+
+| ドライバ | 説明 |
+|---|---|
+| `agy` | Google Antigravity CLI（`PATH` または `~/.local/bin/agy`） |
+| `gemini-api` | Gemini API 直接接続（API キーは `~/.config/muta/gemini_api_key` に権限 `0600` で保存） |
+| `codex` | OpenAI Codex CLI |
+| `claude` | Anthropic Claude Code CLI |
+| `mock` | オフライン UI 確認用のモックドライバ |
+
+外部の MCP 対応クライアントから Layer 4 MCP サーバーへ直接接続する場合は、`.venv/bin/muta-mcp` を指定してください（[.agents/mcp_config.json](.agents/mcp_config.json) 参照）：
+
+```json
+{
+  "mcpServers": {
+    "muta-desktop": {
+      "command": "/path/to/Muta/.venv/bin/muta-mcp",
+      "args": []
+    }
+  }
+}
+```
+
+---
+
+## 基本操作・ショートカット
+
+- **サイドバーを開く**: **画面右端へカーソルを押し込む**（圧力バリア）、トップバーの **`Muta`** をクリック、または **`Super+Shift+M`**。
+- **ウィンドウの譲渡・共有**: ウィンドウの**タイトルバーを右クリック → `Muta AI ▸`**、サイドバーの **Windows** タブ、または **`Super+Shift+A`**（`USER → AI → SHARED` 切替）。
+- **緊急停止**: **`Super+Shift+Escape`** またはサイドバー右上の **`KILL`** ボタンで全 AI 入力を即時停止・`seat1` をリセット。
+- **チャット入力**: `Enter` で送信（日本語 IME 変換確定の `Enter` では誤送信されません）、`Shift+Enter` で改行、`Esc` でフォーカス解除。
+
+---
+
+## 開発・テスト・バージョニング
+
+### テストとビルド
+
+```bash
+# Python デーモン・MCP サーバーテスト
+dbus-run-session -- .venv/bin/pytest -v daemon/tests mcp-server/tests
+
+# GNOME Shell 拡張機能の型チェック・ビルド
+npm --prefix shell-extension run typecheck
+npm --prefix shell-extension run build
+```
+
+### `mutter/` 改変時のパッチ書き出し
+
+`mutter/` サブモジュール内では直接コミットせず、`patches/mutter/` へ書き出して管理します：
+
+```bash
+./scripts/apply-mutter-patches.sh export
+```
+
+### バージョニング
+
+Muta は [Semantic Versioning](https://semver.org/) を採用しています。ルート直下の [`VERSION`](VERSION) を基準に、`daemon` / `mcp-server` / `shell-extension` を同期管理します：
+
+```bash
+# CLI バージョン確認
+.venv/bin/muta-daemon --version
+.venv/bin/muta-mcp --version
+
+# 全マニフェストのバージョン一括更新（--tag を付けると annotated tag vX.Y.Z も作成）
+./scripts/bump-version.sh 0.2.0 --tag
+```
+
+---
+
+## ドキュメント・ライセンス
+
+- 詳細設計仕様書: [docs/AIWindowManager.md](docs/AIWindowManager.md)
+- 変更履歴: [CHANGELOG.md](CHANGELOG.md)
+- ライセンス: **GNU General Public License v2.0 or later**（[LICENSE](LICENSE)、アップストリーム GNOME Mutter と準拠）

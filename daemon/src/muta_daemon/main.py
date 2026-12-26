@@ -9,12 +9,18 @@ from pathlib import Path
 
 from gi.repository import GLib
 
+from . import __version__
 from .dbus_service import DAEMON_BUS_NAME, MutaDaemonService
 from .policy import PolicyEngine
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Muta Layer 3 System Daemon")
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"%(prog)s {__version__}",
+    )
     parser.add_argument(
         "--no-bwrap",
         action="store_true",
