@@ -282,8 +282,11 @@ export class HandoverManager {
             this._sandboxByWinId.set(winId, meta);
             this._parkedOriginalIds.add(pending.originalWindowId);
             try {
-              pending.originalMetaWindow?.hide_from_window_list?.();
+              // Must minimize BEFORE hide_from_window_list(): Mutter clears
+              // has_minimize_func once skip_taskbar is set, which makes a
+              // subsequent minimize() call a no-op.
               pending.originalMetaWindow?.minimize?.();
+              pending.originalMetaWindow?.hide_from_window_list?.();
             } catch {
               // Ignore
             }

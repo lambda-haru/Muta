@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **Layer 2 (`shell-extension/src/handover.ts`)**: Call `minimize()` before `hide_from_window_list()` when parking the original window during sandboxed handover (Mutter clears `has_minimize_func` once `skip_taskbar` is set, which previously prevented minimizing the original window behind the sandboxed clone).
+
 ## [0.2.1] - 2026-12-26
 
 ### Fixed
