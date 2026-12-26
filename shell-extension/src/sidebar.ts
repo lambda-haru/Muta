@@ -60,6 +60,7 @@ export class MutaSidebar {
   private _footerBox: any = null;
   private _chatComposerCard: any = null;
   private _chatInputRow: any = null;
+  private _chatInputScroll: any = null;
   private _chatEntry: any = null;
   private _consoleFooter: any = null;
   private _consoleEntry: any = null;
@@ -1098,35 +1099,76 @@ export class MutaSidebar {
       return Clutter.EVENT_PROPAGATE;
     });
 
+    this._chatInputScroll = new St.ScrollView({
+      style_class: 'muta-chat-entry-scroll',
+      x_expand: true,
+      y_expand: false,
+      hscrollbar_policy: St.PolicyType.NEVER,
+      vscrollbar_policy: St.PolicyType.AUTOMATIC,
+      overlay_scrollbars: true,
+      reactive: true,
+    });
+    this._chatInputScroll.connect('button-press-event', () => {
+      this._chatEntry?.clutter_text?.grab_key_focus();
+      return Clutter.EVENT_PROPAGATE;
+    });
+
+    const entryWrap = new St.BoxLayout({
+      vertical: true,
+      x_expand: true,
+      y_expand: false,
+    });
+
     this._chatEntry = new St.Entry({
       hint_text: this._t('chat.entry_hint'),
       style_class: 'muta-chat-entry',
       x_expand: true,
       y_expand: false,
-      y_align: Clutter.ActorAlign.CENTER,
+      y_align: Clutter.ActorAlign.START,
       can_focus: true,
       reactive: true,
     });
+    const ct = this._chatEntry.clutter_text;
+    ct.single_line_mode = false;
+    ct.activatable = false;
+    ct.line_wrap = true;
+    ct.line_wrap_mode = 2; // Pango.WrapMode.WORD_CHAR
+    ct.ellipsize = 0; // Pango.EllipsizeMode.NONE
+    ct.y_align = Clutter.ActorAlign.START;
+    try {
+      this._chatEntry.hint_actor?.set_y_align?.(Clutter.ActorAlign.START);
+    } catch {
+      // Ignore if hint_actor unavailable
+    }
+
     this._chatEntry.connect('button-press-event', () => {
       this._chatEntry.clutter_text.grab_key_focus();
       return Clutter.EVENT_PROPAGATE;
     });
-    this._chatEntry.clutter_text.connect('key-focus-in', () => {
+    ct.connect('key-focus-in', () => {
       if (this._chatComposerCard && !this._chatComposerCard.is_destroyed?.()) {
         this._chatComposerCard.style_class = 'muta-composer-card muta-composer-card-focused';
       }
     });
-    this._chatEntry.clutter_text.connect('key-focus-out', () => {
+    ct.connect('key-focus-out', () => {
       if (this._chatComposerCard && !this._chatComposerCard.is_destroyed?.()) {
         this._chatComposerCard.style_class = 'muta-composer-card';
       }
     });
-    this._chatEntry.clutter_text.connect('key-press-event', (_actor: any, ev: any) => {
-      if (ev.get_key_symbol() === Clutter.KEY_Escape) {
-        global.stage.set_key_focus(null);
-        return Clutter.EVENT_STOP;
-      }
-      return Clutter.EVENT_PROPAGATE;
+    ct.connect('text-changed', () => {
+      GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
+        try {
+          const vadj =
+            this._chatInputScroll?.vadjustment ??
+            this._chatInputScroll?.get_vscroll_bar?.()?.adjustment;
+          if (vadj && vadj.upper > vadj.page_size) {
+            vadj.value = vadj.upper - vadj.page_size;
+          }
+        } catch {
+          // Ignore if destroyed
+        }
+        return GLib.SOURCE_REMOVE;
+      });
     });
 
     const onSubmitOrStop = () => {
@@ -1138,19 +1180,35 @@ export class MutaSidebar {
       this._sendChatPrompt(this._chatEntry.get_text());
     };
 
-    this._chatEntry.clutter_text.connect('activate', () => {
-      if (!this._isThinking) {
-        this._sendChatPrompt(this._chatEntry.get_text());
+    ct.connect('key-press-event', (_actor: any, ev: any) => {
+      const sym = ev.get_key_symbol();
+      if (sym === Clutter.KEY_Escape) {
+        global.stage.set_key_focus(null);
+        return Clutter.EVENT_STOP;
       }
+      if (sym === Clutter.KEY_Return || sym === Clutter.KEY_KP_Enter) {
+        const shift = (ev.get_state() & Clutter.ModifierType.SHIFT_MASK) !== 0;
+        if (shift) {
+          return Clutter.EVENT_PROPAGATE;
+        }
+        if (!this._isThinking) {
+          this._sendChatPrompt(this._chatEntry.get_text());
+        }
+        return Clutter.EVENT_STOP;
+      }
+      return Clutter.EVENT_PROPAGATE;
     });
+
     this._chatSendBtn = new St.Button({
       label: '↑',
       style_class: 'muta-chat-send',
-      y_align: Clutter.ActorAlign.CENTER,
+      y_align: Clutter.ActorAlign.END,
     });
     this._chatSendBtn.connect('clicked', onSubmitOrStop);
 
-    inputRow.add_child(this._chatEntry);
+    entryWrap.add_child(this._chatEntry);
+    this._chatInputScroll.set_child(entryWrap);
+    inputRow.add_child(this._chatInputScroll);
     inputRow.add_child(this._chatSendBtn);
     card.add_child(inputRow);
 

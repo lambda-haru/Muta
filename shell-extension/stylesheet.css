@@ -600,10 +600,15 @@
   spacing: 6px;
 }
 
+.muta-chat-entry-scroll {
+  min-height: 2.3em;
+  max-height: 11em;
+}
+
 .muta-chat-entry {
   background-color: transparent;
   border: none;
-  padding: 5px 6px;
+  padding: 4px 5px;
   color: #f8fafc;
   font-size: 1em;
 }
