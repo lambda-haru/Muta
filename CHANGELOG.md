@@ -19,7 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Layer 2 (`shell-extension/stylesheet.css`, `shell-extension/src/sidebar.ts`)**: Unified the AI-readable (`OWNER_USER` + `readable`) window border thickness to `3px` (matching AI/Shared/Paused borders) and changed its color (along with the sidebar card/badge) from faint light blue to solid green (`#22c55e`) for clear visibility.
 - **Layer 2 (`shell-extension/src/handover.ts`)**: Completely hid parked original windows during sandboxed handover using `MetaWindow.hide_from_window_list()` (in addition to `minimize()`) so they no longer appear in the Dock, Alt+Tab, or Activities Overview until restored via `show_in_window_list()` on reclaim/close.
 - **Layer 3 (`daemon/src/muta_daemon/sandbox_app.py`)**:
-  - Fixed sandboxed Ptyxis launch failing due to an unsupported `--title-prefix` flag; now uses `--standalone --new-window -d <target_dir> -T <title>`.
+  - Fixed sandboxed Ptyxis launch failing due to an unsupported `--title-prefix` flag and `ptyxis-agent` attempting to invoke host `systemd-run --user --scope` inside the isolated `bwrap` namespace; now uses `--standalone --new-window -d <target_dir> -T <title>` and masks `systemd-run` with `--ro-bind /dev/null` so the interactive shell spawns directly inside the sandbox.
   - Added primary Nautilus directory detection via `org.freedesktop.FileManager1` (`OpenWindowsWithLocations` / `OpenLocations`) to obtain exact `file://` URIs regardless of locale, ellipsization, mount labels, or AT-SPI2 depth, with deeper AT-SPI2 pathbar fallback (`max_depth=24`, root child segment support) for disambiguation.
 
 ## [0.2.0] - 2026-12-26

@@ -289,6 +289,8 @@ def test_ptyxis_sandbox_argv_uses_supported_flags(monkeypatch, tmp_path: Path) -
     def fake_which(name: str) -> str | None:
         if name == "ptyxis":
             return "/usr/bin/ptyxis"
+        if name == "systemd-run":
+            return "/usr/bin/systemd-run"
         return orig_which(name)
 
     monkeypatch.setattr(shutil, "which", fake_which)
@@ -300,7 +302,11 @@ def test_ptyxis_sandbox_argv_uses_supported_flags(monkeypatch, tmp_path: Path) -
         wayland_display="wayland-0",
         sandbox_id="sbx_ptyxis",
     )
-    inner = argv[argv.index("--") + 1 :]
+    sep = argv.index("--")
+    bwrap_opts = argv[:sep]
+    assert "/dev/null" in bwrap_opts
+    assert str(Path("/usr/bin/systemd-run").resolve()) in bwrap_opts
+    inner = argv[sep + 1 :]
     assert "--title-prefix" not in inner
     assert "--standalone" in inner
     assert "--new-window" in inner

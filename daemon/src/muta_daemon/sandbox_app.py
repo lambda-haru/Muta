@@ -928,6 +928,15 @@ def build_sandbox_gui_bwrap_argv(
     if Path("/etc").is_dir():
         args.extend(["--ro-bind", "/etc", "/etc"])
 
+    # Mask `systemd-run` inside sandboxed terminal sessions so ptyxis-agent spawns
+    # the interactive shell directly inside the bwrap namespace instead of failing
+    # to reach the isolated host `systemd --user` scope bus.
+    if kind == "terminal":
+        sd_run = shutil.which("systemd-run")
+        if sd_run:
+            sd_real = str(Path(sd_run).resolve())
+            args.extend(["--ro-bind", "/dev/null", sd_real])
+
     # GPU / EGL access for GTK4 rendering
     if Path("/dev/dri").exists():
         args.extend(["--dev-bind", "/dev/dri", "/dev/dri"])
