@@ -112,3 +112,72 @@ def test_command_rules_evaluation(tmp_path: Path) -> None:
     assert engine.evaluate("console.exec", {"command": "ls -la"}).decision == "allow"
     assert engine.evaluate("console.exec", {"command": "sudo apt update"}).decision == "ask"
     assert engine.evaluate("console.exec", {"command": "rm -rf /"}).decision == "deny"
+
+
+def test_ui_and_agent_policy_roundtrip_and_profile_preservation(tmp_path: Path) -> None:
+    policy_file = tmp_path / "policy.toml"
+    engine = PolicyEngine(policy_file)
+    d = engine.config.to_dict()
+    d["ui"]["language"] = "en"
+    d["ui"]["sidebar_mode"] = "push"
+    d["ui"]["overlay_pinned"] = True
+    d["ui"]["sidebar_width"] = 460
+    d["ui"]["font_size"] = 15
+    d["agent"]["driver"] = "codex"
+    d["agent"]["model"] = "gpt-5-codex"
+    d["agent"]["timeout_sec"] = 300
+    engine.update_from_dict(d)
+
+    # Clamping bounds check
+    d_bad = engine.config.to_dict()
+    d_bad["ui"]["sidebar_width"] = 9999
+    d_bad["ui"]["font_size"] = 3
+    cfg_clamped = PolicyConfig.from_dict(d_bad)
+    assert cfg_clamped.ui.sidebar_width == 720
+    assert cfg_clamped.ui.font_size == 10
+
+    # Switching profile preserves UI & Agent settings
+    engine.set_profile("strict")
+    reloaded = PolicyEngine(policy_file)
+    assert reloaded.config.profile == "strict"
+    assert reloaded.config.ui.language == "en"
+    assert reloaded.config.ui.sidebar_mode == "push"
+    assert reloaded.config.ui.overlay_pinned is True
+    assert reloaded.config.ui.sidebar_width == 460
+    assert reloaded.config.ui.font_size == 15
+    assert reloaded.config.agent.driver == "codex"
+    assert reloaded.config.agent.model == "gpt-5-codex"
+    assert reloaded.config.agent.timeout_sec == 300
+
+
+def test_muta_settings_window_is_unconditionally_protected(tmp_path: Path) -> None:
+    engine = PolicyEngine(tmp_path / "policy.toml")
+    engine.set_profile("autonomous")
+    d = engine.config.to_dict()
+    d["windows"]["ai_read_scope"] = "all_windows"
+    engine.update_from_dict(d)
+
+    ev_r = engine.evaluate(
+        "window.read",
+        {"owner": "OWNER_USER", "readable": True, "app_id": "org.muta.AiDesktop.Settings"},
+    )
+    assert ev_r.decision == "deny"
+    assert ev_r.error_code == "ERR_PERMISSION_DENIED"
+
+    ev_i = engine.evaluate(
+        "gui.input",
+        {"owner": "OWNER_AI", "app_id": "org.muta.AiDesktop.Settings"},
+    )
+    assert ev_i.decision == "deny"
+    assert ev_i.error_code == "ERR_PERMISSION_DENIED"
+
+
+def test_i18n_and_settings_app_import() -> None:
+    from muta_daemon import settings_app
+    from muta_daemon.i18n import resolve_lang, tr
+
+    assert resolve_lang("ja") == "ja"
+    assert resolve_lang("en") == "en"
+    assert tr("ja", "app.title") == "Muta 設定"
+    assert tr("en", "app.title") == "Muta Settings"
+    assert settings_app.APP_ID == "org.muta.AiDesktop.Settings"

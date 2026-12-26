@@ -5,6 +5,8 @@ export type SandboxDirMode = 'rw' | 'ro';
 export type HandoverMode = 'ask' | 'sandbox_clone' | 'direct';
 export type InheritMode = 'off' | 'sandboxed_only' | 'all_ai_spawned';
 export type PolicyProfile = 'strict' | 'balanced' | 'autonomous';
+export type UiLanguage = 'auto' | 'ja' | 'en';
+export type SidebarMode = 'overlay' | 'push';
 
 export interface WindowInfo {
   id: number;
@@ -26,6 +28,18 @@ export interface DirectoryRule {
 
 export interface PolicyConfig {
   profile: PolicyProfile;
+  ui?: {
+    language: UiLanguage;
+    sidebar_mode: SidebarMode;
+    overlay_pinned: boolean;
+    sidebar_width: number;
+    font_size: number;
+  };
+  agent?: {
+    driver: string;
+    model: string;
+    timeout_sec: number;
+  };
   directories: DirectoryRule[];
   console: {
     network: Decision;

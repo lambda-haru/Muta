@@ -235,6 +235,12 @@ export class DaemonClient {
     return Boolean(ok);
   }
 
+  async openSettings(page = 'general'): Promise<boolean> {
+    const waylandDisplay = GLib.getenv('WAYLAND_DISPLAY') || '';
+    const [ok] = await this._callAsync('OpenSettings', new GLib.Variant('(ss)', [page, waylandDisplay]));
+    return Boolean(ok);
+  }
+
   async detectWindowDirectory(
     windowId: number,
     pid: number,

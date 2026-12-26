@@ -1,0 +1,153 @@
+import GLib from 'gi://GLib';
+
+import type { UiLanguage } from './types.js';
+
+export type ResolvedLang = 'ja' | 'en';
+
+export function resolveUiLang(setting: UiLanguage = 'auto'): ResolvedLang {
+  if (setting === 'ja') return 'ja';
+  if (setting === 'en') return 'en';
+  try {
+    const langs = GLib.get_language_names?.() ?? [];
+    for (const raw of langs) {
+      const low = String(raw || '').toLowerCase();
+      if (!low || low === 'c' || low === 'posix') continue;
+      return low.startsWith('ja') ? 'ja' : 'en';
+    }
+  } catch {
+    // Fallback below
+  }
+  const envLang = (GLib.getenv('LC_ALL') || GLib.getenv('LC_MESSAGES') || GLib.getenv('LANG') || '').toLowerCase();
+  return envLang.startsWith('ja') ? 'ja' : 'en';
+}
+
+const STRINGS: Record<string, Record<ResolvedLang, string>> = {
+  'tab.windows': { ja: 'Windows', en: 'Windows' },
+  'tab.console': { ja: 'Console', en: 'Console' },
+  'tab.chat': { ja: 'Chat', en: 'Chat' },
+  'hdr.kill': { ja: 'KILL', en: 'KILL' },
+  'hdr.kill_notify_title': { ja: 'Muta 緊急停止', en: 'Muta Emergency Stop' },
+  'hdr.kill_notify_body': {
+    ja: 'AI seat1 の入力をリセットし、Shared ウィンドウを一時停止しました。',
+    en: 'AI seat1 input reset & shared windows paused.',
+  },
+  'quick.mode': { ja: '表示モード', en: 'Sidebar Mode' },
+  'quick.mode.overlay': { ja: 'Overlay', en: 'Overlay' },
+  'quick.mode.push': { ja: 'Push', en: 'Push' },
+  'quick.scope': { ja: 'AI 読取範囲', en: 'Read Scope' },
+  'quick.scope.flagged': { ja: '許可のみ', en: 'Flagged' },
+  'quick.scope.all': { ja: '全ウィンドウ', en: 'All' },
+  'quick.profile': { ja: 'プロファイル', en: 'Profile' },
+  'quick.settings': { ja: '詳細設定を開く…', en: 'Open Settings…' },
+  // Windows tab
+  'win.title': { ja: 'ウィンドウ一覧', en: 'Managed Windows' },
+  'win.empty': { ja: '管理対象のウィンドウはありません。', en: 'No open windows.' },
+  'win.protected': { ja: '保護済み', en: 'Protected' },
+  'win.full_host': { ja: 'フル権限', en: 'FULL HOST' },
+  'win.paused': { ja: '一時停止中', en: 'PAUSED' },
+  'win.readable': { ja: '読取可', en: 'Read' },
+  'win.btn.user': { ja: 'User', en: 'User' },
+  'win.btn.ai': { ja: 'AI', en: 'AI' },
+  'win.btn.shared': { ja: 'Shared', en: 'Shared' },
+  'win.btn.read': { ja: 'Read', en: 'Read' },
+  'win.btn.min': { ja: '最小化', en: 'Min' },
+  'win.btn.unmin': { ja: '復元', en: 'Show' },
+  // Handover cards
+  'ho.busy.title': { ja: '実行中コマンドあり', en: 'Running Command Detected' },
+  'ho.busy.sub': {
+    ja: '隔離環境内で {procs} が実行中です。終了して元のウィンドウへ戻しますか？',
+    en: '{procs} is still running inside the sandbox. Terminate and restore the original window?',
+  },
+  'ho.busy.force': { ja: '終了して元へ戻す', en: 'Terminate & Restore' },
+  'ho.title': { ja: '高権限アプリの譲渡', en: 'High-Privilege Handover' },
+  'ho.desc.sandbox': {
+    ja: 'そのまま渡すとホスト全体へアクセス可能になります。現在のフォルダのみに限定して隔離起動（置き換え）できます。',
+    en: 'Direct handover grants full host access. You can launch an isolated sandbox clone restricted to the current folder.',
+  },
+  'ho.desc.direct': {
+    ja: 'そのまま渡すとホスト全体へアクセス可能になります。続行しますか？',
+    en: 'Direct handover grants full host access. Continue?',
+  },
+  'ho.path.hint': {
+    ja: '隔離マウントするディレクトリパス (例: ~/work)',
+    en: 'Directory path to mount in sandbox (e.g. ~/work)',
+  },
+  'ho.path.undetected': {
+    ja: '現在のディレクトリを自動特定できませんでした。パスを確認・入力してください。',
+    en: 'Could not auto-detect the current directory. Please verify or enter the path.',
+  },
+  'ho.path.empty_err': {
+    ja: '隔離起動するディレクトリパスを入力してください。',
+    en: 'Please enter a directory path for sandbox launch.',
+  },
+  'ho.err.launch': { ja: '隔離起動失敗', en: 'Sandbox launch failed' },
+  'ho.err.auto_launch': { ja: '自動隔離起動に失敗しました', en: 'Auto sandbox launch failed' },
+  'ho.btn.rw': { ja: '隔離起動 (RW)', en: 'Sandbox (RW)' },
+  'ho.btn.ro': { ja: '隔離起動 (RO)', en: 'Sandbox (RO)' },
+  'ho.btn.direct': { ja: 'そのまま渡す (フル権限)', en: 'Direct Handover (Full Access)' },
+  'ho.btn.cancel': { ja: 'キャンセル', en: 'Cancel' },
+  'ho.btn.suppress': {
+    ja: '次回からこの確認を表示しない (direct へ変更)',
+    en: 'Do not ask again (switch to direct)',
+  },
+  // Approvals
+  'appr.approve': { ja: '許可', en: 'Approve' },
+  'appr.deny': { ja: '拒否', en: 'Deny' },
+  'appr.reclaim_all': { ja: 'すべて User へ戻す', en: 'Reclaim all to User' },
+  'appr.wait': { ja: '再接続を待つ', en: 'Wait for reconnect' },
+  // Console tab
+  'con.title': { ja: '隔離コンソール (bwrap)', en: 'Isolated Console (bwrap)' },
+  'con.open_term': { ja: '端末で開く', en: 'Open Terminal' },
+  'con.empty': {
+    ja: '(待機中。下の入力欄から実行するか外部端末で開けます)',
+    en: '(Ready. Run a command below or open in an external terminal.)',
+  },
+  'con.hint': { ja: 'コマンドを入力…', en: 'Enter shell command…' },
+  'con.run': { ja: '実行', en: 'Run' },
+  // Chat tab
+  'chat.new_title': { ja: '新しいチャット', en: 'New Chat' },
+  'chat.history': { ja: '履歴', en: 'History' },
+  'chat.back': { ja: '戻る', en: 'Back' },
+  'chat.new': { ja: '新規', en: 'New' },
+  'chat.history_title': { ja: 'チャット履歴', en: 'Chat History' },
+  'chat.history_empty': { ja: '保存されたチャット履歴はまだありません。', en: 'No saved chat threads yet.' },
+  'chat.history_count': { ja: '{n}件', en: '{n} msgs' },
+  'chat.history_ctx': { ja: '文脈継続可', en: 'Resumable' },
+  'chat.welcome_sub': {
+    ja: 'AI に渡したウィンドウの並列操作や、隔離コンソールでの作業を指示できます。',
+    en: 'Ask Muta AI to operate AI-owned windows in parallel or run tasks in the isolated console.',
+  },
+  'chat.starter.1': {
+    ja: 'AI に渡しているウィンドウ一覧と状態を確認して',
+    en: 'Inspect all AI-visible windows and their current state',
+  },
+  'chat.starter.2': {
+    ja: 'AI ウィンドウをキャプチャして内容を要約して',
+    en: 'Capture the AI window and summarize its contents',
+  },
+  'chat.starter.3': {
+    ja: 'コンソールで現在の作業ディレクトリを確認して',
+    en: 'Check the current working directory in the console',
+  },
+  'chat.entry_hint': { ja: 'Muta AI に指示を送る…', en: 'Message Muta AI…' },
+  'chat.ctx_none': {
+    ja: 'AI ウィンドウ未割当（Windows タブで AI / Shared を選択）',
+    en: 'No AI windows assigned (select AI / Shared in Windows tab)',
+  },
+  'chat.picker_title': { ja: 'モデル選択', en: 'Model' },
+  'chat.thinking_level': { ja: '思考レベル', en: 'Thinking Level' },
+  'chat.copy': { ja: 'コピー', en: 'Copy' },
+  'chat.copied': { ja: 'コピー済 ✓', en: 'Copied ✓' },
+  'chat.stop': { ja: '停止', en: 'Stop' },
+};
+
+export function tr(lang: ResolvedLang, key: string, params?: Record<string, string | number>): string {
+  const entry = STRINGS[key];
+  let text = entry ? (entry[lang] ?? entry.en ?? key) : key;
+  if (params) {
+    for (const [k, v] of Object.entries(params)) {
+      text = text.replace(`{${k}}`, String(v));
+    }
+  }
+  return text;
+}

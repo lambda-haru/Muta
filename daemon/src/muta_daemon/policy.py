@@ -24,6 +24,8 @@ HandoverMode = Literal["ask", "sandbox_clone", "direct"]
 InheritMode = Literal["off", "sandboxed_only", "all_ai_spawned"]
 ProfileName = Literal["strict", "balanced", "autonomous"]
 ReadScope = Literal["flagged_only", "all_windows"]
+UiLanguage = Literal["auto", "ja", "en"]
+SidebarMode = Literal["overlay", "push"]
 
 VALID_DECISIONS = {"allow", "ask", "deny"}
 VALID_DIR_MODES = {"rw", "ro", "deny"}
@@ -32,6 +34,21 @@ VALID_HANDOVER_MODES = {"ask", "sandbox_clone", "direct"}
 VALID_INHERIT_MODES = {"off", "sandboxed_only", "all_ai_spawned"}
 VALID_PROFILES = {"strict", "balanced", "autonomous"}
 VALID_READ_SCOPES = {"flagged_only", "all_windows"}
+VALID_UI_LANGUAGES = {"auto", "ja", "en"}
+VALID_SIDEBAR_MODES = {"overlay", "push"}
+
+# Applications unconditionally excluded from AI read and input (cannot be overridden by profile)
+HARD_PROTECTED_APPS: tuple[str, ...] = (
+    "org.muta.aidesktop.settings*",
+    "*muta-settings*",
+)
+
+
+def is_hard_protected_app(app_id: str) -> bool:
+    low = (app_id or "").strip().lower()
+    if not low:
+        return False
+    return any(fnmatch.fnmatchcase(low, pat) for pat in HARD_PROTECTED_APPS)
 
 
 def _default_high_privilege_apps() -> list[str]:
@@ -161,8 +178,26 @@ def _default_balanced_command_rules() -> list[PatternRule]:
 
 
 @dataclass
+class UiPolicy:
+    language: UiLanguage = "auto"
+    sidebar_mode: SidebarMode = "overlay"
+    overlay_pinned: bool = False
+    sidebar_width: int = 380
+    font_size: int = 12
+
+
+@dataclass
+class AgentPolicy:
+    driver: str = ""
+    model: str = ""
+    timeout_sec: int = 0
+
+
+@dataclass
 class PolicyConfig:
     profile: ProfileName = "balanced"
+    ui: UiPolicy = field(default_factory=UiPolicy)
+    agent: AgentPolicy = field(default_factory=AgentPolicy)
     directories: list[DirectoryRule] = field(default_factory=list)
     console: ConsolePolicy = field(default_factory=ConsolePolicy)
     windows: WindowPolicy = field(default_factory=WindowPolicy)
@@ -273,6 +308,18 @@ class PolicyConfig:
     def to_dict(self) -> dict[str, Any]:
         return {
             "profile": self.profile,
+            "ui": {
+                "language": self.ui.language,
+                "sidebar_mode": self.ui.sidebar_mode,
+                "overlay_pinned": self.ui.overlay_pinned,
+                "sidebar_width": self.ui.sidebar_width,
+                "font_size": self.ui.font_size,
+            },
+            "agent": {
+                "driver": self.agent.driver,
+                "model": self.agent.model,
+                "timeout_sec": self.agent.timeout_sec,
+            },
             "directories": [asdict(d) for d in self.directories],
             "console": {
                 "network": self.console.network,
@@ -311,6 +358,34 @@ class PolicyConfig:
         profile_raw = data.get("profile", "balanced")
         profile: ProfileName = profile_raw if profile_raw in VALID_PROFILES else "balanced"
         base = cls.for_profile(profile)
+
+        if "ui" in data and isinstance(data["ui"], dict):
+            u = data["ui"]
+            if "language" in u:
+                lang = str(u["language"])
+                if lang not in VALID_UI_LANGUAGES:
+                    raise ValueError(f"Invalid ui.language: {lang}")
+                base.ui.language = lang  # type: ignore[assignment]
+            if "sidebar_mode" in u:
+                sm = str(u["sidebar_mode"])
+                if sm not in VALID_SIDEBAR_MODES:
+                    raise ValueError(f"Invalid ui.sidebar_mode: {sm}")
+                base.ui.sidebar_mode = sm  # type: ignore[assignment]
+            if "overlay_pinned" in u:
+                base.ui.overlay_pinned = bool(u["overlay_pinned"])
+            if "sidebar_width" in u:
+                base.ui.sidebar_width = max(280, min(720, int(u["sidebar_width"])))
+            if "font_size" in u:
+                base.ui.font_size = max(10, min(20, int(u["font_size"])))
+
+        if "agent" in data and isinstance(data["agent"], dict):
+            a = data["agent"]
+            if "driver" in a:
+                base.agent.driver = str(a["driver"]).strip()
+            if "model" in a:
+                base.agent.model = str(a["model"]).strip()
+            if "timeout_sec" in a:
+                base.agent.timeout_sec = max(0, int(a["timeout_sec"]))
 
         if "directories" in data:
             dirs: list[DirectoryRule] = []
@@ -424,6 +499,18 @@ class PolicyConfig:
             "# Decisions: 'allow' | 'ask' | 'deny'",
             "# Profiles:  'strict' | 'balanced' | 'autonomous'",
             f"profile = {_toml_str(self.profile)}",
+            "",
+            "[ui]",
+            f"language = {_toml_str(self.ui.language)}",
+            f"sidebar_mode = {_toml_str(self.ui.sidebar_mode)}",
+            f"overlay_pinned = {'true' if self.ui.overlay_pinned else 'false'}",
+            f"sidebar_width = {self.ui.sidebar_width}",
+            f"font_size = {self.ui.font_size}",
+            "",
+            "[agent]",
+            f"driver = {_toml_str(self.agent.driver)}",
+            f"model = {_toml_str(self.agent.model)}",
+            f"timeout_sec = {self.agent.timeout_sec}",
             "",
             "[console]",
             f"network = {_toml_str(self.console.network)}",
@@ -581,8 +668,22 @@ class PolicyEngine:
     def set_profile(self, profile: ProfileName, *, preserve_directories: bool = True) -> PolicyConfig:
         with self._lock:
             old_dirs = list(self._config.directories) if preserve_directories else []
+            old_ui = UiPolicy(
+                language=self._config.ui.language,
+                sidebar_mode=self._config.ui.sidebar_mode,
+                overlay_pinned=self._config.ui.overlay_pinned,
+                sidebar_width=self._config.ui.sidebar_width,
+                font_size=self._config.ui.font_size,
+            )
+            old_agent = AgentPolicy(
+                driver=self._config.agent.driver,
+                model=self._config.agent.model,
+                timeout_sec=self._config.agent.timeout_sec,
+            )
             self._config = PolicyConfig.for_profile(profile)
             self._config.directories = old_dirs
+            self._config.ui = old_ui
+            self._config.agent = old_agent
             self._save_locked()
             self._notify_listeners()
             return self._config
@@ -686,6 +787,14 @@ class PolicyEngine:
         readable = bool(ctx.get("readable", False))
         app_id = str(ctx.get("app_id", ""))
 
+        if is_hard_protected_app(app_id):
+            return PolicyEvaluation(
+                decision="deny",
+                reason=f"Application '{app_id}' is unconditionally protected from AI reading",
+                rule_source="hard_invariant:protected_app",
+                error_code="ERR_PERMISSION_DENIED",
+            )
+
         # App-level rules take priority (e.g. password managers are always denied even under all_windows)
         if app_id:
             for rule in cfg.windows.app_read_rules:
@@ -718,6 +827,13 @@ class PolicyEngine:
         keys = str(ctx.get("keys", ""))
 
         # Unconditional security boundaries enforced regardless of profile
+        if is_hard_protected_app(app_id):
+            return PolicyEvaluation(
+                "deny",
+                f"Input injection into protected application '{app_id}' is unconditionally blocked",
+                "hard_invariant:protected_app",
+                error_code="ERR_PERMISSION_DENIED",
+            )
         if is_password_field:
             return PolicyEvaluation(
                 "deny",

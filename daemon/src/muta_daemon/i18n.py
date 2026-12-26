@@ -1,0 +1,174 @@
+"""Internationalization (ja / en) helpers for Muta daemon & GTK4 settings window."""
+
+from __future__ import annotations
+
+import locale
+import os
+from typing import Literal
+
+ResolvedLang = Literal["ja", "en"]
+
+
+def resolve_lang(setting: str = "auto") -> ResolvedLang:
+    """Resolve 'auto' | 'ja' | 'en' into concrete 'ja' or 'en'."""
+    low = (setting or "auto").strip().lower()
+    if low == "ja":
+        return "ja"
+    if low == "en":
+        return "en"
+    for env_key in ("LC_ALL", "LC_MESSAGES", "LANG", "LANGUAGE"):
+        val = os.environ.get(env_key, "").strip().lower()
+        if val:
+            return "ja" if val.startswith("ja") else "en"
+    try:
+        loc = (locale.getlocale()[0] or "").lower()
+        if loc.startswith("ja"):
+            return "ja"
+    except Exception:
+        pass
+    return "en"
+
+
+_STRINGS: dict[str, dict[ResolvedLang, str]] = {
+    "app.title": {"ja": "Muta 設定", "en": "Muta Settings"},
+    "nav.general": {"ja": "一般", "en": "General"},
+    "nav.platform": {"ja": "AI プラットフォーム", "en": "AI Platform"},
+    "nav.policy": {"ja": "権限・ポリシー", "en": "Permissions & Policy"},
+    "nav.handover": {"ja": "譲渡・サンドボックス", "en": "Handover & Sandbox"},
+    "nav.apps": {"ja": "アプリ別ルール", "en": "Apps & Security"},
+    "status.saved": {"ja": "保存しました", "en": "Saved"},
+    "status.daemon_offline": {
+        "ja": "muta-daemon に接続できません。設定は表示のみです。",
+        "en": "Cannot connect to muta-daemon. Settings are read-only.",
+    },
+    # General
+    "gen.group.lang": {"ja": "言語と表示", "en": "Language & Appearance"},
+    "gen.lang.title": {"ja": "表示言語", "en": "Display Language"},
+    "gen.lang.sub": {"ja": "サイドバーと設定ウィンドウに即時反映されます", "en": "Applied immediately to sidebar and settings"},
+    "gen.lang.auto": {"ja": "自動（OS 設定に従う）", "en": "Auto (Follow OS)"},
+    "gen.lang.ja": {"ja": "日本語", "en": "日本語 (Japanese)"},
+    "gen.lang.en": {"ja": "English", "en": "English"},
+    "gen.font_size.title": {"ja": "サイドバーのフォントサイズ (px)", "en": "Sidebar Font Size (px)"},
+    "gen.font_size.sub": {"ja": "10〜20 px の範囲でサイドバー全体の文字サイズを調整します", "en": "Scale all sidebar text proportionally (10–20 px)"},
+    "gen.group.sidebar": {"ja": "サイドバー動作", "en": "Sidebar Behavior"},
+    "gen.sidebar_mode.title": {"ja": "表示モード", "en": "Display Mode"},
+    "gen.sidebar_mode.sub": {"ja": "Overlay は画面端から重ね表示、Push は作業領域を確保します", "en": "Overlay floats above windows; Push reserves screen space"},
+    "gen.sidebar_mode.overlay": {"ja": "Overlay（重ね表示）", "en": "Overlay (Floating)"},
+    "gen.sidebar_mode.push": {"ja": "Push（常時領域確保）", "en": "Push (Docked)"},
+    "gen.sidebar_width.title": {"ja": "サイドバーの幅 (px)", "en": "Sidebar Width (px)"},
+    "gen.sidebar_width.sub": {"ja": "280〜720 px の範囲で変更できます", "en": "Adjust sidebar width (280–720 px)"},
+    "gen.overlay_pinned.title": {"ja": "Overlay をピン留め", "en": "Pin Overlay"},
+    "gen.overlay_pinned.sub": {"ja": "外側クリックやマウス離脱で自動的に隠さないようにします", "en": "Keep Overlay open even when clicking outside"},
+    # AI Platform
+    "plat.group.active": {"ja": "使用する AI プラットフォーム", "en": "Active AI Platform"},
+    "plat.group.active.desc": {
+        "ja": "チャットから呼び出すエージェント CLI / API を選択します",
+        "en": "Choose the AI agent CLI or API backend used by Sidebar Chat",
+    },
+    "plat.ready": {"ja": "利用可能", "en": "Ready"},
+    "plat.unavailable": {"ja": "未導入 / 未設定", "en": "Not available"},
+    "plat.group.model": {"ja": "デフォルトモデル", "en": "Default Model"},
+    "plat.model.title": {"ja": "モデル", "en": "Model"},
+    "plat.model.refresh": {"ja": "モデル一覧を更新", "en": "Refresh models"},
+    "plat.adv.title": {"ja": "詳細設定（API キー・タイムアウト）", "en": "Advanced (API Key & Timeout)"},
+    "plat.adv.sub": {"ja": "Gemini API キーの設定や CLI 実行タイムアウトを管理します", "en": "Configure Gemini API key and optional CLI execution timeout"},
+    "plat.gemini_key.title": {"ja": "Gemini API キー", "en": "Gemini API Key"},
+    "plat.gemini_key.saved": {"ja": "保存済み (~/.config/muta/gemini_api_key)", "en": "Configured (~/.config/muta/gemini_api_key)"},
+    "plat.gemini_key.unset": {"ja": "未設定", "en": "Not configured"},
+    "plat.gemini_key.save": {"ja": "キーを保存", "en": "Save Key"},
+    "plat.gemini_key.clear": {"ja": "削除", "en": "Clear"},
+    "plat.timeout.title": {"ja": "エージェント実行タイムアウト (秒)", "en": "Agent Timeout (seconds)"},
+    "plat.timeout.sub": {"ja": "0 = 無制限（完了または Stop まで待機）", "en": "0 = Unlimited (wait until finished or stopped)"},
+    # Permissions & Policy
+    "pol.group.preset": {"ja": "基本ポリシー", "en": "Core Policy"},
+    "pol.profile.title": {"ja": "権限プロファイル", "en": "Permission Profile"},
+    "pol.profile.sub": {"ja": "プロファイル切替時もディレクトリ・UI・AI設定は保持されます", "en": "Preserves directories, UI, and AI settings when switching"},
+    "pol.profile.strict": {"ja": "Strict（厳格）", "en": "Strict"},
+    "pol.profile.balanced": {"ja": "Balanced（標準）", "en": "Balanced"},
+    "pol.profile.autonomous": {"ja": "Autonomous（自律）", "en": "Autonomous"},
+    "pol.read_scope.title": {"ja": "AI のウィンドウ読み取り範囲", "en": "AI Window Read Scope"},
+    "pol.read_scope.sub": {"ja": "未譲渡ウィンドウの読み取り可否を制御します", "en": "Controls whether AI can read non-handed-over windows"},
+    "pol.read_scope.flagged": {"ja": "許可フラグ付きのみ (flagged_only)", "en": "Flagged Windows Only"},
+    "pol.read_scope.all": {"ja": "全ウィンドウ (all_windows)", "en": "All Windows"},
+    "pol.group.dirs": {"ja": "隔離コンソール許可ディレクトリ", "en": "Allowed Console Directories"},
+    "pol.group.dirs.desc": {
+        "ja": "専用 bwrap コンソールへマウントするフォルダと権限（RW / RO / Deny）",
+        "en": "Folders mounted into the isolated bwrap console with RW / RO / Deny rules",
+    },
+    "pol.dirs.add": {"ja": "フォルダを追加…", "en": "Add Folder…"},
+    "pol.dirs.empty": {"ja": "許可ディレクトリがありません", "en": "No allowed directories configured"},
+    "pol.group.io": {"ja": "ネットワークとクリップボード", "en": "Network & Clipboard"},
+    "pol.net.title": {"ja": "コンソールからのネットワーク通信", "en": "Console Network Access"},
+    "pol.clip_r.title": {"ja": "AI クリップボード読み取り", "en": "AI Clipboard Read"},
+    "pol.clip_w.title": {"ja": "AI クリップボード書き込み", "en": "AI Clipboard Write"},
+    "pol.adv.title": {"ja": "詳細ルール（コマンド・GUI 入力）", "en": "Advanced Rules (Commands & GUI Input)"},
+    "pol.adv.sub": {"ja": "正規表現コマンドルールや GUI 入力の既定アクションを編集します", "en": "Edit regex command rules and default GUI input decisions"},
+    "pol.cmd_default.title": {"ja": "既定のコマンド実行ポリシー", "en": "Default Command Policy"},
+    "pol.cmd_timeout.title": {"ja": "コマンド既定タイムアウト (ms)", "en": "Default Command Timeout (ms)"},
+    "pol.gui_default.title": {"ja": "既定の GUI 入力ポリシー", "en": "Default GUI Input Policy"},
+    "pol.shortcut_dec.title": {"ja": "危険ショートカット（Ctrl+Q / Alt+F4 等）", "en": "Sensitive Shortcuts (Ctrl+Q, Alt+F4…)"},
+    "pol.cmd_rules.add": {"ja": "コマンドルールを追加", "en": "Add Command Rule"},
+    "pol.cmd_rules.pattern": {"ja": "正規表現パターン (例: ^git\\s+push)", "en": "Regex pattern (e.g. ^git\\s+push)"},
+    "pol.cmd_rules.reason": {"ja": "理由（任意）", "en": "Reason (optional)"},
+    # Handover & Sandbox
+    "ho.group.modes": {"ja": "高権限アプリの譲渡動作", "en": "High-Privilege Handover"},
+    "ho.group.modes.desc": {
+        "ja": "ファイルマネージャや端末を AI へ渡す際の隔離ポリシー",
+        "en": "Isolation behavior when handing Nautilus or terminals to AI",
+    },
+    "ho.nautilus.title": {"ja": "Nautilus の譲渡モード", "en": "Nautilus Handover Mode"},
+    "ho.terminal.title": {"ja": "端末（Terminal）の譲渡モード", "en": "Terminal Handover Mode"},
+    "ho.mode.ask": {"ja": "毎回確認 (ask)", "en": "Ask Every Time"},
+    "ho.mode.sandbox": {"ja": "自動で隔離起動 (sandbox_clone)", "en": "Auto Sandbox Clone"},
+    "ho.mode.direct": {"ja": "そのまま譲渡 (direct)", "en": "Direct Handover"},
+    "ho.dir_mode.title": {"ja": "隔離起動時の既定アクセス権", "en": "Default Sandbox Access"},
+    "ho.dir_mode.rw": {"ja": "読み書き (RW)", "en": "Read & Write (RW)"},
+    "ho.dir_mode.ro": {"ja": "読み取り専用 (RO)", "en": "Read-Only (RO)"},
+    "ho.shared.title": {"ja": "Shared モードにも隔離確認を適用", "en": "Apply Handover Rules to Shared"},
+    "ho.warn_confirm.title": {"ja": "高権限アプリの直接譲渡時に確認警告を表示", "en": "Warn Before Direct High-Privilege Handover"},
+    "ho.warn_badge.title": {"ja": "フル権限譲渡ウィンドウに警告バッジを表示", "en": "Show Full-Host Warning Badge"},
+    "ho.inherit.title": {"ja": "AI が起動した子ウィンドウの所有権継承", "en": "AI-Spawned Child Window Inheritance"},
+    "ho.inherit.sandboxed": {"ja": "隔離ウィンドウ内のみ継承 (sandboxed_only)", "en": "Sandboxed Windows Only"},
+    "ho.inherit.all": {"ja": "すべての AI 子ウィンドウを継承 (all_ai_spawned)", "en": "All AI-Spawned Windows"},
+    "ho.inherit.off": {"ja": "継承しない (off)", "en": "Off"},
+    "ho.adv.mask.title": {"ja": "機密ディレクトリ保護（$HOME マスク）", "en": "Sensitive Home Directory Masking"},
+    "ho.adv.mask.sub": {
+        "ja": "$HOME 全体をマウントした際も認証情報フォルダを自動遮断します",
+        "en": "Auto-mask credential folders with empty tmpfs when $HOME is mounted",
+    },
+    "ho.mask.enable": {"ja": "機密ディレクトリを自動マスクする", "en": "Auto-Mask Sensitive $HOME Dirs"},
+    "ho.mask.add_hint": {"ja": "$HOME からの相対パス (例: .kube)", "en": "Relative path under $HOME (e.g. .kube)"},
+    # Apps & Security
+    "apps.group.shared": {"ja": "Shared モード動作", "en": "Shared Mode Behavior"},
+    "apps.auto_resume.title": {"ja": "人間操作後の自動再開タイマー (秒)", "en": "Auto-Resume After Human Input (sec)"},
+    "apps.auto_resume.sub": {"ja": "0 = 手動再開のみ", "en": "0 = Manual resume only"},
+    "apps.read_rules.title": {"ja": "アプリ別 読み取りルール", "en": "Per-App Read Rules"},
+    "apps.read_rules.sub": {"ja": "パスワードマネージャ等の AI 読み取り可否を glob で指定", "en": "Allow / ask / deny AI reading by app_id glob pattern"},
+    "apps.input_rules.title": {"ja": "アプリ別 入力ルール", "en": "Per-App Input Rules"},
+    "apps.input_rules.sub": {"ja": "特定アプリへの AI 入力操作を glob で制限", "en": "Allow / ask / deny AI input by app_id glob pattern"},
+    "apps.hp.title": {"ja": "高権限アプリ一覧（警告・隔離対象）", "en": "High-Privilege App Patterns"},
+    "apps.hp.sub": {"ja": "譲渡時に隔離起動や警告の対象となる app_id パターン", "en": "app_id glob patterns treated as high-privilege apps"},
+    "apps.pass.title": {"ja": "Shared パススルー対象アプリ", "en": "Shared Passthrough Apps"},
+    "apps.pass.sub": {"ja": "Shared モードで人間操作を自動一時停止しないアプリ", "en": "Apps where human input does not pause AI in Shared mode"},
+    "apps.pattern_hint": {"ja": "app_id パターン (例: *firefox*)", "en": "app_id glob (e.g. *firefox*)"},
+    "apps.protected_note": {
+        "ja": "※ Muta 設定ウィンドウ自体は常に AI からの読み取り・操作・譲渡が禁止されています。",
+        "en": "Note: The Muta Settings window itself is unconditionally protected from AI read, input, and handover.",
+    },
+    # Common decisions & buttons
+    "dec.allow": {"ja": "許可 (allow)", "en": "Allow"},
+    "dec.ask": {"ja": "確認 (ask)", "en": "Ask"},
+    "dec.deny": {"ja": "拒否 (deny)", "en": "Deny"},
+    "dir.rw": {"ja": "読み書き (RW)", "en": "RW"},
+    "dir.ro": {"ja": "読取専用 (RO)", "en": "RO"},
+    "dir.deny": {"ja": "遮断 (Deny)", "en": "Deny"},
+    "btn.add": {"ja": "追加", "en": "Add"},
+    "btn.remove": {"ja": "削除", "en": "Remove"},
+}
+
+
+def tr(lang: ResolvedLang, key: str) -> str:
+    entry = _STRINGS.get(key)
+    if not entry:
+        return key
+    return entry.get(lang) or entry.get("en") or key

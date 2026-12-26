@@ -6,18 +6,84 @@
   color: #e6edf7;
   padding: 10px;
   spacing: 8px;
+  font-size: 12px;
 }
 
 .muta-header {
-  spacing: 6px;
+  spacing: 5px;
   padding-bottom: 6px;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.1);
 }
 
 .muta-title {
   font-weight: 700;
-  font-size: 14px;
+  font-size: 1.2em;
   color: #7cc4ff;
+}
+
+.muta-hdr-icon-btn {
+  background-color: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 6px;
+  padding: 3px 7px;
+  font-size: 0.95em;
+  color: #cbd5e1;
+}
+
+.muta-hdr-icon-btn:hover {
+  background-color: rgba(124, 196, 255, 0.22);
+  border-color: rgba(124, 196, 255, 0.45);
+  color: #ffffff;
+}
+
+.muta-hdr-icon-btn-active {
+  background-color: rgba(56, 189, 248, 0.28);
+  border-color: #7cc4ff;
+  color: #ffffff;
+}
+
+.muta-quick-menu {
+  background-color: rgba(12, 17, 29, 0.96);
+  border: 1px solid rgba(124, 196, 255, 0.25);
+  border-radius: 10px;
+  padding: 7px 9px;
+  spacing: 6px;
+}
+
+.muta-quick-row {
+  spacing: 8px;
+}
+
+.muta-quick-label {
+  font-size: 0.92em;
+  color: #cbd5e1;
+}
+
+/* 3-tab underline tab bar (Windows / Console / Chat) */
+.muta-tabbar {
+  border-bottom: 1px solid rgba(255, 255, 255, 0.12);
+  spacing: 2px;
+}
+
+.muta-tab-btn {
+  background-color: transparent;
+  border: none;
+  border-bottom: 2px solid transparent;
+  border-radius: 6px 6px 0 0;
+  padding: 7px 6px 6px 6px;
+  font-size: 0.95em;
+  font-weight: 600;
+  color: #94a3b8;
+}
+
+.muta-tab-btn:hover {
+  background-color: rgba(255, 255, 255, 0.05);
+  color: #e2e8f0;
+}
+
+.muta-tab-btn-active {
+  background-color: rgba(56, 189, 248, 0.08);
+  border-bottom: 2px solid #38bdf8;
+  color: #f8fafc;
 }
 
 .muta-btn {
@@ -25,7 +91,7 @@
   border: 1px solid rgba(255, 255, 255, 0.14);
   border-radius: 6px;
   padding: 4px 8px;
-  font-size: 11px;
+  font-size: 0.92em;
   color: #e6edf7;
 }
 
@@ -43,7 +109,7 @@
   border: 1px solid #ff7b7b;
   border-radius: 6px;
   padding: 4px 10px;
-  font-size: 11px;
+  font-size: 0.92em;
   font-weight: 700;
   color: #ffffff;
 }
@@ -62,7 +128,7 @@
 
 .muta-section-title {
   font-weight: 700;
-  font-size: 12px;
+  font-size: 1em;
   color: #9bb4d4;
 }
 
@@ -97,7 +163,7 @@
 .muta-badge {
   border-radius: 4px;
   padding: 2px 6px;
-  font-size: 10px;
+  font-size: 0.84em;
   font-weight: 700;
 }
 
@@ -133,8 +199,14 @@
   color: #fca5a5;
 }
 
+.muta-badge-protected {
+  background-color: rgba(148, 163, 184, 0.2);
+  border: 1px solid rgba(148, 163, 184, 0.45);
+  color: #cbd5e1;
+}
+
 .muta-sandbox-path {
-  font-size: 10px;
+  font-size: 0.84em;
   font-family: monospace;
   color: #94a3b8;
 }
@@ -148,23 +220,23 @@
 }
 
 .muta-handover-title {
-  font-size: 12px;
+  font-size: 1em;
   font-weight: 700;
   color: #fde68a;
 }
 
 .muta-handover-sub {
-  font-size: 11px;
+  font-size: 0.92em;
   color: #e2e8f0;
 }
 
 .muta-handover-warn {
-  font-size: 10px;
+  font-size: 0.84em;
   color: #fbbf24;
 }
 
 .muta-handover-err {
-  font-size: 10px;
+  font-size: 0.84em;
   color: #fca5a5;
 }
 
@@ -185,7 +257,7 @@
   padding: 6px 8px;
   min-height: 26px;
   color: #f1f5f9;
-  font-size: 12px;
+  font-size: 1em;
 }
 
 .muta-entry:focus {
@@ -198,7 +270,7 @@
   border-radius: 6px;
   padding: 6px;
   font-family: monospace;
-  font-size: 11px;
+  font-size: 0.92em;
   color: #cbd5e1;
 }
 
@@ -214,7 +286,7 @@
   border: 1px solid rgba(255, 255, 255, 0.12);
   border-radius: 7px;
   padding: 3px 8px;
-  font-size: 10px;
+  font-size: 0.84em;
   font-weight: 600;
   color: #cbd5e1;
 }
@@ -232,7 +304,7 @@
 }
 
 .muta-chat-top-title {
-  font-size: 11px;
+  font-size: 0.92em;
   color: #94a3b8;
   text-align: center;
 }
@@ -275,18 +347,18 @@
 }
 
 .muta-history-title {
-  font-size: 12px;
+  font-size: 1em;
   font-weight: 700;
   color: #e2e8f0;
 }
 
 .muta-history-preview {
-  font-size: 11px;
+  font-size: 0.92em;
   color: #94a3b8;
 }
 
 .muta-history-meta {
-  font-size: 9px;
+  font-size: 0.76em;
   color: #64748b;
 }
 
@@ -294,7 +366,7 @@
   background-color: transparent;
   border-radius: 5px;
   padding: 1px 6px;
-  font-size: 12px;
+  font-size: 1em;
   color: #64748b;
 }
 
@@ -309,13 +381,13 @@
 }
 
 .muta-chat-welcome-title {
-  font-size: 16px;
+  font-size: 1.34em;
   font-weight: 700;
   color: #7dd3fc;
 }
 
 .muta-chat-welcome-sub {
-  font-size: 12px;
+  font-size: 1em;
   color: #94a3b8;
 }
 
@@ -338,7 +410,7 @@
 }
 
 .muta-starter-label {
-  font-size: 11px;
+  font-size: 0.92em;
   color: #cbd5e1;
 }
 
@@ -364,12 +436,12 @@
 }
 
 .muta-chat-user-text {
-  font-size: 12px;
+  font-size: 1em;
   color: #f8fafc;
 }
 
 .muta-chat-user-time {
-  font-size: 9px;
+  font-size: 0.76em;
   color: rgba(226, 232, 240, 0.72);
 }
 
@@ -388,13 +460,13 @@
 }
 
 .muta-chat-meta {
-  font-size: 11px;
+  font-size: 0.92em;
   color: #7dd3fc;
   font-weight: 700;
 }
 
 .muta-chat-time {
-  font-size: 9px;
+  font-size: 0.76em;
   color: #64748b;
 }
 
@@ -402,7 +474,7 @@
   background-color: rgba(255, 255, 255, 0.06);
   border-radius: 5px;
   padding: 1px 6px;
-  font-size: 10px;
+  font-size: 0.84em;
   color: #94a3b8;
 }
 
@@ -412,7 +484,7 @@
 }
 
 .muta-chat-text {
-  font-size: 12px;
+  font-size: 1em;
   color: #e2e8f0;
 }
 
@@ -431,7 +503,7 @@
 }
 
 .muta-chat-sys-text {
-  font-size: 11px;
+  font-size: 0.92em;
   color: #cbd5e1;
 }
 
@@ -444,12 +516,12 @@
 }
 
 .muta-chat-thinking-icon {
-  font-size: 12px;
+  font-size: 1em;
   color: #38bdf8;
 }
 
 .muta-chat-thinking-text {
-  font-size: 11px;
+  font-size: 0.92em;
   color: #bae6fd;
 }
 
@@ -458,7 +530,7 @@
   border: 1px solid rgba(248, 113, 113, 0.55);
   border-radius: 6px;
   padding: 2px 8px;
-  font-size: 10px;
+  font-size: 0.84em;
   font-weight: 700;
   color: #fecaca;
 }
@@ -486,27 +558,27 @@
 }
 
 .muta-context-chip-label {
-  font-size: 10px;
+  font-size: 0.84em;
   color: #cbd5e1;
 }
 
 .muta-chip-dot-ai {
-  font-size: 9px;
+  font-size: 0.76em;
   color: #38bdf8;
 }
 
 .muta-chip-dot-shared {
-  font-size: 9px;
+  font-size: 0.76em;
   color: #fbbf24;
 }
 
 .muta-chip-dot-read {
-  font-size: 9px;
+  font-size: 0.76em;
   color: #60a5fa;
 }
 
 .muta-chat-context-muted {
-  font-size: 10px;
+  font-size: 0.84em;
   color: #64748b;
 }
 
@@ -533,7 +605,7 @@
   padding: 6px 6px;
   min-height: 30px;
   color: #f8fafc;
-  font-size: 12px;
+  font-size: 1em;
 }
 
 .muta-chat-send {
@@ -542,7 +614,7 @@
   border-radius: 999px;
   width: 28px;
   height: 28px;
-  font-size: 13px;
+  font-size: 1.08em;
   font-weight: 700;
   color: #ffffff;
 }
@@ -554,7 +626,7 @@
 .muta-chat-send-stop {
   background-color: rgba(220, 38, 38, 0.85);
   border-color: #fca5a5;
-  font-size: 11px;
+  font-size: 0.92em;
 }
 
 .muta-composer-bar {
@@ -568,7 +640,7 @@
   border: 1px solid rgba(255, 255, 255, 0.12);
   border-radius: 999px;
   padding: 3px 9px;
-  font-size: 10px;
+  font-size: 0.84em;
   font-weight: 600;
   color: #bae6fd;
 }
@@ -583,7 +655,7 @@
   border: 1px solid rgba(167, 139, 250, 0.38);
   border-radius: 999px;
   padding: 3px 8px;
-  font-size: 10px;
+  font-size: 0.84em;
   font-weight: 600;
   color: #ddd6fe;
 }
@@ -600,7 +672,7 @@
 }
 
 .muta-picker-sublabel {
-  font-size: 10px;
+  font-size: 0.84em;
   font-weight: 700;
   color: #94a3b8;
 }
@@ -610,7 +682,7 @@
   border: 1px solid rgba(255, 255, 255, 0.1);
   border-radius: 6px;
   padding: 4px 6px;
-  font-size: 10px;
+  font-size: 0.84em;
   color: #cbd5e1;
 }
 
@@ -629,7 +701,7 @@
   background-color: transparent;
   border-radius: 6px;
   padding: 3px 7px;
-  font-size: 10px;
+  font-size: 0.84em;
   color: #94a3b8;
 }
 
@@ -651,7 +723,7 @@
 }
 
 .muta-picker-title {
-  font-size: 11px;
+  font-size: 0.92em;
   font-weight: 700;
   color: #93c5fd;
 }
@@ -660,7 +732,7 @@
   background-color: rgba(255, 255, 255, 0.07);
   border-radius: 5px;
   padding: 1px 6px;
-  font-size: 11px;
+  font-size: 0.92em;
   color: #cbd5e1;
 }
 
@@ -677,7 +749,7 @@
   border: 1px solid rgba(255, 255, 255, 0.1);
   border-radius: 6px;
   padding: 3px 5px;
-  font-size: 10px;
+  font-size: 0.84em;
   color: #e2e8f0;
 }
 
@@ -693,7 +765,7 @@
 }
 
 .muta-picker-hint {
-  font-size: 10px;
+  font-size: 0.84em;
   color: #fbbf24;
   background-color: rgba(245, 158, 11, 0.1);
   border-radius: 6px;
@@ -723,12 +795,12 @@
 }
 
 .muta-picker-item-label {
-  font-size: 11px;
+  font-size: 0.92em;
   color: #e2e8f0;
 }
 
 .muta-picker-check {
-  font-size: 11px;
+  font-size: 0.92em;
   font-weight: 700;
   color: #38bdf8;
 }
@@ -739,21 +811,21 @@
 }
 
 .muta-md-h1 {
-  font-size: 14px;
+  font-size: 1.18em;
   font-weight: 700;
   color: #93c5fd;
   padding-top: 3px;
 }
 
 .muta-md-h2 {
-  font-size: 13px;
+  font-size: 1.08em;
   font-weight: 700;
   color: #7dd3fc;
   padding-top: 2px;
 }
 
 .muta-md-h3 {
-  font-size: 12px;
+  font-size: 1em;
   font-weight: 700;
   color: #bae6fd;
 }
@@ -772,7 +844,7 @@
 }
 
 .muta-md-quote-text {
-  font-size: 11px;
+  font-size: 0.92em;
   font-style: italic;
   color: #cbd5e1;
 }
@@ -787,7 +859,7 @@
 }
 
 .muta-md-list-marker {
-  font-size: 12px;
+  font-size: 1em;
   font-weight: 700;
   color: #38bdf8;
 }
@@ -806,7 +878,7 @@
 }
 
 .muta-md-code-lang {
-  font-size: 10px;
+  font-size: 0.84em;
   font-family: monospace;
   color: #94a3b8;
 }
@@ -815,7 +887,7 @@
   background-color: rgba(255, 255, 255, 0.08);
   border-radius: 5px;
   padding: 2px 7px;
-  font-size: 10px;
+  font-size: 0.84em;
   color: #cbd5e1;
 }
 
@@ -826,7 +898,7 @@
 
 .muta-md-code-text {
   font-family: monospace;
-  font-size: 11px;
+  font-size: 0.92em;
   color: #e2e8f0;
 }
 
@@ -855,7 +927,7 @@
 }
 
 .muta-md-table-cell {
-  font-size: 11px;
+  font-size: 0.92em;
   color: #e2e8f0;
 }
 

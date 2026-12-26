@@ -6,15 +6,13 @@ import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import type { CompositorDbusService } from './compositorDbus.js';
 import type { DaemonClient } from './daemonClient.js';
 import { classifyHighPrivilege, HandoverManager } from './handover.js';
+import { resolveUiLang, tr, type ResolvedLang } from './i18n.js';
 import { renderMarkdownWidget } from './markdown.js';
 import type {
   AiOwner,
   ApprovalRequest,
   ChatMessage,
-  Decision,
-  DirMode,
   HandoverMode,
-  InheritMode,
   PolicyConfig,
   PolicyProfile,
   SandboxDirMode,
@@ -37,7 +35,7 @@ type PendingHandoverPrompt =
       processes: string[];
     };
 
-type SidebarTab = 'windows' | 'policy' | 'console' | 'chat';
+type SidebarTab = 'windows' | 'console' | 'chat';
 
 export class MutaSidebar {
   private _settings: any;
@@ -48,14 +46,16 @@ export class MutaSidebar {
 
   private _root: any = null;
   private _edgeTrigger: any = null;
-  private _modeBtn: any = null;
   private _pinBtn: any = null;
-  private _scopeBtn: any = null;
-  private _profileBtn: any = null;
+  private _moreBtn: any = null;
+  private _settingsBtn: any = null;
+  private _quickMenuBox: any = null;
+  private _quickMenuOpen = false;
   private _bodyScroll: any = null;
   private _bodyBox: any = null;
   private _chatTopBar: any = null;
   private _chatHistBtn: any = null;
+  private _chatNewBtn: any = null;
   private _chatTopTitle: any = null;
   private _footerBox: any = null;
   private _chatComposerCard: any = null;
@@ -63,6 +63,7 @@ export class MutaSidebar {
   private _chatEntry: any = null;
   private _consoleFooter: any = null;
   private _consoleEntry: any = null;
+  private _consoleRunBtn: any = null;
   private _chatContextBox: any = null;
   private _chatPickerBox: any = null;
   private _chatModelBtn: any = null;
@@ -72,10 +73,13 @@ export class MutaSidebar {
   private _tabButtons = new Map<SidebarTab, any>();
 
   private _activeTab: SidebarTab = 'windows';
+  private _lang: ResolvedLang = resolveUiLang('auto');
+  private _fontSize = 12;
   private _pushMode = false;
   private _pinned = false;
   private _visible = true;
   private _width = 380;
+  private _chatUnread = false;
 
   private _policy: PolicyConfig | null = null;
   private _activeDriver = 'agy';
@@ -157,6 +161,7 @@ export class MutaSidebar {
     });
 
     this._buildHeader();
+    this._buildQuickMenu();
     this._buildTabs();
 
     this._approvalBox = new St.BoxLayout({ vertical: true, style_class: 'muta-section' });
@@ -196,6 +201,7 @@ export class MutaSidebar {
     });
 
     this._attachChrome();
+    this._applyFontScale();
     this._updateGeometry();
 
     this._monitorsChangedId = Main.layoutManager.connect('monitors-changed', () => {
@@ -467,13 +473,103 @@ export class MutaSidebar {
     });
   }
 
+  private _t(key: string, params?: Record<string, string | number>): string {
+    return tr(this._lang, key, params);
+  }
+
+  private _applyFontScale(): void {
+    if (!this._root || this._root.is_destroyed?.()) return;
+    const clamped = Math.max(10, Math.min(20, Math.round(this._fontSize || 12)));
+    this._root.set_style(`font-size: ${clamped}px;`);
+  }
+
+  private _refreshLocalizedStaticControls(): void {
+    if (this._chatEntry && !this._chatEntry.is_destroyed?.()) {
+      this._chatEntry.hint_text = this._t('chat.entry_hint');
+    }
+    if (this._consoleEntry && !this._consoleEntry.is_destroyed?.()) {
+      this._consoleEntry.hint_text = this._t('con.hint');
+    }
+    if (this._consoleRunBtn && !this._consoleRunBtn.is_destroyed?.()) {
+      this._consoleRunBtn.label = this._t('con.run');
+    }
+    if (this._chatNewBtn && !this._chatNewBtn.is_destroyed?.()) {
+      this._chatNewBtn.label = `+ ${this._t('chat.new')}`;
+    }
+  }
+
+  private _persistUiPatch(patch: Partial<NonNullable<PolicyConfig['ui']>>): void {
+    if (!this._policy) return;
+    const updated: PolicyConfig = JSON.parse(JSON.stringify(this._policy));
+    updated.ui = {
+      language: updated.ui?.language ?? 'auto',
+      sidebar_mode: updated.ui?.sidebar_mode ?? (this._pushMode ? 'push' : 'overlay'),
+      overlay_pinned: updated.ui?.overlay_pinned ?? this._pinned,
+      sidebar_width: updated.ui?.sidebar_width ?? this._width,
+      font_size: updated.ui?.font_size ?? this._fontSize,
+      ...patch,
+    };
+    this._daemon.updatePolicy(updated).catch((e) => logError(e, 'Muta: update UI policy failed'));
+  }
+
   setPolicy(policy: PolicyConfig): void {
+    const prevDriver = this._policy?.agent?.driver ?? this._activeDriver;
     this._policy = policy;
     this._compositor.setReadScopeAll(policy.windows.ai_read_scope === 'all_windows');
-    this._updateHeaderLabels();
-    if (this._activeTab === 'policy') {
-      this.render();
+
+    let geomChanged = false;
+    let chromeChanged = false;
+    const ui = policy.ui;
+    if (ui) {
+      const nextLang = resolveUiLang(ui.language ?? 'auto');
+      if (nextLang !== this._lang) {
+        this._lang = nextLang;
+        this._refreshLocalizedStaticControls();
+      }
+      const nextFont = Math.max(10, Math.min(20, Number(ui.font_size || 12)));
+      if (nextFont !== this._fontSize) {
+        this._fontSize = nextFont;
+        this._applyFontScale();
+      }
+      const nextWidth = Math.max(280, Math.min(720, Number(ui.sidebar_width || 380)));
+      if (nextWidth !== this._width) {
+        this._width = nextWidth;
+        this._settings.set_int('sidebar-width', nextWidth);
+        geomChanged = true;
+      }
+      const nextPush = ui.sidebar_mode === 'push';
+      if (nextPush !== this._pushMode) {
+        this._pushMode = nextPush;
+        this._settings.set_string('sidebar-mode', nextPush ? 'push' : 'overlay');
+        chromeChanged = true;
+      }
+      const nextPin = Boolean(ui.overlay_pinned);
+      if (nextPin !== this._pinned) {
+        this._pinned = nextPin;
+        this._settings.set_boolean('overlay-pinned', nextPin);
+      }
     }
+
+    if (chromeChanged) {
+      this._cancelAutoHide();
+      this._reattachChrome();
+      this._applyVisibility();
+    } else if (geomChanged) {
+      this._updateGeometry();
+    }
+
+    if (policy.agent?.driver && policy.agent.driver !== prevDriver) {
+      this._activeDriver = policy.agent.driver;
+      this._loadAgentModels(false);
+    } else if (policy.agent?.model !== undefined && policy.agent.model !== this._activeModel) {
+      this._activeModel = policy.agent.model;
+      this._updateChatComposerControls();
+    }
+
+    this._updateHeaderLabels();
+    this._renderQuickMenu();
+    this._renderApprovals();
+    this.render();
   }
 
   addApprovalRequest(req: ApprovalRequest): void {
@@ -549,6 +645,9 @@ export class MutaSidebar {
     }
     if (role !== 'user') {
       this._stopThinking();
+      if (this._activeTab !== 'chat') {
+        this._chatUnread = true;
+      }
     }
     const now = new Date();
     const hh = String(now.getHours()).padStart(2, '0');
@@ -557,6 +656,7 @@ export class MutaSidebar {
     if (this._chatLog.length > 200) {
       this._chatLog.shift();
     }
+    this._updateTabStyles();
     if (this._activeTab === 'chat' && !this._historyOpen) {
       this.render();
     }
@@ -621,6 +721,8 @@ export class MutaSidebar {
     if (!this._bodyBox) return;
     this._bodyBox.destroy_all_children();
     this._updateHeaderLabels();
+    this._updateTabStyles();
+    this._refreshLocalizedStaticControls();
 
     if (this._chatTopBar) {
       this._chatTopBar.visible = this._activeTab === 'chat';
@@ -634,8 +736,6 @@ export class MutaSidebar {
 
     if (this._activeTab === 'windows') {
       this._renderWindowsTab();
-    } else if (this._activeTab === 'policy') {
-      this._renderPolicyTab();
     } else if (this._activeTab === 'console') {
       this._renderConsoleTab();
     } else {
@@ -761,7 +861,7 @@ export class MutaSidebar {
     if (visibleWins.length === 0) {
       this._chatContextBox.add_child(
         new St.Label({
-          text: 'AI ウィンドウ未割当（Windows タブで AI / Shared を選択）',
+          text: this._t('chat.ctx_none'),
           style_class: 'muta-chat-context-muted',
         })
       );
@@ -822,9 +922,11 @@ export class MutaSidebar {
     this._chatPickerBox.destroy_all_children();
     if (!this._pickerOpen) return;
 
-    // 1. Header + Refresh
+    // 1. Header + Refresh (Platform switching lives in Settings window)
     const top = new St.BoxLayout({ style_class: 'muta-picker-header', x_expand: true });
-    top.add_child(new St.Label({ text: 'System & Model', style_class: 'muta-picker-title', x_expand: true }));
+    top.add_child(
+      new St.Label({ text: this._t('chat.picker_title'), style_class: 'muta-picker-title', x_expand: true })
+    );
     const refreshBtn = new St.Button({
       label: this._modelsLoading ? '…' : '↻',
       style_class: 'muta-picker-icon-btn',
@@ -840,62 +942,7 @@ export class MutaSidebar {
     top.add_child(closeBtn);
     this._chatPickerBox.add_child(top);
 
-    // 2. Backend/System selector row (2 compact rows so all 6 drivers fit cleanly)
-    const drivers =
-      this._driverInfos.length > 0
-        ? this._driverInfos
-        : this._availableDrivers.map((name) => ({
-            name,
-            label: name,
-            available: name === 'agy' || name === 'mock',
-            hint: '',
-            model: '',
-          }));
-
-    const drvGrid = new St.BoxLayout({ vertical: true, style_class: 'muta-picker-drivers', x_expand: true });
-    for (let i = 0; i < drivers.length; i += 3) {
-      const row = new St.BoxLayout({ style_class: 'muta-tabs', x_expand: true });
-      for (const drv of drivers.slice(i, i + 3)) {
-        const isActive = drv.name === this._activeDriver;
-        const dot = drv.available ? '● ' : '○ ';
-        const btn = new St.Button({
-          label: `${dot}${drv.name}`,
-          style_class: isActive
-            ? 'muta-picker-drv muta-picker-drv-active'
-            : drv.available
-              ? 'muta-picker-drv'
-              : 'muta-picker-drv muta-picker-drv-unavail',
-          x_expand: true,
-        });
-        btn.connect('clicked', () => {
-          this._daemon
-            .setAgentDriver(drv.name)
-            .then(() => {
-              this._activeDriver = drv.name;
-              this._loadAgentModels(false);
-            })
-            .catch((e) => logError(e, 'Muta: setAgentDriver failed'));
-        });
-        row.add_child(btn);
-      }
-      drvGrid.add_child(row);
-    }
-    this._chatPickerBox.add_child(drvGrid);
-
-    const activeDrvInfo = drivers.find((d) => d.name === this._activeDriver);
-    if (activeDrvInfo && !activeDrvInfo.available && activeDrvInfo.hint) {
-      const hintLbl = new St.Label({
-        text: activeDrvInfo.hint,
-        style_class: 'muta-picker-hint',
-        x_expand: true,
-      });
-      hintLbl.clutter_text.line_wrap = true;
-      hintLbl.clutter_text.line_wrap_mode = 2;
-      hintLbl.clutter_text.ellipsize = 0;
-      this._chatPickerBox.add_child(hintLbl);
-    }
-
-    // 3. Base Model List (grouped, separated from Thinking Level)
+    // 2. Base Model List (grouped, separated from Thinking Level)
     const groups = this._groupModels();
     const activeEntry = this._activeModelEntry();
 
@@ -924,7 +971,6 @@ export class MutaSidebar {
       }
       itemBtn.set_child(itemRow);
       itemBtn.connect('clicked', () => {
-        // Preserve current thinking level if supported by the newly selected base model
         const matchSameEffort = activeEntry.effort
           ? grp.variants.find((v) => v.effort.toLowerCase() === activeEntry.effort.toLowerCase())
           : undefined;
@@ -935,7 +981,6 @@ export class MutaSidebar {
           grp.variants[0];
         if (preferred) {
           const hasMultipleEfforts = grp.variants.filter((v) => v.effort.length > 0).length > 1;
-          // Keep picker open if user may also want to adjust thinking level; close if single-variant
           this._selectModelId(preferred.id, !hasMultipleEfforts);
         }
       });
@@ -944,7 +989,7 @@ export class MutaSidebar {
     scroll.set_child(listBox);
     this._chatPickerBox.add_child(scroll);
 
-    // 4. Dedicated Thinking Level segmented selector for the active base model
+    // 3. Dedicated Thinking Level segmented selector for the active base model
     const effortVariants = this._activeEffortVariants();
     if (effortVariants.length > 1) {
       const effSection = new St.BoxLayout({
@@ -953,7 +998,7 @@ export class MutaSidebar {
         x_expand: true,
       });
       effSection.add_child(
-        new St.Label({ text: 'Thinking Level', style_class: 'muta-picker-sublabel' })
+        new St.Label({ text: this._t('chat.thinking_level'), style_class: 'muta-picker-sublabel' })
       );
       const effRow = new St.BoxLayout({ style_class: 'muta-tabs', x_expand: true });
       for (const v of effortVariants) {
@@ -1163,11 +1208,14 @@ export class MutaSidebar {
         });
     };
     this._consoleEntry.clutter_text.connect('activate', runCmd);
-    const runBtn = new St.Button({ label: 'Run', style_class: 'muta-btn muta-btn-active' });
-    runBtn.connect('clicked', runCmd);
+    this._consoleRunBtn = new St.Button({
+      label: this._t('con.run'),
+      style_class: 'muta-btn muta-btn-active',
+    });
+    this._consoleRunBtn.connect('clicked', runCmd);
 
     inputRow.add_child(this._consoleEntry);
-    inputRow.add_child(runBtn);
+    inputRow.add_child(this._consoleRunBtn);
     this._consoleFooter.add_child(inputRow);
     this._root.add_child(this._consoleFooter);
   }
@@ -1198,6 +1246,7 @@ export class MutaSidebar {
     if (!this._root) return;
     Main.layoutManager.removeChrome(this._root);
     this._attachChrome();
+    this._applyFontScale();
     this._updateGeometry();
   }
 
@@ -1216,96 +1265,165 @@ export class MutaSidebar {
   }
 
   private _buildHeader(): void {
-    const header = new St.BoxLayout({ vertical: true, style_class: 'muta-header' });
-    const row1 = new St.BoxLayout({ x_expand: true });
-    const title = new St.Label({ text: 'Muta AI Desktop', style_class: 'muta-title', x_expand: true });
-
-    const killBtn = new St.Button({ label: 'KILL', style_class: 'muta-btn-kill' });
-    killBtn.connect('clicked', () => {
-      this._compositor.EmergencyResetSeat();
-      Main.notify('Muta Emergency Stop', 'AI seat1 input reset & shared windows paused.');
+    const header = new St.BoxLayout({ style_class: 'muta-header', x_expand: true });
+    const title = new St.Label({
+      text: 'Muta',
+      style_class: 'muta-title',
+      x_expand: true,
+      y_align: Clutter.ActorAlign.CENTER,
     });
 
-    row1.add_child(title);
-    row1.add_child(killBtn);
-
-    const row2 = new St.BoxLayout({ style_class: 'muta-tabs' });
-    this._modeBtn = new St.Button({ style_class: 'muta-btn' });
-    this._modeBtn.connect('clicked', () => {
-      this._pushMode = !this._pushMode;
-      this._settings.set_string('sidebar-mode', this._pushMode ? 'push' : 'overlay');
-      this._cancelAutoHide();
-      this._reattachChrome();
-      this._applyVisibility();
-      this._updateHeaderLabels();
+    this._pinBtn = new St.Button({
+      label: '📌',
+      style_class: 'muta-hdr-icon-btn',
+      y_align: Clutter.ActorAlign.CENTER,
     });
-
-    this._pinBtn = new St.Button({ style_class: 'muta-btn' });
     this._pinBtn.connect('clicked', () => {
       this._pinned = !this._pinned;
       this._settings.set_boolean('overlay-pinned', this._pinned);
       this._cancelAutoHide();
       this._updateHeaderLabels();
+      this._persistUiPatch({ overlay_pinned: this._pinned });
     });
 
-    this._scopeBtn = new St.Button({ style_class: 'muta-btn' });
-    this._scopeBtn.connect('clicked', () => {
-      if (!this._policy) return;
-      const nextScope =
-        this._policy.windows.ai_read_scope === 'all_windows' ? 'flagged_only' : 'all_windows';
-      const updated: PolicyConfig = JSON.parse(JSON.stringify(this._policy));
-      updated.windows.ai_read_scope = nextScope;
-      this._daemon.updatePolicy(updated).catch((e) => logError(e, 'Muta: update scope failed'));
+    this._moreBtn = new St.Button({
+      label: '⋮',
+      style_class: 'muta-hdr-icon-btn',
+      y_align: Clutter.ActorAlign.CENTER,
+    });
+    this._moreBtn.connect('clicked', () => {
+      this._quickMenuOpen = !this._quickMenuOpen;
+      this._updateHeaderLabels();
+      this._renderQuickMenu();
     });
 
-    this._profileBtn = new St.Button({ style_class: 'muta-btn' });
-    this._profileBtn.connect('clicked', () => {
-      const order: PolicyProfile[] = ['strict', 'balanced', 'autonomous'];
-      const cur = this._policy?.profile ?? 'balanced';
-      const next = order[(order.indexOf(cur) + 1) % order.length];
-      this._daemon.setPolicyProfile(next).catch((e) => logError(e, 'Muta: set profile failed'));
+    this._settingsBtn = new St.Button({
+      label: '⚙',
+      style_class: 'muta-hdr-icon-btn',
+      y_align: Clutter.ActorAlign.CENTER,
+    });
+    this._settingsBtn.connect('clicked', () => {
+      this._quickMenuOpen = false;
+      this._renderQuickMenu();
+      this._daemon.openSettings('general').catch((e) => logError(e, 'Muta: openSettings failed'));
     });
 
-    row2.add_child(this._modeBtn);
-    row2.add_child(this._pinBtn);
-    row2.add_child(this._scopeBtn);
-    row2.add_child(this._profileBtn);
+    const killBtn = new St.Button({
+      label: this._t('hdr.kill'),
+      style_class: 'muta-btn-kill',
+      y_align: Clutter.ActorAlign.CENTER,
+    });
+    killBtn.connect('clicked', () => {
+      this._compositor.EmergencyResetSeat();
+      Main.notify(this._t('hdr.kill_notify_title'), this._t('hdr.kill_notify_body'));
+    });
 
-    header.add_child(row1);
-    header.add_child(row2);
+    header.add_child(title);
+    header.add_child(this._pinBtn);
+    header.add_child(this._moreBtn);
+    header.add_child(this._settingsBtn);
+    header.add_child(killBtn);
     this._root.add_child(header);
   }
 
+  private _buildQuickMenu(): void {
+    this._quickMenuBox = new St.BoxLayout({
+      vertical: true,
+      style_class: 'muta-quick-menu',
+      visible: false,
+      x_expand: true,
+    });
+    this._root.add_child(this._quickMenuBox);
+  }
+
+  private _renderQuickMenu(): void {
+    if (!this._quickMenuBox || this._quickMenuBox.is_destroyed?.()) return;
+    this._quickMenuBox.visible = this._quickMenuOpen;
+    this._quickMenuBox.destroy_all_children();
+    if (!this._quickMenuOpen) return;
+
+    const addRow = (label: string, btnText: string, active: boolean, onClick: () => void) => {
+      const row = new St.BoxLayout({ style_class: 'muta-quick-row', x_expand: true });
+      row.add_child(
+        new St.Label({
+          text: label,
+          style_class: 'muta-quick-label',
+          x_expand: true,
+          y_align: Clutter.ActorAlign.CENTER,
+        })
+      );
+      const btn = new St.Button({
+        label: btnText,
+        style_class: active ? 'muta-btn muta-btn-active' : 'muta-btn',
+      });
+      btn.connect('clicked', onClick);
+      row.add_child(btn);
+      this._quickMenuBox.add_child(row);
+    };
+
+    addRow(
+      this._t('quick.mode'),
+      this._pushMode ? this._t('quick.mode.push') : this._t('quick.mode.overlay'),
+      this._pushMode,
+      () => {
+        this._pushMode = !this._pushMode;
+        this._settings.set_string('sidebar-mode', this._pushMode ? 'push' : 'overlay');
+        this._cancelAutoHide();
+        this._reattachChrome();
+        this._applyVisibility();
+        this._updateHeaderLabels();
+        this._renderQuickMenu();
+        this._persistUiPatch({ sidebar_mode: this._pushMode ? 'push' : 'overlay' });
+      }
+    );
+
+    const scopeAll = this._policy?.windows.ai_read_scope === 'all_windows';
+    addRow(
+      this._t('quick.scope'),
+      scopeAll ? this._t('quick.scope.all') : this._t('quick.scope.flagged'),
+      scopeAll,
+      () => {
+        if (!this._policy) return;
+        const updated: PolicyConfig = JSON.parse(JSON.stringify(this._policy));
+        updated.windows.ai_read_scope = scopeAll ? 'flagged_only' : 'all_windows';
+        this._daemon.updatePolicy(updated).catch((e) => logError(e, 'Muta: update scope failed'));
+      }
+    );
+
+    const curProf = this._policy?.profile ?? 'balanced';
+    addRow(this._t('quick.profile'), curProf, true, () => {
+      const order: PolicyProfile[] = ['strict', 'balanced', 'autonomous'];
+      const next = order[(order.indexOf(curProf) + 1) % order.length];
+      this._daemon.setPolicyProfile(next).catch((e) => logError(e, 'Muta: set profile failed'));
+    });
+  }
+
   private _updateHeaderLabels(): void {
-    if (this._modeBtn) {
-      this._modeBtn.label = this._pushMode ? 'Push' : 'Overlay';
-    }
-    if (this._pinBtn) {
+    if (this._pinBtn && !this._pinBtn.is_destroyed?.()) {
       this._pinBtn.visible = !this._pushMode;
-      this._pinBtn.label = this._pinned ? 'Pin: ON' : 'Pin: OFF';
-      this._pinBtn.style_class = this._pinned ? 'muta-btn muta-btn-active' : 'muta-btn';
+      this._pinBtn.style_class = this._pinned
+        ? 'muta-hdr-icon-btn muta-hdr-icon-btn-active'
+        : 'muta-hdr-icon-btn';
     }
-    if (this._scopeBtn) {
-      const scope = this._policy?.windows.ai_read_scope ?? 'flagged_only';
-      this._scopeBtn.label = scope === 'all_windows' ? 'Read: All' : 'Read: Flagged';
-    }
-    if (this._profileBtn) {
-      this._profileBtn.label = `${this._policy?.profile ?? 'offline'}`;
+    if (this._moreBtn && !this._moreBtn.is_destroyed?.()) {
+      this._moreBtn.style_class = this._quickMenuOpen
+        ? 'muta-hdr-icon-btn muta-hdr-icon-btn-active'
+        : 'muta-hdr-icon-btn';
     }
   }
 
   private _buildTabs(): void {
-    const row = new St.BoxLayout({ style_class: 'muta-tabs' });
-    const tabs: Array<[SidebarTab, string]> = [
-      ['windows', 'Windows'],
-      ['policy', 'Policy'],
-      ['console', 'Console'],
-      ['chat', 'Chat'],
-    ];
-    for (const [id, label] of tabs) {
-      const btn = new St.Button({ label, style_class: 'muta-btn', x_expand: true });
+    const row = new St.BoxLayout({ style_class: 'muta-tabbar', x_expand: true });
+    const tabs: SidebarTab[] = ['windows', 'console', 'chat'];
+    for (const id of tabs) {
+      const btn = new St.Button({ style_class: 'muta-tab-btn', x_expand: true });
       btn.connect('clicked', () => {
         this._activeTab = id;
+        if (id === 'chat') {
+          this._chatUnread = false;
+        }
+        this._quickMenuOpen = false;
+        this._renderQuickMenu();
         this._updateTabStyles();
         this.render();
       });
@@ -1317,8 +1435,19 @@ export class MutaSidebar {
   }
 
   private _updateTabStyles(): void {
+    const aiCount = this._compositor
+      .getManagedWindows()
+      .filter((w) => !this._handover.isParkedOriginal(w.id) && w.owner !== 'OWNER_USER').length;
+
+    const labels: Record<SidebarTab, string> = {
+      windows: `▣ ${this._t('tab.windows')}${aiCount > 0 ? ` (${aiCount})` : ''}`,
+      console: `▸ ${this._t('tab.console')}`,
+      chat: `✦ ${this._t('tab.chat')}${this._isThinking || this._chatUnread ? ' ●' : ''}`,
+    };
     for (const [id, btn] of this._tabButtons.entries()) {
-      btn.style_class = id === this._activeTab ? 'muta-btn muta-btn-active' : 'muta-btn';
+      if (!btn || btn.is_destroyed?.()) continue;
+      btn.label = labels[id];
+      btn.style_class = id === this._activeTab ? 'muta-tab-btn muta-tab-btn-active' : 'muta-tab-btn';
     }
   }
 
@@ -1381,12 +1510,12 @@ export class MutaSidebar {
 
     if (prompt.type === 'reclaim_busy') {
       const title = new St.Label({
-        text: `⚠ 実行中コマンドあり: ${prompt.window.title}`,
+        text: `⚠ ${this._t('ho.busy.title')}: ${prompt.window.title}`,
         style_class: 'muta-handover-title',
         x_expand: true,
       });
       const sub = new St.Label({
-        text: `隔離端末内で ${prompt.processes.join(', ')} が実行中です。終了して元のウィンドウへ戻しますか？`,
+        text: this._t('ho.busy.sub', { procs: prompt.processes.join(', ') }),
         style_class: 'muta-handover-sub',
         x_expand: true,
       });
@@ -1398,7 +1527,7 @@ export class MutaSidebar {
 
       const row = new St.BoxLayout({ style_class: 'muta-tabs', x_expand: true });
       const forceBtn = new St.Button({
-        label: '終了して元へ戻す',
+        label: this._t('ho.busy.force'),
         style_class: 'muta-btn muta-btn-kill',
         x_expand: true,
       });
@@ -1408,7 +1537,7 @@ export class MutaSidebar {
         this._renderApprovals();
         this._handover.reclaimSandboxedWindow(win.id, win.metaWindow);
       });
-      const cancelBtn = new St.Button({ label: 'キャンセル', style_class: 'muta-btn' });
+      const cancelBtn = new St.Button({ label: this._t('ho.btn.cancel'), style_class: 'muta-btn' });
       cancelBtn.connect('clicked', () => {
         this._pendingHandover = null;
         this._renderApprovals();
@@ -1426,15 +1555,13 @@ export class MutaSidebar {
 
     card.add_child(
       new St.Label({
-        text: `⚠ 高権限アプリの譲渡 (${targetLabel}): ${prompt.window.title}`,
+        text: `⚠ ${this._t('ho.title')} (${targetLabel}): ${prompt.window.title}`,
         style_class: 'muta-handover-title',
         x_expand: true,
       })
     );
     const desc = new St.Label({
-      text: canSandbox
-        ? 'そのまま渡すとホスト全体へアクセス可能になります。現在のフォルダのみに限定して隔離起動（置き換え）できます。'
-        : 'そのまま渡すとホスト全体へアクセス可能になります。続行しますか？',
+      text: canSandbox ? this._t('ho.desc.sandbox') : this._t('ho.desc.direct'),
       style_class: 'muta-handover-sub',
       x_expand: true,
     });
@@ -1447,7 +1574,7 @@ export class MutaSidebar {
     if (canSandbox) {
       pathEntry = new St.Entry({
         text: prompt.detectedPath || '',
-        hint_text: '隔離マウントするディレクトリパス (例: /home/...)',
+        hint_text: this._t('ho.path.hint'),
         style_class: 'muta-entry',
         x_expand: true,
         can_focus: true,
@@ -1455,7 +1582,7 @@ export class MutaSidebar {
       card.add_child(pathEntry);
       if (!prompt.confident) {
         const note = new St.Label({
-          text: '現在のディレクトリを自動特定できませんでした。パスを確認・入力してください。',
+          text: this._t('ho.path.undetected'),
           style_class: 'muta-handover-warn',
           x_expand: true,
         });
@@ -1483,7 +1610,7 @@ export class MutaSidebar {
       const launchWith = (mode: SandboxDirMode) => {
         const chosenDir = (pathEntry?.get_text() || '').trim();
         if (!chosenDir) {
-          this._pendingHandover = { ...prompt, errorMsg: '隔離起動するディレクトリパスを入力してください。' };
+          this._pendingHandover = { ...prompt, errorMsg: this._t('ho.path.empty_err') };
           this._renderApprovals();
           return;
         }
@@ -1495,20 +1622,24 @@ export class MutaSidebar {
             this.render();
           })
           .catch((err) => {
-            this._pendingHandover = { ...prompt, detectedPath: chosenDir, errorMsg: `隔離起動失敗: ${err}` };
+            this._pendingHandover = {
+              ...prompt,
+              detectedPath: chosenDir,
+              errorMsg: `${this._t('ho.err.launch')}: ${err}`,
+            };
             this._renderApprovals();
           });
       };
 
       const rwBtn = new St.Button({
-        label: '隔離起動 (RW)',
+        label: this._t('ho.btn.rw'),
         style_class: defMode === 'rw' ? 'muta-btn muta-btn-active' : 'muta-btn',
         x_expand: true,
       });
       rwBtn.connect('clicked', () => launchWith('rw'));
 
       const roBtn = new St.Button({
-        label: '隔離起動 (RO)',
+        label: this._t('ho.btn.ro'),
         style_class: defMode === 'ro' ? 'muta-btn muta-btn-active' : 'muta-btn',
         x_expand: true,
       });
@@ -1521,7 +1652,7 @@ export class MutaSidebar {
 
     const directRow = new St.BoxLayout({ style_class: 'muta-tabs', x_expand: true });
     const directBtn = new St.Button({
-      label: 'そのまま渡す (⚠ フル権限)',
+      label: `⚠ ${this._t('ho.btn.direct')}`,
       style_class: 'muta-btn muta-btn-warn',
       x_expand: true,
     });
@@ -1533,7 +1664,7 @@ export class MutaSidebar {
       this._compositor.setWindowOwner(wid, tgt);
     });
 
-    const cancelBtn = new St.Button({ label: 'キャンセル', style_class: 'muta-btn' });
+    const cancelBtn = new St.Button({ label: this._t('ho.btn.cancel'), style_class: 'muta-btn' });
     cancelBtn.connect('clicked', () => {
       this._pendingHandover = null;
       this._renderApprovals();
@@ -1544,7 +1675,7 @@ export class MutaSidebar {
 
     if (this._policy) {
       const suppressBtn = new St.Button({
-        label: '次回からこの確認を表示しない (direct へ変更)',
+        label: this._t('ho.btn.suppress'),
         style_class: 'muta-composer-ghost-btn',
       });
       suppressBtn.connect('clicked', () => {
@@ -1693,8 +1824,18 @@ export class MutaSidebar {
       .getManagedWindows()
       .filter((w) => !this._handover.isParkedOriginal(w.id));
     this._bodyBox.add_child(
-      new St.Label({ text: `Managed Windows (${windows.length})`, style_class: 'muta-section-title' })
+      new St.Label({
+        text: `${this._t('win.title')} (${windows.length})`,
+        style_class: 'muta-section-title',
+      })
     );
+
+    if (windows.length === 0) {
+      this._bodyBox.add_child(
+        new St.Label({ text: this._t('win.empty'), style_class: 'muta-chat-welcome-sub' })
+      );
+      return;
+    }
 
     for (const w of windows) {
       this._bodyBox.add_child(this._createWindowCard(w));
@@ -1797,24 +1938,34 @@ export class MutaSidebar {
       }
     }
 
+    const isProtected = this._compositor.isProtectedApp(w.appId);
     const controls = new St.BoxLayout({ style_class: 'muta-tabs' });
-    const owners: Array<[AiOwner, string]> = [
-      ['OWNER_USER', 'User'],
-      ['OWNER_AI', 'AI'],
-      ['OWNER_SHARED', 'Shared'],
-    ];
-    for (const [ownerVal, lbl] of owners) {
-      const b = new St.Button({
-        label: lbl,
-        style_class: w.owner === ownerVal ? 'muta-btn muta-btn-active' : 'muta-btn',
-      });
-      b.connect('clicked', () => this._requestWindowOwnerChange(w, ownerVal));
-      controls.add_child(b);
+    if (isProtected) {
+      controls.add_child(
+        new St.Label({
+          text: `🔒 ${this._t('win.protected')}`,
+          style_class: 'muta-badge muta-badge-protected',
+        })
+      );
+    } else {
+      const owners: Array<[AiOwner, string]> = [
+        ['OWNER_USER', this._t('win.btn.user')],
+        ['OWNER_AI', this._t('win.btn.ai')],
+        ['OWNER_SHARED', this._t('win.btn.shared')],
+      ];
+      for (const [ownerVal, lbl] of owners) {
+        const b = new St.Button({
+          label: lbl,
+          style_class: w.owner === ownerVal ? 'muta-btn muta-btn-active' : 'muta-btn',
+        });
+        b.connect('clicked', () => this._requestWindowOwnerChange(w, ownerVal));
+        controls.add_child(b);
+      }
     }
 
     if (w.metaWindow) {
       const minBtn = new St.Button({
-        label: isMin ? 'Restore' : 'Min',
+        label: isMin ? this._t('win.btn.unmin') : this._t('win.btn.min'),
         style_class: isMin ? 'muta-btn muta-btn-active' : 'muta-btn',
       });
       minBtn.connect('clicked', () => {
@@ -1827,9 +1978,9 @@ export class MutaSidebar {
       controls.add_child(minBtn);
     }
 
-    if (w.owner === 'OWNER_USER') {
+    if (!isProtected && w.owner === 'OWNER_USER') {
       const rBtn = new St.Button({
-        label: w.readable ? 'Readable: ON' : 'Readable: OFF',
+        label: w.readable ? `${this._t('win.btn.read')}: ON` : `${this._t('win.btn.read')}: OFF`,
         style_class: w.readable ? 'muta-btn muta-btn-active' : 'muta-btn',
       });
       rBtn.connect('clicked', () => this._compositor.setWindowReadable(w.id, !w.readable));
@@ -1844,195 +1995,15 @@ export class MutaSidebar {
     return card;
   }
 
-  private _renderPolicyTab(): void {
-    this._bodyBox.add_child(
-      new St.Label({ text: 'Flexible Permission Policy (~/.config/muta/policy.toml)', style_class: 'muta-section-title' })
-    );
-
-    if (!this._policy) {
-      const retry = new St.Button({ label: 'Connect to muta-daemon', style_class: 'muta-btn' });
-      retry.connect('clicked', () => this._refreshPolicy());
-      this._bodyBox.add_child(new St.Label({ text: 'muta-daemon is not running yet.' }));
-      this._bodyBox.add_child(retry);
-      return;
-    }
-
-    const pol = this._policy;
-    const cycleDecision = (cur: Decision): Decision =>
-      cur === 'allow' ? 'ask' : cur === 'ask' ? 'deny' : 'allow';
-
-    const makeToggleRow = (label: string, value: Decision, apply: (next: Decision) => void) => {
-      const row = new St.BoxLayout({ style_class: 'muta-card' });
-      row.add_child(new St.Label({ text: label, x_expand: true }));
-      const btn = new St.Button({ label: value.toUpperCase(), style_class: 'muta-btn muta-btn-active' });
-      btn.connect('clicked', () => {
-        const next = cycleDecision(value);
-        apply(next);
-      });
-      row.add_child(btn);
-      this._bodyBox.add_child(row);
-    };
-
-    makeToggleRow('Console Network', pol.console.network, (next) => {
-      const u: PolicyConfig = JSON.parse(JSON.stringify(pol));
-      u.console.network = next;
-      this._daemon.updatePolicy(u).catch((e) => logError(e));
-    });
-    makeToggleRow('Console Commands (default)', pol.console.default_command, (next) => {
-      const u: PolicyConfig = JSON.parse(JSON.stringify(pol));
-      u.console.default_command = next;
-      this._daemon.updatePolicy(u).catch((e) => logError(e));
-    });
-    makeToggleRow('GUI Input (default)', pol.gui.default_input, (next) => {
-      const u: PolicyConfig = JSON.parse(JSON.stringify(pol));
-      u.gui.default_input = next;
-      this._daemon.updatePolicy(u).catch((e) => logError(e));
-    });
-    makeToggleRow('Clipboard Write', pol.gui.clipboard_write, (next) => {
-      const u: PolicyConfig = JSON.parse(JSON.stringify(pol));
-      u.gui.clipboard_write = next;
-      this._daemon.updatePolicy(u).catch((e) => logError(e));
-    });
-    makeToggleRow('Sensitive Shortcuts', pol.gui.sensitive_shortcut_decision, (next) => {
-      const u: PolicyConfig = JSON.parse(JSON.stringify(pol));
-      u.gui.sensitive_shortcut_decision = next;
-      this._daemon.updatePolicy(u).catch((e) => logError(e));
-    });
-
-    // High-Privilege Handover & AI-Spawned Inheritance controls
-    this._bodyBox.add_child(
-      new St.Label({ text: 'High-Privilege Handover & Sandbox', style_class: 'muta-section-title' })
-    );
-
-    const makeCycleRow = <T extends string>(
-      label: string,
-      value: T,
-      order: readonly T[],
-      apply: (next: T) => void
-    ) => {
-      const row = new St.BoxLayout({ style_class: 'muta-card' });
-      row.add_child(new St.Label({ text: label, x_expand: true }));
-      const btn = new St.Button({ label: value.toUpperCase(), style_class: 'muta-btn muta-btn-active' });
-      btn.connect('clicked', () => {
-        const next = order[(order.indexOf(value) + 1) % order.length];
-        apply(next);
-      });
-      row.add_child(btn);
-      this._bodyBox.add_child(row);
-    };
-
-    const makeBoolRow = (label: string, value: boolean, apply: (next: boolean) => void) => {
-      const row = new St.BoxLayout({ style_class: 'muta-card' });
-      row.add_child(new St.Label({ text: label, x_expand: true }));
-      const btn = new St.Button({
-        label: value ? 'ON' : 'OFF',
-        style_class: value ? 'muta-btn muta-btn-active' : 'muta-btn',
-      });
-      btn.connect('clicked', () => apply(!value));
-      row.add_child(btn);
-      this._bodyBox.add_child(row);
-    };
-
-    const handoverOrder: readonly HandoverMode[] = ['ask', 'sandbox_clone', 'direct'];
-    makeCycleRow('Nautilus Handover', pol.windows.nautilus_handover_mode, handoverOrder, (next) => {
-      const u: PolicyConfig = JSON.parse(JSON.stringify(pol));
-      u.windows.nautilus_handover_mode = next;
-      this._daemon.updatePolicy(u).catch((e) => logError(e));
-    });
-    makeCycleRow('Terminal Handover', pol.windows.terminal_handover_mode, handoverOrder, (next) => {
-      const u: PolicyConfig = JSON.parse(JSON.stringify(pol));
-      u.windows.terminal_handover_mode = next;
-      this._daemon.updatePolicy(u).catch((e) => logError(e));
-    });
-    makeCycleRow<SandboxDirMode>(
-      'Sandbox Default Mode',
-      pol.windows.sandbox_default_dir_mode,
-      ['rw', 'ro'],
-      (next) => {
-        const u: PolicyConfig = JSON.parse(JSON.stringify(pol));
-        u.windows.sandbox_default_dir_mode = next;
-        this._daemon.updatePolicy(u).catch((e) => logError(e));
-      }
-    );
-    makeBoolRow('Apply Handover to Shared', pol.windows.apply_handover_to_shared, (next) => {
-      const u: PolicyConfig = JSON.parse(JSON.stringify(pol));
-      u.windows.apply_handover_to_shared = next;
-      this._daemon.updatePolicy(u).catch((e) => logError(e));
-    });
-    makeBoolRow('Direct Handover Confirm', pol.windows.warn_high_privilege_confirm, (next) => {
-      const u: PolicyConfig = JSON.parse(JSON.stringify(pol));
-      u.windows.warn_high_privilege_confirm = next;
-      this._daemon.updatePolicy(u).catch((e) => logError(e));
-    });
-    makeBoolRow('Full-Host Warning Badge', pol.windows.warn_high_privilege_badge, (next) => {
-      const u: PolicyConfig = JSON.parse(JSON.stringify(pol));
-      u.windows.warn_high_privilege_badge = next;
-      this._daemon.updatePolicy(u).catch((e) => logError(e));
-    });
-    makeBoolRow('Mask Sensitive $HOME Dirs', pol.windows.mask_sensitive_home_dirs, (next) => {
-      const u: PolicyConfig = JSON.parse(JSON.stringify(pol));
-      u.windows.mask_sensitive_home_dirs = next;
-      this._daemon.updatePolicy(u).catch((e) => logError(e));
-    });
-    const inheritOrder: readonly InheritMode[] = ['sandboxed_only', 'all_ai_spawned', 'off'];
-    makeCycleRow('Inherit AI-Spawned Windows', pol.windows.inherit_ai_spawned_windows, inheritOrder, (next) => {
-      const u: PolicyConfig = JSON.parse(JSON.stringify(pol));
-      u.windows.inherit_ai_spawned_windows = next;
-      this._daemon.updatePolicy(u).catch((e) => logError(e));
-    });
-
-    // Allowed Directories editor
-    this._bodyBox.add_child(
-      new St.Label({ text: 'Allowed Directories (bwrap)', style_class: 'muta-section-title' })
-    );
-
-    const addRow = new St.BoxLayout({ style_class: 'muta-tabs' });
-    const dirEntry = new St.Entry({
-      hint_text: '/path/to/dir',
-      style_class: 'muta-entry',
-      x_expand: true,
-    });
-    const addBtn = new St.Button({ label: '+ RW', style_class: 'muta-btn muta-btn-active' });
-    addBtn.connect('clicked', () => {
-      const p = dirEntry.get_text().trim();
-      if (!p) return;
-      const u: PolicyConfig = JSON.parse(JSON.stringify(pol));
-      u.directories.push({ path: p, mode: 'rw' });
-      this._daemon.updatePolicy(u).catch((e) => logError(e));
-    });
-    addRow.add_child(dirEntry);
-    addRow.add_child(addBtn);
-    this._bodyBox.add_child(addRow);
-
-    for (let i = 0; i < pol.directories.length; i++) {
-      const d = pol.directories[i];
-      const row = new St.BoxLayout({ style_class: 'muta-card' });
-      row.add_child(new St.Label({ text: d.path, x_expand: true }));
-      const modeBtn = new St.Button({ label: d.mode.toUpperCase(), style_class: 'muta-btn' });
-      modeBtn.connect('clicked', () => {
-        const order: DirMode[] = ['rw', 'ro', 'deny'];
-        const u: PolicyConfig = JSON.parse(JSON.stringify(pol));
-        u.directories[i].mode = order[(order.indexOf(d.mode) + 1) % order.length];
-        this._daemon.updatePolicy(u).catch((e) => logError(e));
-      });
-      const rmBtn = new St.Button({ label: '×', style_class: 'muta-btn' });
-      rmBtn.connect('clicked', () => {
-        const u: PolicyConfig = JSON.parse(JSON.stringify(pol));
-        u.directories.splice(i, 1);
-        this._daemon.updatePolicy(u).catch((e) => logError(e));
-      });
-      row.add_child(modeBtn);
-      row.add_child(rmBtn);
-      this._bodyBox.add_child(row);
-    }
-  }
-
   private _renderConsoleTab(): void {
     const header = new St.BoxLayout({ style_class: 'muta-tabs' });
     header.add_child(
-      new St.Label({ text: 'Dedicated bwrap Console', style_class: 'muta-section-title', x_expand: true })
+      new St.Label({ text: this._t('con.title'), style_class: 'muta-section-title', x_expand: true })
     );
-    const openTermBtn = new St.Button({ label: '端末で開く', style_class: 'muta-btn muta-btn-active' });
+    const openTermBtn = new St.Button({
+      label: this._t('con.open_term'),
+      style_class: 'muta-btn muta-btn-active',
+    });
     openTermBtn.connect('clicked', () => {
       this._daemon.consoleOpenExternalTerminal('default').catch((e) => {
         this._consoleLog += `\n[error] ${e}\n`;
@@ -2043,7 +2014,7 @@ export class MutaSidebar {
     this._bodyBox.add_child(header);
 
     const logLabel = new St.Label({
-      text: this._consoleLog || '(Ready. Run a command below or open in external terminal.)',
+      text: this._consoleLog || this._t('con.empty'),
       style_class: 'muta-console-log',
       x_expand: true,
     });
@@ -2081,26 +2052,35 @@ export class MutaSidebar {
     });
     this._chatTopBar.add_child(this._chatTopTitle);
 
-    const newBtn = new St.Button({ label: '+ 新規', style_class: 'muta-chat-topbtn' });
-    newBtn.connect('clicked', () => this._startNewChatThread());
-    this._chatTopBar.add_child(newBtn);
+    this._chatNewBtn = new St.Button({
+      label: `+ ${this._t('chat.new')}`,
+      style_class: 'muta-chat-topbtn',
+    });
+    this._chatNewBtn.connect('clicked', () => this._startNewChatThread());
+    this._chatTopBar.add_child(this._chatNewBtn);
 
     this._root.add_child(this._chatTopBar);
   }
 
   private _updateChatTopBar(): void {
     if (this._chatHistBtn && !this._chatHistBtn.is_destroyed?.()) {
-      this._chatHistBtn.label = this._historyOpen ? '← 戻る' : '☰ 履歴';
+      this._chatHistBtn.label = this._historyOpen
+        ? `← ${this._t('chat.back')}`
+        : `☰ ${this._t('chat.history')}`;
       this._chatHistBtn.style_class = this._historyOpen
         ? 'muta-chat-topbtn muta-chat-topbtn-active'
         : 'muta-chat-topbtn';
     }
     if (this._chatTopTitle && !this._chatTopTitle.is_destroyed?.()) {
-      this._chatTopTitle.text = this._historyOpen
-        ? `チャット履歴 (${this._chatThreads.length})`
-        : this._activeThreadTitle.length > 22
-          ? `${this._activeThreadTitle.slice(0, 21)}…`
+      const displayTitle =
+        !this._activeThreadTitle || this._activeThreadTitle === '新しいチャット'
+          ? this._t('chat.new_title')
           : this._activeThreadTitle;
+      this._chatTopTitle.text = this._historyOpen
+        ? `${this._t('chat.history_title')} (${this._chatThreads.length})`
+        : displayTitle.length > 22
+          ? `${displayTitle.slice(0, 21)}…`
+          : displayTitle;
     }
   }
 
@@ -2127,7 +2107,7 @@ export class MutaSidebar {
         })
       );
       const sub = new St.Label({
-        text: 'AI に渡したウィンドウの並列操作や、隔離コンソールでの作業を指示できます。',
+        text: this._t('chat.welcome_sub'),
         style_class: 'muta-chat-welcome-sub',
         x_expand: true,
       });
@@ -2137,9 +2117,9 @@ export class MutaSidebar {
       welcome.add_child(sub);
 
       const prompts = [
-        'AI に渡しているウィンドウ一覧と状態を確認して',
-        'AI ウィンドウをキャプチャして内容を要約して',
-        'コンソールで現在の作業ディレクトリを確認して',
+        this._t('chat.starter.1'),
+        this._t('chat.starter.2'),
+        this._t('chat.starter.3'),
       ];
       const chipBox = new St.BoxLayout({ vertical: true, style_class: 'muta-starter-list', x_expand: true });
       for (const p of prompts) {
@@ -2238,15 +2218,15 @@ export class MutaSidebar {
       if (msg.timestamp) {
         metaRow.add_child(new St.Label({ text: msg.timestamp, style_class: 'muta-chat-time' }));
       }
-      const copyBtn = new St.Button({ label: 'Copy', style_class: 'muta-chat-copy-btn' });
+      const copyBtn = new St.Button({ label: this._t('chat.copy'), style_class: 'muta-chat-copy-btn' });
       const rawReply = msg.text;
       copyBtn.connect('clicked', () => {
         try {
           St.Clipboard.get_default().set_text(St.ClipboardType.CLIPBOARD, rawReply);
-          copyBtn.label = 'Copied ✓';
+          copyBtn.label = this._t('chat.copied');
           GLib.timeout_add(GLib.PRIORITY_DEFAULT, 1500, () => {
             try {
-              if (!copyBtn.is_destroyed?.()) copyBtn.label = 'Copy';
+              if (!copyBtn.is_destroyed?.()) copyBtn.label = this._t('chat.copy');
             } catch {
               // Destroyed
             }
@@ -2276,7 +2256,10 @@ export class MutaSidebar {
         x_expand: true,
       });
       thinkCard.add_child(this._thinkingLabel);
-      const stopBtn = new St.Button({ label: '■ Stop', style_class: 'muta-chat-stop-btn' });
+      const stopBtn = new St.Button({
+        label: `■ ${this._t('chat.stop')}`,
+        style_class: 'muta-chat-stop-btn',
+      });
       stopBtn.connect('clicked', () => {
         this._daemon.stopChat().catch(() => {});
         this._stopThinking();
@@ -2295,7 +2278,7 @@ export class MutaSidebar {
   private _renderChatHistoryView(): void {
     if (this._chatThreads.length === 0) {
       const empty = new St.Label({
-        text: '保存されたチャット履歴はまだありません。',
+        text: this._t('chat.history_empty'),
         style_class: 'muta-chat-welcome-sub',
         x_expand: true,
       });
@@ -2382,7 +2365,7 @@ export class MutaSidebar {
         card.add_child(prevBtn);
       }
 
-      const metaLine = `${t.updated_label} · ${t.message_count}件 · ${t.driver}${t.has_backend_session ? ' · 文脈継続可' : ''}`;
+      const metaLine = `${t.updated_label} · ${this._t('chat.history_count', { n: t.message_count })} · ${t.driver}${t.has_backend_session ? ` · ${this._t('chat.history_ctx')}` : ''}`;
       card.add_child(new St.Label({ text: metaLine, style_class: 'muta-history-meta' }));
       list.add_child(card);
     }

@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 import json
+import os
+import shutil
+import subprocess
+import sys
 import threading
 import time
 import uuid
@@ -24,7 +28,7 @@ from .errors import (
     ERR_PERMISSION_DENIED,
     MutaError,
 )
-from .policy import PolicyEngine
+from .policy import PolicyEngine, is_hard_protected_app
 from .power import PowerManager
 from .sandbox_app import SandboxAppManager
 from .watchdog import AgentWatchdog
@@ -204,6 +208,18 @@ DAEMON_INTROSPECTION_XML = f"""
       <arg type='s' name='thread_id' direction='in'/>
       <arg type='b' name='ok' direction='out'/>
     </method>
+    <method name='OpenSettings'>
+      <arg type='s' name='page' direction='in'/>
+      <arg type='s' name='wayland_display' direction='in'/>
+      <arg type='b' name='ok' direction='out'/>
+    </method>
+    <method name='GetGeminiApiKeyStatus'>
+      <arg type='b' name='configured' direction='out'/>
+    </method>
+    <method name='SetGeminiApiKey'>
+      <arg type='s' name='api_key' direction='in'/>
+      <arg type='b' name='ok' direction='out'/>
+    </method>
     <method name='RequestApproval'>
       <arg type='s' name='category' direction='in'/>
       <arg type='s' name='summary' direction='in'/>
@@ -315,10 +331,57 @@ class MutaDaemonService:
         self._approval_lock = threading.Lock()
 
         self.policy.add_listener(self._emit_policy_changed)
+        self.policy.add_listener(self._sync_agent_from_policy)
+        # Apply any persisted agent driver/model/timeout from policy.toml
+        self._sync_agent_from_policy(self.policy.config)
         # Wire native Muta tool executor for direct API drivers (e.g. gemini-api)
         gemini_drv = self.agents._drivers.get("gemini-api")
         if hasattr(gemini_drv, "set_tool_executor"):
             gemini_drv.set_tool_executor(self._execute_agent_tool)
+
+    def _sync_agent_from_policy(self, cfg: Any) -> None:
+        try:
+            drv_name = (cfg.agent.driver or "").strip()
+            if drv_name and drv_name in self.agents._drivers and drv_name != self.agents.active_name:
+                self.agents.set_active(drv_name)
+            model_id = (cfg.agent.model or "").strip()
+            if model_id != self.agents.active().get_model() and (drv_name or model_id):
+                self.agents.active().set_model(model_id)
+            timeout_sec = int(getattr(cfg.agent, "timeout_sec", 0) or 0)
+            if timeout_sec > 0:
+                os.environ["MUTA_AGENT_TIMEOUT_SEC"] = str(timeout_sec)
+            else:
+                os.environ.pop("MUTA_AGENT_TIMEOUT_SEC", None)
+        except Exception:
+            pass
+
+    def _launch_settings_window(self, page: str = "", wayland_display: str = "") -> bool:
+        venv_bin = Path(sys.executable).parent / "muta-settings"
+        if venv_bin.exists():
+            cmd = [str(venv_bin)]
+        else:
+            found = shutil.which("muta-settings")
+            cmd = [found] if found else [sys.executable, "-m", "muta_daemon.settings_app"]
+        if page:
+            cmd.extend(["--page", page])
+
+        env = os.environ.copy()
+        for var in ("LD_PRELOAD", "LD_LIBRARY_PATH", "GI_TYPELIB_PATH", "GSETTINGS_BACKEND"):
+            env.pop(var, None)
+        if wayland_display:
+            env["WAYLAND_DISPLAY"] = wayland_display
+            env["GDK_BACKEND"] = "wayland"
+
+        subprocess.Popen(
+            cmd,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        self.audit.log("settings", "open", "allow", actor="user", detail={"page": page})
+        return True
 
     def _execute_agent_tool(self, name: str, args: dict[str, Any]) -> Any:
         """Direct in-process tool execution for API-based drivers (e.g. GeminiApiDriver)."""
@@ -624,6 +687,11 @@ class MutaDaemonService:
                         ERR_PERMISSION_DENIED,
                         f"Window {window_id} is not readable by AI (OWNER_USER and not flagged readable)",
                     )
+                if is_hard_protected_app(str(win_meta.get("app_id") or "")):
+                    raise MutaError(
+                        ERR_PERMISSION_DENIED,
+                        "ERR_PERMISSION_DENIED: Muta Settings window is unconditionally protected",
+                    )
                 if pid is None and win_meta.get("pid"):
                     pid = int(win_meta["pid"])
                 if title is None and win_meta.get("title"):
@@ -782,7 +850,12 @@ class MutaDaemonService:
             return None
 
         if method == "SetAgentDriver":
-            self.agents.set_active(str(args[0]))
+            drv_name = str(args[0])
+            self.agents.set_active(drv_name)
+            d = self.policy.config.to_dict()
+            d["agent"]["driver"] = drv_name
+            d["agent"]["model"] = self.agents.active().get_model()
+            self.policy.update_from_dict(d)
             return GLib.Variant("(b)", (True,))
 
         if method == "GetAgentDriver":
@@ -800,7 +873,12 @@ class MutaDaemonService:
             return GLib.Variant("(s)", (json.dumps(payload, ensure_ascii=False),))
 
         if method == "SetAgentModel":
-            self.agents.active().set_model(str(args[0]))
+            mid = str(args[0])
+            self.agents.active().set_model(mid)
+            d = self.policy.config.to_dict()
+            d["agent"]["driver"] = self.agents.active_name
+            d["agent"]["model"] = mid
+            self.policy.update_from_dict(d)
             return GLib.Variant("(b)", (True,))
 
         if method == "StopChat":
@@ -847,6 +925,30 @@ class MutaDaemonService:
             tid = str(args[0]).strip()
             ok = self.chats.delete_thread(tid)
             return GLib.Variant("(b)", (ok,))
+
+        if method == "OpenSettings":
+            ok = self._launch_settings_window(str(args[0]).strip(), str(args[1]).strip())
+            return GLib.Variant("(b)", (ok,))
+
+        if method == "GetGeminiApiKeyStatus":
+            key_file = Path.home() / ".config" / "muta" / "gemini_api_key"
+            configured = bool(os.environ.get("GEMINI_API_KEY", "").strip()) or (
+                key_file.is_file() and bool(key_file.read_text(encoding="utf-8", errors="ignore").strip())
+            )
+            return GLib.Variant("(b)", (configured,))
+
+        if method == "SetGeminiApiKey":
+            key_val = str(args[0]).strip()
+            key_file = Path.home() / ".config" / "muta" / "gemini_api_key"
+            if not key_val:
+                if key_file.exists():
+                    key_file.unlink()
+            else:
+                key_file.parent.mkdir(parents=True, exist_ok=True)
+                key_file.write_text(key_val + "\n", encoding="utf-8")
+                os.chmod(key_file, 0o600)
+            self.audit.log("settings", "set_gemini_api_key", "allow", actor="user", detail={"cleared": not bool(key_val)})
+            return GLib.Variant("(b)", (True,))
 
         if method == "RequestApproval":
             category, summary, detail, timeout_ms = str(args[0]), str(args[1]), dict(args[2]), int(args[3])

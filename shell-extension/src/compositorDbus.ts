@@ -414,7 +414,16 @@ export class CompositorDbusService {
     return out;
   }
 
+  isProtectedApp(appId: string): boolean {
+    const low = (appId || '').trim().toLowerCase();
+    return low.startsWith('org.muta.aidesktop.settings') || low.includes('muta-settings');
+  }
+
   setWindowOwner(windowId: number, owner: AiOwner): void {
+    const current = this.getManagedWindows().find((w) => w.id === windowId);
+    if (current && this.isProtectedApp(current.appId) && owner !== 'OWNER_USER') {
+      return;
+    }
     const mgr = this._getAiSeatManager();
     if (mgr) {
       const enumVal = owner === 'OWNER_AI' ? 1 : owner === 'OWNER_SHARED' ? 2 : 0;
@@ -452,6 +461,10 @@ export class CompositorDbusService {
   }
 
   setWindowReadable(windowId: number, readable: boolean): void {
+    const current = this.getManagedWindows().find((w) => w.id === windowId);
+    if (current && this.isProtectedApp(current.appId) && readable) {
+      return;
+    }
     const mgr = this._getAiSeatManager();
     if (mgr) {
       mgr.set_window_readable(windowId, readable);
@@ -516,6 +529,7 @@ export class CompositorDbusService {
   ListWindows(): any[] {
     const result: any[] = [];
     for (const w of this.getManagedWindows(true)) {
+      if (this.isProtectedApp(w.appId)) continue;
       const visibleToAi =
         w.owner !== 'OWNER_USER' || w.readable || this._readScopeAll;
       if (!visibleToAi) continue;
@@ -540,7 +554,7 @@ export class CompositorDbusService {
 
   GetWindowOwner(windowId: number): [string, boolean] {
     const target = this.getManagedWindows().find((w) => w.id === windowId);
-    if (!target) {
+    if (!target || this.isProtectedApp(target.appId)) {
       return ['OWNER_USER', false];
     }
     return [target.owner, target.readable];
