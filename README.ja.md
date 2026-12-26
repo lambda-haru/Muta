@@ -283,5 +283,6 @@ Muta は [Semantic Versioning](https://semver.org/) を採用しています。�
 ## ドキュメント・ライセンス
 
 - 詳細設計仕様書: [docs/AIWindowManager.md](docs/AIWindowManager.md)
+- バージョニング・リリース方針: [docs/VERSIONING.md](docs/VERSIONING.md)
 - 変更履歴: [CHANGELOG.md](CHANGELOG.md)
 - ライセンス: **GNU General Public License v2.0 or later**（[LICENSE](LICENSE)、アップストリーム GNOME Mutter と準拠）

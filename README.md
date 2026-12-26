@@ -283,5 +283,6 @@ Muta follows [Semantic Versioning](https://semver.org/). The current version liv
 ## Documentation & License
 
 - Architecture & Design Specification (Japanese): [docs/AIWindowManager.md](docs/AIWindowManager.md)
+- Versioning & Release Policy: [docs/VERSIONING.md](docs/VERSIONING.md)
 - Changelog: [CHANGELOG.md](CHANGELOG.md)
 - License: **GNU General Public License v2.0 or later** ([LICENSE](LICENSE)), matching upstream GNOME Mutter.

@@ -2,12 +2,12 @@
 set -euo pipefail
 
 # Synchronizes Muta's SemVer across VERSION, Python packages, GNOME Shell extension,
-# and optionally creates an annotated git tag.
+# and promotes `## [Unreleased]` in CHANGELOG.md to `## [<new-version>] - YYYY-MM-DD`.
 #
 # Usage:
 #   ./scripts/bump-version.sh <new-version> [--tag]
 # Example:
-#   ./scripts/bump-version.sh 0.2.0 --tag
+#   ./scripts/bump-version.sh 0.1.1
 
 if [[ $# -lt 1 ]]; then
   echo "Usage: $0 <semver> [--tag]" >&2
@@ -18,7 +18,7 @@ NEW_VER="${1#v}"
 DO_TAG="${2:-}"
 
 if ! [[ "$NEW_VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
-  echo "Error: '$NEW_VER' is not a valid SemVer string (e.g. 0.2.0 or 0.2.0-rc.1)." >&2
+  echo "Error: '$NEW_VER' is not a valid SemVer string (e.g. 0.1.1 or 0.2.0-rc.1)." >&2
   exit 1
 fi
 
@@ -28,6 +28,7 @@ OLD_VER="$(tr -d '[:space:]' < "$ROOT_DIR/VERSION" 2>/dev/null || echo "0.0.0")"
 echo "$NEW_VER" > "$ROOT_DIR/VERSION"
 
 python3 - "$ROOT_DIR" "$NEW_VER" "$OLD_VER" <<'PY'
+import datetime
 import json
 import re
 import sys
@@ -61,6 +62,19 @@ if new_ver != old_ver:
 meta["version-name"] = new_ver
 meta_path.write_text(json.dumps(meta, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
+changelog_path = root / "CHANGELOG.md"
+if changelog_path.is_file() and new_ver != old_ver:
+    cl = changelog_path.read_text(encoding="utf-8")
+    today = datetime.date.today().isoformat()
+    if f"## [{new_ver}]" not in cl and "## [Unreleased]" in cl:
+        cl = cl.replace(
+            "## [Unreleased]",
+            f"## [Unreleased]\n\n## [{new_ver}] - {today}",
+            1,
+        )
+        changelog_path.write_text(cl, encoding="utf-8")
+        print(f"Promoted CHANGELOG.md [Unreleased] -> [{new_ver}] - {today}")
+
 print(f"Updated all manifests: {old_ver} -> {new_ver} (extension integer version={meta['version']})")
 PY
 
@@ -68,4 +82,12 @@ if [[ "$DO_TAG" == "--tag" ]]; then
   echo "Creating annotated git tag v$NEW_VER..."
   git -C "$ROOT_DIR" tag -a "v$NEW_VER" -m "Release v$NEW_VER"
   echo "Created tag v$NEW_VER. Push with: git push origin main v$NEW_VER"
+else
+  echo ""
+  echo "Next steps:"
+  echo "  git diff"
+  echo "  git add VERSION CHANGELOG.md daemon/ mcp-server/ shell-extension/"
+  echo "  git commit -m \"Release v$NEW_VER\""
+  echo "  git tag -a v$NEW_VER -m \"Release v$NEW_VER\""
+  echo "  git push origin main v$NEW_VER"
 fi

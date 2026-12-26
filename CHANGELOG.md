@@ -5,6 +5,16 @@ All notable changes to **Muta** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0/).
 
+## [Unreleased]
+
+### Fixed
+- **Layer 1 (`patches/mutter/`)**: Fixed X11/XWayland apps losing IME (`fcitx5` / XIM / `ibus-x11`) input after focusing a Wayland window. `meta_wayland_text_input_set_focus()` now resets `text_input->enabled = FALSE` on surface leave, and `meta_wayland_text_input_update()` requires active `zwp_text_input_v3` resources (`!wl_list_empty(&text_input->focus_resource_list)`) before restoring `ClutterInputMethod` focus.
+- **Session Installer (`scripts/install-session.sh`)**: Pre-register `muta@muta.local` directly in `org.gnome.shell enabled-extensions` (and ensure `disable-user-extensions` is `false`) so first-time GDM logins enable the sidebar immediately.
+
+### Documentation
+- Added first-login GNOME Shell Extensions enablement note to `README.md` and `README.ja.md`.
+- Added `docs/VERSIONING.md` documenting SemVer, `CHANGELOG.md`, and release procedures.
+
 ## [0.1.0] - 2026-12-26
 
 Initial public preview release of the 4-layer Mutter 50.1-based AI-integrated Wayland desktop environment.
