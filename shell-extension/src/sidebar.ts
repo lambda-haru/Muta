@@ -1050,6 +1050,7 @@ export class MutaSidebar {
       style_class: 'muta-chat-composer',
       visible: false,
       x_expand: true,
+      y_expand: false,
     });
 
     // Window context chips row
@@ -1086,6 +1087,7 @@ export class MutaSidebar {
     const inputRow = new St.BoxLayout({
       style_class: 'muta-composer-input-row',
       x_expand: true,
+      y_expand: false,
       reactive: true,
     });
     this._chatInputRow = inputRow;
@@ -1097,10 +1099,11 @@ export class MutaSidebar {
     });
 
     this._chatEntry = new St.Entry({
-      hint_text: 'Muta AI に指示を送る...',
+      hint_text: this._t('chat.entry_hint'),
       style_class: 'muta-chat-entry',
       x_expand: true,
-      y_expand: true,
+      y_expand: false,
+      y_align: Clutter.ActorAlign.CENTER,
       can_focus: true,
       reactive: true,
     });

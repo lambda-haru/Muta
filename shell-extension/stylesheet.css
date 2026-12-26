@@ -598,14 +598,12 @@
 
 .muta-composer-input-row {
   spacing: 6px;
-  min-height: 34px;
 }
 
 .muta-chat-entry {
   background-color: transparent;
   border: none;
-  padding: 6px 6px;
-  min-height: 30px;
+  padding: 5px 6px;
   color: #f8fafc;
   font-size: 1em;
 }
