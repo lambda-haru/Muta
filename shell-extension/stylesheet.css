@@ -154,6 +154,10 @@
   border-color: rgba(248, 113, 113, 0.85);
 }
 
+.muta-card-readable {
+  border-color: rgba(34, 197, 94, 0.75);
+}
+
 .muta-card-approval {
   background-color: rgba(251, 146, 60, 0.16);
   border: 1px solid rgba(251, 146, 60, 0.75);
@@ -175,8 +179,8 @@
 }
 
 .muta-badge-readable {
-  background-color: rgba(59, 130, 246, 0.35);
-  color: #93c5fd;
+  background-color: rgba(34, 197, 94, 0.32);
+  color: #86efac;
 }
 
 .muta-badge-ai {
@@ -963,7 +967,7 @@
 }
 
 .muta-win-border-readable {
-  border: 2px solid rgba(96, 165, 250, 0.75);
+  border: 3px solid #22c55e;
   border-radius: 8px;
 }
 

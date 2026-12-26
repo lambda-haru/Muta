@@ -2204,6 +2204,7 @@ export class MutaSidebar {
     let cardClass = 'muta-card';
     if (w.owner === 'OWNER_AI') cardClass += ' muta-card-ai';
     else if (w.owner === 'OWNER_SHARED') cardClass += w.paused ? ' muta-card-paused' : ' muta-card-shared';
+    else if (w.readable) cardClass += ' muta-card-readable';
 
     const card = new St.BoxLayout({ vertical: true, style_class: cardClass });
     const top = new St.BoxLayout({ x_expand: true });
