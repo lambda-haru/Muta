@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-26
+
 ### Fixed
 - **Layer 1 (`patches/mutter/`)**:
   - Prevented `OWNER_AI` windows from ever receiving `seat0` keyboard, IME (`ClutterInputMethod`), or pointer hover focus across all paths (mouse click, Alt+Tab, Dock, Overview, and handover). Clicking/selecting an `OWNER_AI` window now only unminimizes, switches workspace, raises, and allows safe WM actions (move, minimize, right-click Muta menu) while preserving the human user's active window & IME focus (or unfocusing on direct handover) and blocking hover tooltips/menus from interfering with AI.

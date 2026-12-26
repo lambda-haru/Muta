@@ -1,6 +1,6 @@
 # Muta — AI-Integrated Wayland Desktop Environment
 
-[![Version](https://img.shields.io/badge/version-0.2.0-blue.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.2.1-blue.svg)](CHANGELOG.md)
 [![License: GPL v2+](https://img.shields.io/badge/License-GPLv2%2B-green.svg)](LICENSE)
 [![GNOME / Mutter](https://img.shields.io/badge/Mutter%20%2F%20GNOME%20Shell-50.1-informational.svg)](patches/mutter/)
 
@@ -8,7 +8,7 @@
 
 **Muta** is a 4-layer, Mutter 50.1-based Wayland desktop environment for Linux where a **human (`seat0`)** and an **AI agent (`seat1`)** collaborate on the same desktop in parallel—without fighting over the mouse cursor, keyboard focus, or IME.
 
-> **Status (`v0.2.0`)**: Early public preview targeting **GNOME Shell / Mutter 50.1 (Wayland)**. Muta installs into an isolated prefix (`/opt/muta`) and registers its own GDM Wayland session (`Muta AI Desktop (Wayland)`), leaving your stock Ubuntu/GNOME session completely untouched.
+> **Status (`v0.2.1`)**: Early public preview targeting **GNOME Shell / Mutter 50.1 (Wayland)**. Muta installs into an isolated prefix (`/opt/muta`) and registers its own GDM Wayland session (`Muta AI Desktop (Wayland)`), leaving your stock Ubuntu/GNOME session completely untouched.
 
 ---
 
@@ -80,7 +80,7 @@ flowchart TB
 
 ```text
 Muta/
-├── VERSION                # Single source of truth for SemVer (currently 0.2.0)
+├── VERSION                # Single source of truth for SemVer (currently 0.2.1)
 ├── CHANGELOG.md           # Release history
 ├── LICENSE                # GNU General Public License v2.0 or later
 ├── docs/
