@@ -16,10 +16,12 @@
 
 #include "compositor/compositor-private.h"
 #include "compositor/meta-window-actor-private.h"
+#include "compositor/meta-window-drag.h"
 #include "core/display-private.h"
 #include "core/window-private.h"
 #include "meta/meta-context.h"
 #include "meta/meta-window-actor.h"
+#include "wayland/meta-wayland-pointer.h"
 #include "wayland/meta-wayland-private.h"
 #include "wayland/meta-wayland-seat.h"
 #include "wayland/meta-wayland-surface-private.h"
@@ -304,6 +306,26 @@ apply_owner_to_window (MetaAiSeatManager *self,
 
   meta_window_set_ai_state_internal (window, owner, readable, FALSE, mode);
 
+  if (owner == META_AI_OWNER_AI)
+    {
+      MetaWaylandCompositor *compositor = get_wayland_compositor (self);
+      MetaWaylandSurface *surf = meta_window_get_wayland_surface (window);
+
+      /* Immediately detach seat0 keyboard/IME focus if the user was focused on this window */
+      if (self->display && self->display->focus_window == window)
+        {
+          meta_display_unset_input_focus (self->display,
+                                          meta_display_get_current_time (self->display));
+        }
+
+      /* Also detach any active seat0 pointer hover on this window */
+      if (surf && compositor && compositor->seat && compositor->seat->pointer &&
+          meta_wayland_pointer_get_focus_surface (compositor->seat->pointer) == surf)
+        {
+          meta_wayland_pointer_focus_surface (compositor->seat->pointer, NULL);
+        }
+    }
+
   if (owner == META_AI_OWNER_USER)
     {
       MetaWaylandSurface *surf = meta_window_get_wayland_surface (window);
@@ -550,13 +572,21 @@ validate_ai_input_target (MetaAiSeatManager  *manager,
       return NULL;
     }
 
-  /* Reject injection if seat0 holds an active compositor grab on this window */
-  if (manager->display && manager->display->compositor &&
-      meta_compositor_get_current_window_drag (manager->display->compositor) != NULL)
+  /* Reject injection ONLY when seat0 is actively dragging this same OWNER_SHARED window.
+   * Dragging a different window — or moving an OWNER_AI window (where coordinates are
+   * window-relative and resizing is blocked) — must never interrupt AI operations.
+   */
+  if (owner == META_AI_OWNER_SHARED &&
+      manager->display && manager->display->compositor)
     {
-      g_set_error (error, META_AI_SEAT_ERROR, META_AI_SEAT_ERROR_SEAT_GRABBED,
-                   "ERR_SEAT_GRABBED: compositor drag/grab active on seat0");
-      return NULL;
+      MetaWindowDrag *drag =
+        meta_compositor_get_current_window_drag (manager->display->compositor);
+      if (drag && meta_window_drag_get_window (drag) == window)
+        {
+          g_set_error (error, META_AI_SEAT_ERROR, META_AI_SEAT_ERROR_SEAT_GRABBED,
+                       "ERR_SEAT_GRABBED: compositor drag active on this shared window");
+          return NULL;
+        }
     }
 
   set_ai_focus_window (manager, window);
@@ -1256,14 +1286,23 @@ meta_ai_seat_manager_filter_user_event (MetaAiSeatManager  *manager,
 
   if (owner == META_AI_OWNER_AI)
     {
-      /* Block seat0 client-area input on OWNER_AI windows (WM actions happen before Wayland seat) */
+      /* Block ALL seat0 client-area input (including pointer hover/motion) on OWNER_AI
+       * windows so human hover tooltips, clicks, keys, or IME never interfere with AI.
+       * Safe WM actions (raise, move, minimize, WM menu) run before Wayland seat routing.
+       */
       switch (ev_type)
         {
+        case CLUTTER_MOTION:
+        case CLUTTER_ENTER:
+        case CLUTTER_LEAVE:
         case CLUTTER_BUTTON_PRESS:
         case CLUTTER_BUTTON_RELEASE:
         case CLUTTER_KEY_PRESS:
         case CLUTTER_KEY_RELEASE:
         case CLUTTER_SCROLL:
+        case CLUTTER_TOUCHPAD_SWIPE:
+        case CLUTTER_TOUCHPAD_PINCH:
+        case CLUTTER_TOUCHPAD_HOLD:
         case CLUTTER_TOUCH_BEGIN:
         case CLUTTER_TOUCH_UPDATE:
         case CLUTTER_TOUCH_END:

@@ -113,7 +113,7 @@ index 75b8807..2a7e12c 100644
    guint has_focus : 1;
  
 diff --git a/src/core/window.c b/src/core/window.c
-index 545b874..bef2aad 100644
+index 545b874..6b39b31 100644
 --- a/src/core/window.c
 +++ b/src/core/window.c
 @@ -60,6 +60,7 @@
@@ -183,7 +183,35 @@ index 545b874..bef2aad 100644
    meta_window_set_unmaximize_flags (window, META_MAXIMIZE_BOTH);
  }
  
-@@ -5542,12 +5567,13 @@ meta_window_update_appears_focused (MetaWindow *window)
+@@ -3883,6 +3908,16 @@ meta_window_activate_full (MetaWindow     *window,
+ 
+   unminimize_window_and_all_transient_parents (window);
+ 
++  if (window->ai_owner == META_AI_OWNER_AI)
++    {
++      if (!meta_window_located_on_workspace (window, workspace) &&
++          window->workspace)
++        meta_workspace_activate (window->workspace, timestamp);
++      meta_window_raise (window);
++      meta_window_check_alive (window, timestamp);
++      return;
++    }
++
+   if (meta_prefs_get_raise_on_click () ||
+       source_indication == META_CLIENT_TYPE_PAGER)
+     meta_window_raise (window);
+@@ -4973,6 +5008,10 @@ meta_window_focus (MetaWindow  *window,
+ 
+   g_return_if_fail (!window->override_redirect);
+ 
++  /* Never transfer seat0 keyboard/IME focus to an OWNER_AI window */
++  if (window->ai_owner == META_AI_OWNER_AI)
++    return;
++
+   /* This is a oneshot flag */
+   window->restore_focus_on_map = FALSE;
+ 
+@@ -5542,12 +5581,13 @@ meta_window_update_appears_focused (MetaWindow *window)
    if (workspace && workspace != workspace_manager->active_workspace)
      {
        appears_focused =
@@ -200,7 +228,7 @@ index 545b874..bef2aad 100644
      }
  
    if (window->appears_focused == appears_focused)
-@@ -6358,6 +6384,9 @@ meta_window_begin_grab_op (MetaWindow       *window,
+@@ -6358,6 +6398,9 @@ meta_window_begin_grab_op (MetaWindow       *window,
                             guint32           timestamp,
                             graphene_point_t *pos_hint)
  {
@@ -210,7 +238,7 @@ index 545b874..bef2aad 100644
    return meta_compositor_drag_window (window->display->compositor,
                                        window, op,
                                        META_DRAG_WINDOW_FLAG_NONE,
-@@ -7597,6 +7626,10 @@ meta_window_set_transient_for (MetaWindow *window,
+@@ -7597,6 +7640,10 @@ meta_window_set_transient_for (MetaWindow *window,
  
    if (parent && parent->on_all_workspaces)
      meta_window_stick (window);
@@ -221,18 +249,33 @@ index 545b874..bef2aad 100644
  }
  
  void
-@@ -7734,9 +7767,45 @@ meta_window_handle_ungrabbed_event (MetaWindow         *window,
+@@ -7684,8 +7731,12 @@ meta_window_handle_ungrabbed_event (MetaWindow         *window,
+ 
+   /* Don't focus panels--they must explicitly request focus.
+    * See bug 160470
++   * Also never transfer seat0 keyboard/IME focus to OWNER_AI windows;
++   * clicking them only raises / performs safe WM actions while preserving
++   * the human user's current window & IME focus.
+    */
+-  if (window->type != META_WINDOW_DOCK)
++  if (window->type != META_WINDOW_DOCK &&
++      window->ai_owner != META_AI_OWNER_AI)
+     {
+       meta_topic (META_DEBUG_FOCUS,
+                   "Focusing %s due to button %u press (display.c)",
+@@ -7734,9 +7785,47 @@ meta_window_handle_ungrabbed_event (MetaWindow         *window,
        else
          meta_topic (META_DEBUG_FOCUS,
                      "Not raising window on click due to don't-raise-on-click option");
 +
-+      /* For OWNER_AI windows, client-area input from seat0 is blocked; allow
-+       * compositor-level move (left-drag), minimize (middle-click), and the
++      /* For OWNER_AI windows, client-area input from seat0 is blocked; always raise
++       * and allow compositor-level move (left-drag), minimize (middle-click), and the
 +       * Muta-filtered WM context menu (right-click) for safe reclaim/move/minimize.
 +       * Resizing, maximizing, and tiling remain unconditionally disabled in C.
 +       */
 +      if (window->ai_owner == META_AI_OWNER_AI)
 +        {
++          meta_window_raise (window);
 +          if (button == CLUTTER_BUTTON_PRIMARY)
 +            {
 +              if (window->has_move_func &&
@@ -257,6 +300,7 @@ index 545b874..bef2aad 100644
 +                                     (int) x, (int) y);
 +              return CLUTTER_EVENT_STOP;
 +            }
++          return CLUTTER_EVENT_STOP;
 +        }
      }
    else if (is_window_grab && (int) button == meta_prefs_get_mouse_button_resize ())
@@ -267,7 +311,7 @@ index 545b874..bef2aad 100644
        if (window->has_resize_func)
          {
            gboolean north, south;
-@@ -7983,6 +8052,110 @@ meta_window_get_client_type (MetaWindow *window)
+@@ -7983,6 +8072,110 @@ meta_window_get_client_type (MetaWindow *window)
    return window->client_type;
  }
  
@@ -883,18 +927,53 @@ index 4cf9b6c..7c9c926 100644
                                                                      struct wl_client   *client);
  void meta_wayland_pointer_unbind_pointer_client_resource (struct wl_resource *resource);
 diff --git a/src/wayland/meta-wayland-seat.c b/src/wayland/meta-wayland-seat.c
-index fa6abe3..f4f4d3e 100644
+index fa6abe3..1c58215 100644
 --- a/src/wayland/meta-wayland-seat.c
 +++ b/src/wayland/meta-wayland-seat.c
-@@ -20,6 +20,7 @@
+@@ -20,9 +20,12 @@
  #include "config.h"
  
  #include "wayland/meta-wayland-seat.h"
 +#include "ai/meta-ai-seat-manager-private.h"
  
++#include "meta/window.h"
  #include "wayland/meta-wayland-data-device.h"
  #include "wayland/meta-wayland-private.h"
-@@ -487,6 +488,35 @@ meta_wayland_seat_handle_event_internal (MetaWaylandSeat    *seat,
++#include "wayland/meta-wayland-surface-private.h"
+ #include "wayland/meta-wayland-tablet-seat.h"
+ #include "wayland/meta-wayland-versions.h"
+ 
+@@ -208,6 +211,18 @@ default_get_focus_surface (MetaWaylandEventHandler *handler,
+   return surface;
+ }
+ 
++static gboolean
++surface_is_ai_owned (MetaWaylandSurface *surface)
++{
++  MetaWindow *window;
++
++  if (!surface)
++    return FALSE;
++
++  window = meta_wayland_surface_get_window (surface);
++  return window && meta_window_get_ai_owner (window) == META_AI_OWNER_AI;
++}
++
+ static void
+ default_focus (MetaWaylandEventHandler *handler,
+                ClutterFocus            *focus,
+@@ -216,6 +231,10 @@ default_focus (MetaWaylandEventHandler *handler,
+ {
+   MetaWaylandSeat *seat = user_data;
+   ClutterSpriteRole role;
++  gboolean is_seat0 = (seat && seat->compositor && seat == seat->compositor->seat);
++
++  if (is_seat0 && surface_is_ai_owned (surface))
++    surface = NULL;
+ 
+   if (CLUTTER_IS_KEY_FOCUS (focus))
+     {
+@@ -487,6 +506,35 @@ meta_wayland_seat_handle_event_internal (MetaWaylandSeat    *seat,
  
    event_type = clutter_event_type (event);
  
@@ -931,10 +1010,10 @@ index fa6abe3..f4f4d3e 100644
        event_type == CLUTTER_TOUCH_BEGIN)
      {
 diff --git a/src/wayland/meta-wayland-text-input.c b/src/wayland/meta-wayland-text-input.c
-index aac1b88..48894f8 100644
+index aac1b88..0f7f660 100644
 --- a/src/wayland/meta-wayland-text-input.c
 +++ b/src/wayland/meta-wayland-text-input.c
-@@ -20,6 +20,7 @@
+@@ -20,12 +20,15 @@
  #include "config.h"
  
  #include "wayland/meta-wayland-text-input.h"
@@ -942,7 +1021,15 @@ index aac1b88..48894f8 100644
  
  #include <wayland-server.h>
  
-@@ -118,6 +119,29 @@ backend_from_text_input (MetaWaylandTextInput *text_input)
+ #include "compositor/meta-surface-actor-wayland.h"
++#include "meta/window.h"
+ #include "wayland/meta-wayland-private.h"
+ #include "wayland/meta-wayland-seat.h"
++#include "wayland/meta-wayland-surface-private.h"
+ #include "wayland/meta-wayland-versions.h"
+ 
+ #include "text-input-unstable-v3-server-protocol.h"
+@@ -118,6 +121,41 @@ backend_from_text_input (MetaWaylandTextInput *text_input)
    return meta_context_get_backend (context);
  }
  
@@ -953,6 +1040,18 @@ index aac1b88..48894f8 100644
 +    return FALSE;
 +
 +  return text_input->seat != text_input->seat->compositor->seat;
++}
++
++static gboolean
++surface_is_ai_owned (MetaWaylandSurface *surface)
++{
++  MetaWindow *window;
++
++  if (!surface)
++    return FALSE;
++
++  window = meta_wayland_surface_get_window (surface);
++  return window && meta_window_get_ai_owner (window) == META_AI_OWNER_AI;
 +}
 +
 +static gboolean
@@ -972,7 +1071,7 @@ index aac1b88..48894f8 100644
  static void
  meta_wayland_text_input_focus_request_surrounding (ClutterInputFocus *focus)
  {
-@@ -381,6 +405,9 @@ move_resources_for_client (struct wl_list *destination,
+@@ -381,6 +419,9 @@ move_resources_for_client (struct wl_list *destination,
  static void
  reset_text_input_focus (MetaWaylandTextInput *text_input)
  {
@@ -982,7 +1081,7 @@ index aac1b88..48894f8 100644
    if (wl_list_empty (&text_input->focus_resource_list))
      {
        ClutterInputFocus *focus = text_input->input_focus;
-@@ -407,6 +434,7 @@ meta_wayland_text_input_set_focus (MetaWaylandTextInput *text_input,
+@@ -407,6 +448,7 @@ meta_wayland_text_input_set_focus (MetaWaylandTextInput *text_input,
      return;
  
    text_input->pending_state = META_WAYLAND_PENDING_STATE_NONE;
@@ -990,7 +1089,7 @@ index aac1b88..48894f8 100644
  
    if (text_input->surface)
      {
-@@ -683,6 +711,22 @@ text_input_commit_state (struct wl_client   *client,
+@@ -683,19 +725,42 @@ text_input_commit_state (struct wl_client   *client,
    if (!client_matches_focus (text_input, client))
      return;
  
@@ -1013,16 +1112,18 @@ index aac1b88..48894f8 100644
    input_method = clutter_backend_get_input_method (clutter_backend);
  
    if (input_method &&
-@@ -690,12 +734,18 @@ text_input_commit_state (struct wl_client   *client,
+       text_input->pending_state & META_WAYLAND_PENDING_STATE_ENABLED)
      {
-       if (text_input->enabled)
+-      if (text_input->enabled)
++      if (text_input->enabled && !surface_is_ai_owned (text_input->surface))
          {
 -          if (!clutter_input_focus_is_focused (focus))
 -            clutter_input_method_focus_in (input_method, focus);
 -          else
 -            enable_panel = TRUE;
 +          /* Do not steal ClutterInputMethod (IBus) while a GNOME Shell widget
-+           * (e.g., sidebar Chat/Console St.Entry) holds Clutter stage key focus.
++           * (e.g., sidebar Chat/Console St.Entry) holds Clutter stage key focus
++           * or when the target surface belongs to an OWNER_AI window.
 +           */
 +          if (!stage_key_focus_is_shell_actor (text_input))
 +            {
@@ -1037,19 +1138,19 @@ index aac1b88..48894f8 100644
          }
        else if (clutter_input_focus_is_focused (focus))
          {
-@@ -899,10 +949,37 @@ meta_wayland_text_input_update (MetaWaylandTextInput *text_input,
- {
+@@ -900,9 +965,38 @@ meta_wayland_text_input_update (MetaWaylandTextInput *text_input,
    ClutterEventType event_type;
  
--  if (!text_input->surface ||
+   if (!text_input->surface ||
 -      !clutter_input_focus_is_focused (text_input->input_focus))
-+  if (!text_input->surface || is_ai_text_input (text_input))
-     return FALSE;
- 
-+  /* Never intercept IME keys while a GNOME Shell actor (e.g. St.Entry) holds key focus */
-+  if (stage_key_focus_is_shell_actor (text_input))
++      is_ai_text_input (text_input) ||
++      surface_is_ai_owned (text_input->surface))
 +    return FALSE;
 +
++  /* Never intercept IME keys while a GNOME Shell actor (e.g. St.Entry) holds key focus */
++  if (stage_key_focus_is_shell_actor (text_input))
+     return FALSE;
+ 
 +  /* If focus returned from a GNOME Shell St.Entry to an already-focused Wayland window
 +   * whose text-input is still enabled, transparently restore ClutterInputMethod focus.
 +   * Never focus ClutterInputMethod for surfaces without active zwp_text_input_v3 resources
@@ -1077,16 +1178,17 @@ index aac1b88..48894f8 100644
    event_type = clutter_event_type (event);
  
    if (event_type == CLUTTER_KEY_PRESS ||
-@@ -928,6 +1005,8 @@ meta_wayland_text_input_handle_event (MetaWaylandTextInput *text_input,
+@@ -928,6 +1022,9 @@ meta_wayland_text_input_handle_event (MetaWaylandTextInput *text_input,
    gboolean retval;
  
    if (!text_input->surface ||
 +      is_ai_text_input (text_input) ||
++      surface_is_ai_owned (text_input->surface) ||
 +      stage_key_focus_is_shell_actor (text_input) ||
        !clutter_input_focus_is_focused (text_input->input_focus))
      return FALSE;
  
-@@ -971,3 +1050,63 @@ meta_wayland_text_input_handle_event (MetaWaylandTextInput *text_input,
+@@ -971,3 +1068,63 @@ meta_wayland_text_input_handle_event (MetaWaylandTextInput *text_input,
  
    return retval;
  }
