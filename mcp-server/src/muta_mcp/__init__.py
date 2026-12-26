@@ -1,3 +1,3 @@
 """Muta Layer 4 MCP server."""
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"

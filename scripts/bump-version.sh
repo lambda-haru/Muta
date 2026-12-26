@@ -75,6 +75,17 @@ if changelog_path.is_file() and new_ver != old_ver:
         changelog_path.write_text(cl, encoding="utf-8")
         print(f"Promoted CHANGELOG.md [Unreleased] -> [{new_ver}] - {today}")
 
+for readme_name in ("README.md", "README.ja.md"):
+    rp = root / readme_name
+    if rp.is_file() and new_ver != old_ver:
+        txt = rp.read_text(encoding="utf-8")
+        txt = re.sub(r'badge/version-[0-9A-Za-z._-]+-blue\.svg', f'badge/version-{new_ver}-blue.svg', txt)
+        txt = txt.replace(f"Status (`v{old_ver}`)", f"Status (`v{new_ver}`)")
+        txt = txt.replace(f"ステータス（`v{old_ver}`）", f"ステータス（`v{new_ver}`）")
+        txt = txt.replace(f"(currently {old_ver})", f"(currently {new_ver})")
+        txt = txt.replace(f"（現在 {old_ver}）", f"（現在 {new_ver}）")
+        rp.write_text(txt, encoding="utf-8")
+
 print(f"Updated all manifests: {old_ver} -> {new_ver} (extension integer version={meta['version']})")
 PY
 
