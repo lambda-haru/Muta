@@ -271,6 +271,10 @@
   border: 1px solid rgba(255, 255, 255, 0.12);
   border-radius: 6px;
   padding: 6px;
+  spacing: 0;
+}
+
+.muta-console-log-chunk {
   font-family: monospace;
   font-size: 0.92em;
   color: #cbd5e1;

@@ -1,6 +1,9 @@
 import Clutter from 'gi://Clutter';
 import GLib from 'gi://GLib';
+import Meta from 'gi://Meta';
+import Shell from 'gi://Shell';
 import St from 'gi://St';
+import * as Layout from 'resource:///org/gnome/shell/ui/layout.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 
 import type { CompositorDbusService } from './compositorDbus.js';
@@ -46,6 +49,9 @@ export class MutaSidebar {
 
   private _root: any = null;
   private _edgeTrigger: any = null;
+  private _pressureBarrier: any = null;
+  private _pressureTriggerId = 0;
+  private _edgeBarrier: any = null;
   private _pinBtn: any = null;
   private _moreBtn: any = null;
   private _settingsBtn: any = null;
@@ -114,6 +120,8 @@ export class MutaSidebar {
   }> = [];
   private _historyOpen = false;
   private _consoleLog = '';
+  private _consoleScrollPending = false;
+  private _lastBodyScrollVal = 0;
   private _monitorsChangedId = 0;
   private _stageCaptureId = 0;
   private _keyFocusId = 0;
@@ -121,6 +129,8 @@ export class MutaSidebar {
   private _overviewShowingId = 0;
   private _overviewHiddenId = 0;
   private _fullscreenChangedId = 0;
+  private _uiGroupChildAddedId = 0;
+  private _raiseIdleId = 0;
   private _autoHideTimeoutId = 0;
   private _indicatorActor: any = null;
 
@@ -173,9 +183,16 @@ export class MutaSidebar {
     this._bodyScroll = new St.ScrollView({
       x_expand: true,
       y_expand: true,
+      hscrollbar_policy: St.PolicyType.NEVER,
+      vscrollbar_policy: St.PolicyType.AUTOMATIC,
       overlay_scrollbars: true,
+      enable_mouse_scrolling: true,
     });
-    this._bodyBox = new St.BoxLayout({ vertical: true, style_class: 'muta-section' });
+    this._bodyBox = new St.BoxLayout({
+      vertical: true,
+      style_class: 'muta-section',
+      x_expand: true,
+    });
     this._bodyScroll.set_child(this._bodyBox);
     this._root.add_child(this._bodyScroll);
 
@@ -209,6 +226,24 @@ export class MutaSidebar {
       this._updateGeometry();
       this._applyVisibility();
     });
+
+    // Keep sidebar above other shell chrome (e.g. Ubuntu Dock at bottom) even when
+    // extensions re-track themselves via addChrome(), while staying below top_window_group
+    // so IBus candidate popups, panel menus, and modal dialogs remain on top.
+    this._uiGroupChildAddedId = Main.layoutManager.uiGroup.connect(
+      'child-added',
+      (_container: any, actor: any) => {
+        if (
+          !this._root ||
+          actor === this._root ||
+          actor === this._quickMenuBox ||
+          actor === global.top_window_group
+        ) {
+          return;
+        }
+        this._queueRaiseSidebarAboveChrome();
+      }
+    );
 
     // Keep Overlay out of the way of GNOME Overview (Super key) and handle fullscreen cleanly
     this._overviewShowingId = Main.overview.connect('showing', () => {
@@ -364,11 +399,20 @@ export class MutaSidebar {
       Main.layoutManager.disconnect(this._monitorsChangedId);
       this._monitorsChangedId = 0;
     }
+    if (this._uiGroupChildAddedId) {
+      Main.layoutManager.uiGroup.disconnect(this._uiGroupChildAddedId);
+      this._uiGroupChildAddedId = 0;
+    }
+    if (this._raiseIdleId) {
+      GLib.source_remove(this._raiseIdleId);
+      this._raiseIdleId = 0;
+    }
     if (this._quickMenuBox) {
       this._quickMenuBox.get_parent()?.remove_child(this._quickMenuBox);
       this._quickMenuBox.destroy();
       this._quickMenuBox = null;
     }
+    this._destroyEdgeBarrier();
     if (this._edgeTrigger) {
       Main.layoutManager.removeChrome(this._edgeTrigger);
       this._edgeTrigger.destroy();
@@ -427,14 +471,115 @@ export class MutaSidebar {
     return x >= ax && x <= ax + aw && y >= ay && y <= ay + ah;
   }
 
+  private _supportsPressureBarrier(): boolean {
+    try {
+      const caps = global.backend?.capabilities ?? 0;
+      const bit = Meta.BackendCapabilities?.BARRIERS ?? 0;
+      return Boolean(caps & bit);
+    } catch {
+      return false;
+    }
+  }
+
+  private _hasAdjacentRightMonitor(monitor: any): boolean {
+    const monitors = Main.layoutManager?.monitors ?? [];
+    const rightX = monitor.x + monitor.width;
+    return monitors.some(
+      (m: any) =>
+        m !== monitor &&
+        Math.abs(m.x - rightX) <= 2 &&
+        m.y < monitor.y + monitor.height &&
+        m.y + m.height > monitor.y
+    );
+  }
+
+  private _destroyEdgeBarrier(): void {
+    if (this._edgeBarrier) {
+      try {
+        this._pressureBarrier?.removeBarrier(this._edgeBarrier);
+      } catch {
+        // Ignore if already removed
+      }
+      try {
+        this._edgeBarrier.destroy();
+      } catch {
+        // Ignore if already destroyed
+      }
+      this._edgeBarrier = null;
+    }
+    if (this._pressureBarrier) {
+      if (this._pressureTriggerId) {
+        try {
+          this._pressureBarrier.disconnect(this._pressureTriggerId);
+        } catch {
+          // Ignore
+        }
+        this._pressureTriggerId = 0;
+      }
+      try {
+        this._pressureBarrier.destroy();
+      } catch {
+        // Ignore
+      }
+      this._pressureBarrier = null;
+    }
+  }
+
+  private _setupEdgeBarrier(monitor: any): boolean {
+    this._destroyEdgeBarrier();
+    if (!monitor || !this._supportsPressureBarrier() || this._hasAdjacentRightMonitor(monitor)) {
+      return false;
+    }
+    const topBarHeight = Main.panel?.height ?? 32;
+    const x = monitor.x + monitor.width;
+    const y1 = monitor.y + topBarHeight + 1;
+    const y2 = monitor.y + monitor.height - 1;
+    if (y2 <= y1) {
+      return false;
+    }
+    try {
+      // 100 px push pressure within 1000 ms (matches Ubuntu Dock default feel)
+      this._pressureBarrier = new Layout.PressureBarrier(100, 1000, Shell.ActionMode.NORMAL);
+      this._pressureTriggerId = this._pressureBarrier.connect('trigger', () => {
+        if (
+          this._visible ||
+          this._pushMode ||
+          Main.overview?.visible ||
+          Main.layoutManager.primaryMonitor?.inFullscreen
+        ) {
+          return;
+        }
+        this.showOverlay();
+        // Auto-retract if the pointer immediately pulls away before enter-event fires
+        this._scheduleAutoHide();
+      });
+      this._edgeBarrier = new Meta.Barrier({
+        backend: global.backend,
+        x1: x,
+        x2: x,
+        y1,
+        y2,
+        directions: Meta.BarrierDirection.NEGATIVE_X,
+      });
+      this._pressureBarrier.addBarrier(this._edgeBarrier);
+      return true;
+    } catch (e) {
+      logError(e, 'Muta: Failed to initialize right-edge PressureBarrier');
+      this._destroyEdgeBarrier();
+      return false;
+    }
+  }
+
   private _applyVisibility(): void {
     if (!this._root) return;
+    const monitor = Main.layoutManager.primaryMonitor;
     const inOverview = Boolean(Main.overview?.visible);
-    const inFullscreen = Boolean(Main.layoutManager.primaryMonitor?.inFullscreen);
+    const inFullscreen = Boolean(monitor?.inFullscreen);
 
     if (inFullscreen || (inOverview && !this._pushMode && !this._pinned)) {
       this._root.reactive = false;
       this._root.hide();
+      this._destroyEdgeBarrier();
       this._edgeTrigger?.hide();
       return;
     }
@@ -442,14 +587,22 @@ export class MutaSidebar {
     if (this._visible) {
       this._root.reactive = true;
       this._root.show();
+      this._raiseSidebarAboveChrome();
+      this._destroyEdgeBarrier();
       this._edgeTrigger?.hide();
     } else {
       this._root.reactive = false;
       this._root.hide();
-      // Show thin right-edge hover handle whenever sidebar is hidden in Overlay mode (outside Overview)
+      // In Overlay mode (outside Overview), summon via right-edge cursor pressure barrier
+      // (falls back to thin hover strip only when barriers are unavailable, e.g. devkit/multi-monitor seam)
       if (!this._pushMode && !inOverview) {
-        this._edgeTrigger?.show();
+        if (this._setupEdgeBarrier(monitor)) {
+          this._edgeTrigger?.hide();
+        } else {
+          this._edgeTrigger?.show();
+        }
       } else {
+        this._destroyEdgeBarrier();
         this._edgeTrigger?.hide();
       }
     }
@@ -746,6 +899,9 @@ export class MutaSidebar {
 
   render(): void {
     if (!this._bodyBox) return;
+    const prevVadj =
+      this._bodyScroll?.vadjustment ?? this._bodyScroll?.get_vscroll_bar?.()?.adjustment;
+    this._lastBodyScrollVal = prevVadj ? prevVadj.value : 0;
     this._bodyBox.destroy_all_children();
     this._updateHeaderLabels();
     this._updateTabStyles();
@@ -1279,6 +1435,7 @@ export class MutaSidebar {
       if (!cmd) return;
       this._consoleEntry.set_text('');
       this._consoleLog += `$ ${cmd}\n`;
+      this._consoleScrollPending = true;
       this.render();
       this._daemon
         .consoleExec('default', cmd)
@@ -1286,10 +1443,12 @@ export class MutaSidebar {
           if (res.stdout) this._consoleLog += `${res.stdout}\n`;
           if (res.stderr) this._consoleLog += `[stderr] ${res.stderr}\n`;
           this._consoleLog += `[exit=${res.exitCode} cwd=${res.cwd}]\n`;
+          this._consoleScrollPending = true;
           this.render();
         })
         .catch((err) => {
           this._consoleLog += `[error] ${err}\n`;
+          this._consoleScrollPending = true;
           this.render();
         });
     };
@@ -1311,11 +1470,49 @@ export class MutaSidebar {
       try {
         const vadj = this._bodyScroll?.vadjustment ?? this._bodyScroll?.get_vscroll_bar?.()?.adjustment;
         if (vadj) {
-          vadj.value = vadj.upper;
+          vadj.value = Math.max(0, vadj.upper - vadj.page_size);
         }
       } catch {
         // Ignore if scrollview destroyed
       }
+      return GLib.SOURCE_REMOVE;
+    });
+  }
+
+  private _restoreBodyScroll(val: number): void {
+    GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
+      try {
+        const vadj = this._bodyScroll?.vadjustment ?? this._bodyScroll?.get_vscroll_bar?.()?.adjustment;
+        if (vadj) {
+          const maxVal = Math.max(0, vadj.upper - vadj.page_size);
+          vadj.value = Math.min(val, maxVal);
+        }
+      } catch {
+        // Ignore if scrollview destroyed
+      }
+      return GLib.SOURCE_REMOVE;
+    });
+  }
+
+  private _raiseSidebarAboveChrome(): void {
+    if (!this._root || this._root.is_destroyed?.()) return;
+    const uiGroup = Main.layoutManager.uiGroup;
+    if (!uiGroup || !uiGroup.contains(this._root)) return;
+    if (uiGroup.contains(global.top_window_group)) {
+      uiGroup.set_child_below_sibling(this._root, global.top_window_group);
+    } else {
+      uiGroup.set_child_above_sibling(this._root, null);
+    }
+    if (this._quickMenuBox && !this._quickMenuBox.is_destroyed?.() && uiGroup.contains(this._quickMenuBox)) {
+      uiGroup.set_child_above_sibling(this._quickMenuBox, this._root);
+    }
+  }
+
+  private _queueRaiseSidebarAboveChrome(): void {
+    if (this._raiseIdleId) return;
+    this._raiseIdleId = GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
+      this._raiseIdleId = 0;
+      this._raiseSidebarAboveChrome();
       return GLib.SOURCE_REMOVE;
     });
   }
@@ -1326,6 +1523,7 @@ export class MutaSidebar {
       affectsStruts: this._visible && this._pushMode,
       trackFullscreen: false,
     });
+    this._raiseSidebarAboveChrome();
   }
 
   private _reattachChrome(): void {
@@ -1551,6 +1749,8 @@ export class MutaSidebar {
         this._activeTab = id;
         if (id === 'chat') {
           this._chatUnread = false;
+        } else if (id === 'console') {
+          this._consoleScrollPending = true;
         }
         this._quickMenuOpen = false;
         this._renderQuickMenu();
@@ -2141,20 +2341,41 @@ export class MutaSidebar {
     openTermBtn.connect('clicked', () => {
       this._daemon.consoleOpenExternalTerminal('default').catch((e) => {
         this._consoleLog += `\n[error] ${e}\n`;
+        this._consoleScrollPending = true;
         this.render();
       });
     });
     header.add_child(openTermBtn);
     this._bodyBox.add_child(header);
 
-    const logLabel = new St.Label({
-      text: this._consoleLog || this._t('con.empty'),
+    const logBox = new St.BoxLayout({
+      vertical: true,
       style_class: 'muta-console-log',
       x_expand: true,
     });
-    logLabel.clutter_text.line_wrap = true;
-    this._bodyBox.add_child(logLabel);
-    this._scrollBodyToBottom();
+    const rawText = this._consoleLog || this._t('con.empty');
+    const lines = rawText.split('\n');
+    const CHUNK_LINES = 25;
+    for (let i = 0; i < lines.length; i += CHUNK_LINES) {
+      const chunk = lines.slice(i, i + CHUNK_LINES).join('\n');
+      const lbl = new St.Label({
+        text: chunk,
+        style_class: 'muta-console-log-chunk',
+        x_expand: true,
+      });
+      lbl.clutter_text.line_wrap = true;
+      lbl.clutter_text.line_wrap_mode = 2; // Pango.WrapMode.WORD_CHAR
+      lbl.clutter_text.ellipsize = 0; // Pango.EllipsizeMode.NONE
+      logBox.add_child(lbl);
+    }
+    this._bodyBox.add_child(logBox);
+
+    if (this._consoleScrollPending) {
+      this._consoleScrollPending = false;
+      this._scrollBodyToBottom();
+    } else {
+      this._restoreBodyScroll(this._lastBodyScrollVal);
+    }
   }
 
   private _buildChatTopBar(): void {

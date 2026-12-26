@@ -60,6 +60,17 @@ declare module 'resource:///org/gnome/shell/ui/main.js' {
   export function notify(title: string, body: string): void;
 }
 
+declare module 'resource:///org/gnome/shell/ui/layout.js' {
+  export class PressureBarrier {
+    constructor(threshold: number, timeout: number, actionMode: number);
+    addBarrier(barrier: any): void;
+    removeBarrier(barrier: any): void;
+    connect(signal: string, cb: (...args: any[]) => any): number;
+    disconnect(id: number): void;
+    destroy(): void;
+  }
+}
+
 declare module 'resource:///org/gnome/shell/ui/panelMenu.js' {
   export class Button {
     constructor(menuAlignment: number, nameText: string, dontCreateMenu?: boolean);
