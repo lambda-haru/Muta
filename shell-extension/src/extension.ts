@@ -8,6 +8,7 @@ import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
 import { CompositorDbusService } from './compositorDbus.js';
 import { DaemonClient } from './daemonClient.js';
 import { MutaSidebar } from './sidebar.js';
+import { WindowMenuPatch } from './windowMenuPatch.js';
 import { WindowOverlayManager } from './windowOverlay.js';
 
 export default class MutaExtension extends Extension {
@@ -16,6 +17,7 @@ export default class MutaExtension extends Extension {
   private _compositor: CompositorDbusService | null = null;
   private _overlays: WindowOverlayManager | null = null;
   private _sidebar: MutaSidebar | null = null;
+  private _windowMenuPatch: WindowMenuPatch | null = null;
   private _indicator: any = null;
 
   override enable(): void {
@@ -51,6 +53,8 @@ export default class MutaExtension extends Extension {
     this._overlays.enable();
     this._compositor.enable();
     this._sidebar.enable();
+    this._windowMenuPatch = new WindowMenuPatch(this._compositor, this._sidebar);
+    this._windowMenuPatch.enable();
 
     this._indicator = new PanelMenu.Button(0.0, 'Muta AI Desktop', true);
     this._indicator.add_child(new St.Label({ text: 'Muta', y_align: 2 }));
@@ -66,6 +70,8 @@ export default class MutaExtension extends Extension {
 
   override disable(): void {
     this._unbindKeybindings();
+    this._windowMenuPatch?.disable();
+    this._windowMenuPatch = null;
     this._indicator?.destroy();
     this._indicator = null;
     this._sidebar?.disable();

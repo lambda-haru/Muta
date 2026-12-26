@@ -491,6 +491,10 @@ export class MutaSidebar {
     });
   }
 
+  getResolvedLang(): ResolvedLang {
+    return this._lang;
+  }
+
   private _t(key: string, params?: Record<string, string | number>): string {
     return tr(this._lang, key, params);
   }
@@ -1761,6 +1765,10 @@ export class MutaSidebar {
     }
 
     this._approvalBox.add_child(card);
+  }
+
+  requestWindowOwnerChange(w: WindowInfo, targetOwner: AiOwner): void {
+    this._requestWindowOwnerChange(w, targetOwner);
   }
 
   private _requestWindowOwnerChange(w: WindowInfo, targetOwner: AiOwner): void {

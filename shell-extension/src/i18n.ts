@@ -139,6 +139,17 @@ const STRINGS: Record<string, Record<ResolvedLang, string>> = {
   'chat.copy': { ja: 'コピー', en: 'Copy' },
   'chat.copied': { ja: 'コピー済 ✓', en: 'Copied ✓' },
   'chat.stop': { ja: '停止', en: 'Stop' },
+  // Titlebar window right-click menu (Muta AI submenu)
+  'wmenu.muta': { ja: 'Muta AI', en: 'Muta AI' },
+  'wmenu.to_ai': { ja: 'AI に渡す', en: 'Hand over to AI' },
+  'wmenu.to_shared': { ja: 'AI と共有 (Shared)', en: 'Share with AI (Shared)' },
+  'wmenu.to_user': { ja: 'User に戻す', en: 'Reclaim to User' },
+  'wmenu.switch_ai': { ja: 'AI 専用にする', en: 'Switch to AI Only' },
+  'wmenu.switch_shared': { ja: 'Shared に切替', en: 'Switch to Shared' },
+  'wmenu.resume_ai': { ja: 'AI を再開', en: 'Resume AI' },
+  'wmenu.allow_read': { ja: 'AI に読み取り許可', en: 'Allow AI to Read' },
+  'wmenu.minimize': { ja: '最小化', en: 'Hide' },
+  'wmenu.move': { ja: '移動', en: 'Move' },
 };
 
 export function tr(lang: ResolvedLang, key: string, params?: Record<string, string | number>): string {

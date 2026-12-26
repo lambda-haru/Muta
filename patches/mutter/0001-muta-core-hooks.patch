@@ -113,7 +113,7 @@ index 75b8807..2a7e12c 100644
    guint has_focus : 1;
  
 diff --git a/src/core/window.c b/src/core/window.c
-index 545b874..d56be9e 100644
+index 545b874..bef2aad 100644
 --- a/src/core/window.c
 +++ b/src/core/window.c
 @@ -60,6 +60,7 @@
@@ -221,15 +221,15 @@ index 545b874..d56be9e 100644
  }
  
  void
-@@ -7734,9 +7767,42 @@ meta_window_handle_ungrabbed_event (MetaWindow         *window,
+@@ -7734,9 +7767,45 @@ meta_window_handle_ungrabbed_event (MetaWindow         *window,
        else
          meta_topic (META_DEBUG_FOCUS,
                      "Not raising window on click due to don't-raise-on-click option");
 +
 +      /* For OWNER_AI windows, client-area input from seat0 is blocked; allow
-+       * ONLY compositor-level move (left-drag) and minimize (middle-click).
-+       * Resizing, maximizing, and WM right-click menus are disabled so the
-+       * window geometry stays stable for AI coordinate/A11y targeting.
++       * compositor-level move (left-drag), minimize (middle-click), and the
++       * Muta-filtered WM context menu (right-click) for safe reclaim/move/minimize.
++       * Resizing, maximizing, and tiling remain unconditionally disabled in C.
 +       */
 +      if (window->ai_owner == META_AI_OWNER_AI)
 +        {
@@ -252,6 +252,9 @@ index 545b874..d56be9e 100644
 +            }
 +          else if (button == CLUTTER_BUTTON_SECONDARY)
 +            {
++              meta_window_show_menu (window,
++                                     META_WINDOW_MENU_WM,
++                                     (int) x, (int) y);
 +              return CLUTTER_EVENT_STOP;
 +            }
 +        }
@@ -264,7 +267,7 @@ index 545b874..d56be9e 100644
        if (window->has_resize_func)
          {
            gboolean north, south;
-@@ -7983,6 +8049,110 @@ meta_window_get_client_type (MetaWindow *window)
+@@ -7983,6 +8052,110 @@ meta_window_get_client_type (MetaWindow *window)
    return window->client_type;
  }
  

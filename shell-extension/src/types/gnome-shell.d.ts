@@ -69,6 +69,31 @@ declare module 'resource:///org/gnome/shell/ui/panelMenu.js' {
   }
 }
 
+declare module 'resource:///org/gnome/shell/ui/popupMenu.js' {
+  export const Ornament: {
+    NONE: number;
+    DOT: number;
+    CHECK: number;
+    HIDDEN: number;
+  };
+  export class PopupSeparatorMenuItem {
+    constructor(text?: string);
+  }
+  export class PopupSubMenuMenuItem {
+    menu: any;
+    constructor(text: string, wantIcon?: boolean);
+  }
+}
+
+declare module 'resource:///org/gnome/shell/ui/windowMenu.js' {
+  export class WindowMenu {
+    _buildMenu(window: any): void;
+    addAction(label: string, callback: (event?: any) => void): any;
+    addMenuItem(item: any, position?: number): void;
+    _getMenuItems(): any[];
+  }
+}
+
 declare const global: any;
 declare function log(msg: string): void;
 declare function logError(err: any, msg?: string): void;
