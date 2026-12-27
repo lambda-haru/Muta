@@ -319,26 +319,30 @@ def test_sec03_sensitive_home_persistence_masking_across_all_bwrap_builders(
     fake_home.mkdir()
     (fake_home / ".ssh").mkdir()
     (fake_home / ".bashrc").write_text("# rc\n", encoding="utf-8")
-    # Intentionally DO NOT create `.config/autostart` or `.zshrc` yet, but create `.config` parent
-    (fake_home / ".config").mkdir()
+    (fake_home / ".zshrc").write_text("# zsh\n", encoding="utf-8")
+    (fake_home / ".config" / "autostart").mkdir(parents=True)
+    # Intentionally leave `.aws` non-existent: mounting over non-existent paths under RO $HOME
+    # crashes bwrap (`Can't mkdir ...: Read-only file system`) and under RW $HOME pollutes host $HOME.
     monkeypatch.setenv("HOME", str(fake_home))
 
     pol = PolicyEngine(tmp_path / "policy.toml")
-    pol.set_allowed_dirs([(str(fake_home), "rw")])
+    pol.set_allowed_dirs([(str(fake_home), "ro")])
 
     # 1. console.py
     c_argv = build_bwrap_argv(pol.config)
     # Existing dir -> --tmpfs + --remount-ro
     assert str(fake_home / ".ssh") in c_argv
-    # Existing file -> --ro-bind /dev/null
+    # Existing persistence files -> --ro-bind /dev/null
     rc_idx = c_argv.index(str(fake_home / ".bashrc"))
     assert c_argv[rc_idx - 2 : rc_idx] == ["--ro-bind", "/dev/null"]
-    # Non-existent persistence file (.zshrc) and dir (.config/autostart) MUST ALSO be masked!
     z_idx = c_argv.index(str(fake_home / ".zshrc"))
     assert c_argv[z_idx - 2 : z_idx] == ["--ro-bind", "/dev/null"]
+    # Existing persistence dir -> --tmpfs + --remount-ro
     auto_idx = c_argv.index(str(fake_home / ".config" / "autostart"))
     assert c_argv[auto_idx - 1] == "--tmpfs"
     assert "--remount-ro" in c_argv[auto_idx:]
+    # Non-existent `.aws` must NOT be emitted (prevents RO bwrap crash & RW host pollution)
+    assert str(fake_home / ".aws") not in c_argv
 
     # 2. sandbox_app.py
     s_argv = build_sandbox_gui_bwrap_argv(
@@ -352,6 +356,7 @@ def test_sec03_sensitive_home_persistence_masking_across_all_bwrap_builders(
     )
     assert str(fake_home / ".zshrc") in s_argv
     assert str(fake_home / ".config" / "autostart") in s_argv
+    assert str(fake_home / ".aws") not in s_argv
 
     # 3. file_chooser_portal.py — even when mounting parent `/home` (tmp_path) ancestor!
     pol_parent = PolicyEngine(tmp_path / "policy2.toml")
@@ -359,6 +364,89 @@ def test_sec03_sensitive_home_persistence_masking_across_all_bwrap_builders(
     p_argv = build_restricted_picker_bwrap_argv(pol_parent.config, ["--title", "Open"], home_dir=fake_home)
     assert str(fake_home / ".ssh") in p_argv
     assert str(fake_home / ".bashrc") in p_argv
+    assert str(fake_home / ".aws") not in p_argv
+
+
+def test_sandbox_gui_user_fonts_and_dconf_cache_mounts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Sandboxed GUI apps expose user fonts/fontconfig RO when $HOME is not mounted,
+    and overlay ~/.cache/dconf with a private tmpfs when $HOME IS mounted RO."""
+    fake_home = tmp_path / "home"
+    work = tmp_path / "work"
+    work.mkdir()
+    (fake_home / ".local" / "share" / "fonts").mkdir(parents=True)
+    (fake_home / ".config" / "fontconfig").mkdir(parents=True)
+    (fake_home / ".cache" / "fontconfig").mkdir(parents=True)
+    (fake_home / ".config" / "dconf").mkdir(parents=True)
+    (fake_home / ".cache" / "dconf").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(fake_home))
+
+    pol = PolicyEngine(tmp_path / "policy.toml")
+    pol.set_allowed_dirs([(str(work), "rw")])
+
+    # 1. $HOME NOT covered (e.g. sandboxed terminal/Nautilus opened on /mnt/data/...)
+    s_argv = build_sandbox_gui_bwrap_argv(
+        kind="terminal",
+        target_dir=str(work),
+        dir_mode="rw",
+        policy=pol.config,
+        wayland_display="wayland-0",
+        sandbox_id="sbx-fonts-nohome",
+        app_cmd=["/usr/bin/true"],
+    )
+    for rel in (".local/share/fonts", ".config/fontconfig", ".cache/fontconfig", ".config/dconf"):
+        p_str = str(fake_home / rel)
+        idx = s_argv.index(p_str)
+        assert s_argv[idx - 1] == "--ro-bind", f"expected --ro-bind for {rel}"
+        assert s_argv[idx + 1] == p_str
+
+    # File chooser portal also receives user fonts & dconf RO
+    p_argv = build_restricted_picker_bwrap_argv(pol.config, ["--title", "Open"], home_dir=fake_home)
+    for rel in (".local/share/fonts", ".config/fontconfig", ".cache/fontconfig", ".config/dconf"):
+        p_str = str(fake_home / rel)
+        idx = p_argv.index(p_str)
+        assert p_argv[idx - 1] == "--ro-bind"
+
+    # 2. $HOME IS covered RO -> ~/.cache/dconf gets a private writable --tmpfs overlay
+    pol_home = PolicyEngine(tmp_path / "policy_home.toml")
+    pol_home.set_allowed_dirs([(str(fake_home), "ro")])
+    s_home_argv = build_sandbox_gui_bwrap_argv(
+        kind="terminal",
+        target_dir=str(fake_home),
+        dir_mode="ro",
+        policy=pol_home.config,
+        wayland_display="wayland-0",
+        sandbox_id="sbx-fonts-rohome",
+        app_cmd=["/usr/bin/true"],
+    )
+    dconf_cache = str(fake_home / ".cache" / "dconf")
+    dc_idx = s_home_argv.index(dconf_cache)
+    assert s_home_argv[dc_idx - 1] == "--tmpfs"
+
+    # 3. Symlinked ~/.cache -> external dir when $HOME is RO (e.g. /home/user/.cache -> /mnt/data/.cache)
+    ext_cache = tmp_path / "ext_cache"
+    (ext_cache / "fontconfig").mkdir(parents=True)
+    (ext_cache / "dconf").mkdir(parents=True)
+    fake_home2 = tmp_path / "home2"
+    (fake_home2 / ".local" / "share" / "fonts").mkdir(parents=True)
+    (fake_home2 / ".cache").symlink_to(ext_cache)
+    monkeypatch.setenv("HOME", str(fake_home2))
+    pol_home2 = PolicyEngine(tmp_path / "policy_home2.toml")
+    pol_home2.set_allowed_dirs([(str(fake_home2), "ro")])
+    s_sym_argv = build_sandbox_gui_bwrap_argv(
+        kind="terminal",
+        target_dir=str(fake_home2),
+        dir_mode="ro",
+        policy=pol_home2.config,
+        wayland_display="wayland-0",
+        sandbox_id="sbx-fonts-symcache",
+        app_cmd=["/usr/bin/true"],
+    )
+    fc_ext = str(ext_cache / "fontconfig")
+    fc_idx = s_sym_argv.index(fc_ext)
+    assert s_sym_argv[fc_idx - 1] == "--ro-bind"
+    dc_ext = str(ext_cache / "dconf")
+    dce_idx = s_sym_argv.index(dc_ext)
+    assert s_sym_argv[dce_idx - 1] == "--tmpfs"
 
 
 # ---------------------------------------------------------------------------

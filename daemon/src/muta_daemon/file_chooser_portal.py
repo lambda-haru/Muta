@@ -27,7 +27,13 @@ from typing import Any
 from urllib.parse import quote, unquote, urlparse
 
 from .audit import AuditLogger
-from .policy import DirectoryRule, PolicyConfig, PolicyEngine, append_bwrap_directory_mounts
+from .policy import (
+    DirectoryRule,
+    PolicyConfig,
+    PolicyEngine,
+    append_bwrap_directory_mounts,
+    append_bwrap_gui_font_mounts,
+)
 
 PORTAL_BUS_NAME = "org.freedesktop.impl.portal.desktop.muta"
 PORTAL_OBJ_PATH = "/org/freedesktop/portal/desktop"
@@ -279,7 +285,7 @@ def build_restricted_picker_bwrap_argv(
         if not any(str(r.normalized_path()) == home for r in all_rules):
             all_rules.append(DirectoryRule(path=home, mode="rw"))
 
-    append_bwrap_directory_mounts(
+    _first_dir, home_covered = append_bwrap_directory_mounts(
         argv,
         all_rules,
         home_dir=Path(home),
@@ -287,6 +293,11 @@ def build_restricted_picker_bwrap_argv(
         sensitive_home_dirs=config.windows.sensitive_home_dirs,
         allow_write=write,
     )
+    append_bwrap_gui_font_mounts(argv, home_dir=Path(home), home_covered=home_covered)
+    if not home_covered:
+        dconf_dir = Path(home) / ".config" / "dconf"
+        if dconf_dir.is_dir():
+            argv.extend(["--ro-bind", str(dconf_dir), str(dconf_dir)])
 
     argv.append("--")
     argv.extend(picker_cmd)

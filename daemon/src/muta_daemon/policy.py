@@ -136,6 +136,7 @@ def append_bwrap_directory_mounts(
     home_covered = False
     home_resolved = home_dir.resolve()
 
+    mounted_roots: list[Path] = []
     for rule in sorted_rules:
         resolved = rule.normalized_path()
         target = str(resolved)
@@ -149,6 +150,7 @@ def append_bwrap_directory_mounts(
                 first_allowed_dir = target
             flag = "--bind" if (rule.mode == "rw" and allow_write) else "--ro-bind"
             args.extend([flag, target, target])
+            mounted_roots.append(resolved)
             try:
                 home_resolved.relative_to(resolved)
                 home_covered = True
@@ -161,24 +163,114 @@ def append_bwrap_directory_mounts(
             rel_clean = rel.strip().lstrip("/")
             if not rel_clean:
                 continue
-            sp = (home_resolved / rel_clean).resolve(strict=False)
+            sp_raw = home_resolved / rel_clean
+            # Never pass --tmpfs / --ro-bind for non-existent paths under a bind-mounted $HOME:
+            # 1. When $HOME is mounted RO, bwrap fails with `Can't mkdir ...: Read-only file system`.
+            # 2. When $HOME is mounted RW, bwrap creates empty junk dirs/files on the user's real $HOME.
+            if not sp_raw.exists():
+                continue
+            sp = sp_raw.resolve(strict=False)
+            if sp_raw.is_symlink():
+                # Only mask a symlink target if the target itself is inside a mounted root;
+                # otherwise the target is already unreachable inside the sandbox.
+                in_mounted = any(sp == r or r in sp.parents for r in mounted_roots)
+                if not in_mounted:
+                    continue
             sp_str = str(sp)
             if sp_str in seen_masked:
                 continue
             seen_masked.add(sp_str)
-            if sp.exists() or sp.is_symlink():
-                if sp.is_file() or sp.is_symlink():
-                    args.extend(["--ro-bind", "/dev/null", sp_str])
-                elif sp.is_dir():
-                    args.extend(["--tmpfs", sp_str, "--remount-ro", sp_str])
-            elif sp.parent.is_dir():
-                # Block creation of not-yet-existing sensitive files/dirs inside RW $HOME
-                if rel_clean in _SENSITIVE_HOME_FILES or Path(rel_clean).name in _SENSITIVE_HOME_FILES:
-                    args.extend(["--ro-bind", "/dev/null", sp_str])
-                else:
-                    args.extend(["--tmpfs", sp_str, "--remount-ro", sp_str])
+            if sp.is_file():
+                args.extend(["--ro-bind", "/dev/null", sp_str])
+            elif sp.is_dir():
+                args.extend(["--tmpfs", sp_str, "--remount-ro", sp_str])
 
     return first_allowed_dir, home_covered
+
+
+_USER_FONT_RO_DIRS: tuple[str, ...] = (
+    ".local/share/fonts",
+    ".fonts",
+    ".config/fontconfig",
+    ".cache/fontconfig",
+)
+_USER_FONT_RO_FILES: tuple[str, ...] = (
+    ".fonts.conf",
+)
+
+
+def _bwrap_args_cover_path(args: list[str], target: Path) -> bool:
+    """Return True if any `--bind` / `--ro-bind` destination in `args` equals or contains `target`."""
+    i = 0
+    n = len(args)
+    while i < n:
+        tok = args[i]
+        if tok in ("--bind", "--ro-bind", "--bind-try", "--ro-bind-try") and i + 2 < n:
+            dest = Path(args[i + 2]).resolve(strict=False)
+            if target == dest or dest in target.parents:
+                return True
+            i += 3
+            continue
+        i += 1
+    return False
+
+
+def append_bwrap_gui_font_mounts(
+    args: list[str],
+    *,
+    home_dir: Path,
+    home_covered: bool,
+) -> None:
+    """Expose system & user fonts + fontconfig config/cache RO for sandboxed GUI apps.
+
+    - System fontconfig cache (`/var/cache/fontconfig`) is mounted RO when present.
+    - When `$HOME` is NOT bind-mounted (`home_covered=False`), user font directories and
+      fontconfig config/cache (`~/.local/share/fonts`, `~/.fonts`, `~/.config/fontconfig`,
+      `~/.cache/fontconfig`, `~/.fonts.conf`) are mounted read-only so user-installed fonts
+      (e.g. Nerd Fonts, CJK monospace fonts) referenced by dconf/GTK/terminal profiles resolve
+      identically to the host instead of falling back to proportional sans-serif in VTE.
+    - When `$HOME` IS bind-mounted (`home_covered=True`):
+      * If any user font/fontconfig path resolves via symlink outside `$HOME` (e.g.
+        `~/.cache -> /mnt/data/.cache`) and its resolved target is not already mounted, bind
+        that resolved target RO so the symlink is not dangling inside the sandbox.
+      * Overlay `~/.cache/dconf` (using its resolved target path so symlinked `~/.cache`
+        works cleanly) with a private writable `--tmpfs` so `dconf` reads settings without
+        errors even when `$HOME` is mounted read-only and never writes to the host cache.
+    """
+    home_resolved = home_dir.resolve()
+    if Path("/var/cache/fontconfig").is_dir() and "/var/cache/fontconfig" not in args:
+        args.extend(["--ro-bind", "/var/cache/fontconfig", "/var/cache/fontconfig"])
+
+    if not home_covered:
+        for rel in _USER_FONT_RO_DIRS:
+            dst = home_resolved / rel
+            if dst.is_dir():
+                src = dst.resolve(strict=False)
+                if src.is_dir():
+                    args.extend(["--ro-bind", str(src), str(dst)])
+        for rel in _USER_FONT_RO_FILES:
+            dst = home_resolved / rel
+            if dst.is_file():
+                src = dst.resolve(strict=False)
+                if src.is_file():
+                    args.extend(["--ro-bind", str(src), str(dst)])
+    else:
+        for rel in _USER_FONT_RO_DIRS:
+            dst = home_resolved / rel
+            if dst.is_dir():
+                src = dst.resolve(strict=False)
+                if src.is_dir() and not _bwrap_args_cover_path(args, src):
+                    args.extend(["--ro-bind", str(src), str(src)])
+        for rel in _USER_FONT_RO_FILES:
+            dst = home_resolved / rel
+            if dst.is_file():
+                src = dst.resolve(strict=False)
+                if src.is_file() and not _bwrap_args_cover_path(args, src):
+                    args.extend(["--ro-bind", str(src), str(src)])
+        dconf_cache = home_resolved / ".cache" / "dconf"
+        if dconf_cache.is_dir():
+            dconf_cache_real = dconf_cache.resolve(strict=False)
+            args.extend(["--tmpfs", str(dconf_cache_real)])
 
 
 def is_hard_protected_app(app_id: str) -> bool:

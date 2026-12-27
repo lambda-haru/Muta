@@ -24,6 +24,7 @@
 #include <xkbcommon/xkbcommon-keysyms.h>
 #include <xkbcommon/xkbcommon.h>
 
+#include "meta/window.h"
 #include "wayland/meta-wayland-data-device.h"
 #include "wayland/meta-wayland-data-device-primary.h"
 #include "wayland/meta-wayland-keyboard.h"
@@ -58,6 +59,7 @@ struct _MetaAiWaylandSeat
 
   GArray *pressed_buttons; /* uint32_t Linux button codes */
   GArray *pressed_keys;    /* uint32_t evdev keycodes */
+  gboolean tearing_down;
 };
 
 static uint32_t
@@ -300,10 +302,48 @@ resolve_keyboard_for_client (MetaAiWaylandSeat *ai_seat,
 }
 
 static void
+reassert_seat0_focus_if_same (MetaAiWaylandSeat  *ai_seat,
+                              MetaWaylandSurface *old_surface)
+{
+  MetaWaylandSeat *seat0;
+  MetaWindow *win;
+
+  if (!ai_seat || ai_seat->tearing_down || !ai_seat->compositor ||
+      !old_surface || !old_surface->resource)
+    return;
+
+  seat0 = ai_seat->compositor->seat;
+  if (!seat0 || !seat0->keyboard)
+    return;
+
+  if (meta_wayland_keyboard_get_focus_surface (seat0->keyboard) != old_surface)
+    return;
+
+  /* Never re-focus seat0 onto an OWNER_AI window */
+  win = meta_wayland_surface_get_window (old_surface);
+  if (win && meta_window_get_ai_owner (win) == META_AI_OWNER_AI)
+    return;
+
+  /* Re-bounce seat0 keyboard & text-input focus AFTER seat1's wl_keyboard.leave
+   * and zwp_text_input_v3.leave so multi-seat toolkits (e.g. GTK4/VTE) receive a
+   * fresh focus-in + text-input enter and re-enable IME instead of staying disabled.
+   */
+  meta_wayland_keyboard_set_focus (seat0->keyboard, NULL);
+  meta_wayland_keyboard_set_focus (seat0->keyboard, old_surface);
+  if (seat0->text_input)
+    {
+      meta_wayland_text_input_set_focus (seat0->text_input, NULL);
+      meta_wayland_text_input_set_focus (seat0->text_input, old_surface);
+    }
+}
+
+static void
 ensure_keyboard_focus (MetaAiWaylandSeat  *ai_seat,
                        MetaWaylandSurface *surface)
 {
   struct wl_display *display = ai_seat->compositor->wayland_display;
+  MetaWaylandSurface *old_surface = NULL;
+  gboolean sent_leave = FALSE;
 
   if (ai_seat->keyboard_focus == surface)
     return;
@@ -314,12 +354,14 @@ ensure_keyboard_focus (MetaAiWaylandSeat  *ai_seat,
       MetaWaylandKeyboard *old_kb = resolve_keyboard_for_client (ai_seat, old_client);
       gboolean is_seat0_kb =
         (ai_seat->compositor->seat && old_kb == ai_seat->compositor->seat->keyboard);
+      old_surface = ai_seat->keyboard_focus;
       if (old_kb &&
           (!is_seat0_kb ||
            meta_wayland_keyboard_get_focus_surface (old_kb) != ai_seat->keyboard_focus))
         {
           uint32_t serial = wl_display_next_serial (display);
           meta_wayland_keyboard_ai_send_leave (old_kb, ai_seat->keyboard_focus, serial);
+          sent_leave = TRUE;
         }
 
       wl_list_remove (&ai_seat->keyboard_focus_destroy.link);
@@ -348,6 +390,9 @@ ensure_keyboard_focus (MetaAiWaylandSeat  *ai_seat,
         meta_wayland_text_input_set_focus (ai_seat->base.text_input, NULL);
       meta_wayland_data_device_set_focus (&ai_seat->base.data_device, NULL);
     }
+
+  if (old_surface && sent_leave)
+    reassert_seat0_focus_if_same (ai_seat, old_surface);
 }
 
 MetaAiWaylandSeat *
@@ -406,6 +451,7 @@ meta_ai_wayland_seat_free (MetaAiWaylandSeat *ai_seat)
   if (!ai_seat)
     return;
 
+  ai_seat->tearing_down = TRUE;
   meta_ai_wayland_seat_release_all (ai_seat);
 
   wl_list_remove (&ai_seat->pointer_focus_destroy.link);

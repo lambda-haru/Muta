@@ -1323,7 +1323,9 @@ export class MutaSidebar {
         w.owner === 'OWNER_AI'
           ? 'muta-chip-dot-ai'
           : w.owner === 'OWNER_SHARED'
-            ? 'muta-chip-dot-shared'
+            ? w.paused
+              ? 'muta-chip-dot-paused'
+              : 'muta-chip-dot-shared'
             : 'muta-chip-dot-read';
       const chip = new St.BoxLayout({ style_class: 'muta-context-chip' });
       chip.add_child(new St.Label({ text: '●', style_class: dotCls }));

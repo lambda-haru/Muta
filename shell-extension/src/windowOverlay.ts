@@ -7,8 +7,13 @@ import type { WindowInfo } from './types.js';
 interface BorderEntry {
   actor: any;
   metaWindow: any;
+  baseStyleClass: string;
   signalIds: number[];
 }
+
+// Half of the 4px CSS border width so the stroke straddles the window edge
+// (2px outside + 2px inside), absorbing ±1-2px fractional-scaling / CSD rounding drift.
+const BORDER_OUTSET_PX = 2;
 
 export class WindowOverlayManager {
   private _borders = new Map<number, BorderEntry>();
@@ -131,8 +136,54 @@ export class WindowOverlayManager {
     }
 
     const rect = win.get_frame_rect();
-    entry.actor.set_position(rect.x, rect.y);
-    entry.actor.set_size(rect.width, rect.height);
+    const scaleFactor = St.ThemeContext.get_for_stage(global.stage)?.scale_factor || 1;
+    const outset = Math.max(1, Math.round(BORDER_OUTSET_PX * scaleFactor));
+
+    let x1 = rect.x - outset;
+    let y1 = rect.y - outset;
+    let x2 = rect.x + rect.width + outset;
+    let y2 = rect.y + rect.height + outset;
+
+    // Clamp outward expansion at monitor / workarea edges so maximized or snapped
+    // windows keep the full border visible and never bleed onto adjacent monitors.
+    const monIdx = typeof win.get_monitor === 'function' ? win.get_monitor() : -1;
+    if (monIdx >= 0) {
+      const mon = global.display.get_monitor_geometry?.(monIdx);
+      const wa = Main.layoutManager?.getWorkAreaForMonitor?.(monIdx) ?? mon;
+      if (mon && wa) {
+        const waX2 = wa.x + wa.width;
+        const waY2 = wa.y + wa.height;
+        const monX2 = mon.x + mon.width;
+        const monY2 = mon.y + mon.height;
+        const rectX2 = rect.x + rect.width;
+        const rectY2 = rect.y + rect.height;
+
+        if (rect.x >= wa.x) x1 = Math.max(wa.x, x1);
+        else if (rect.x >= mon.x) x1 = Math.max(mon.x, x1);
+
+        if (rect.y >= wa.y) y1 = Math.max(wa.y, y1);
+        else if (rect.y >= mon.y) y1 = Math.max(mon.y, y1);
+
+        if (rectX2 <= waX2) x2 = Math.min(waX2, x2);
+        else if (rectX2 <= monX2) x2 = Math.min(monX2, x2);
+
+        if (rectY2 <= waY2) y2 = Math.min(waY2, y2);
+        else if (rectY2 <= monY2) y2 = Math.min(monY2, y2);
+      }
+    }
+
+    const isSquare = Boolean(
+      (win.maximized_horizontally && win.maximized_vertically) || win.is_fullscreen?.()
+    );
+    const fullStyleClass = isSquare
+      ? `${entry.baseStyleClass} muta-win-border-square`
+      : entry.baseStyleClass;
+    if (entry.actor.get_style_class_name?.() !== fullStyleClass) {
+      entry.actor.set_style_class_name(fullStyleClass);
+    }
+
+    entry.actor.set_position(x1, y1);
+    entry.actor.set_size(Math.max(1, x2 - x1), Math.max(1, y2 - y1));
     entry.actor.show();
   }
 
@@ -167,6 +218,7 @@ export class WindowOverlayManager {
         entry = {
           actor: border,
           metaWindow: win,
+          baseStyleClass: styleClass,
           signalIds: [],
         };
         const curEntry = entry;
@@ -186,7 +238,7 @@ export class WindowOverlayManager {
         this._borders.set(w.id, entry);
       }
 
-      entry.actor.set_style_class_name(styleClass);
+      entry.baseStyleClass = styleClass;
       this._syncRect(entry);
     }
 

@@ -1,4 +1,5 @@
 import GLib from 'gi://GLib';
+import Meta from 'gi://Meta';
 import Shell from 'gi://Shell';
 
 import type { CompositorDbusService } from './compositorDbus.js';
@@ -188,13 +189,20 @@ export class HandoverManager {
         if (this._sandboxByWinId.has(winId)) {
           this._sandboxByWinId.delete(winId);
           this._disconnectMetaSignals(meta);
-          if (meta.sandboxId) {
+          // Only terminate the sandbox bwrap process group when the LAST tracked toplevel
+          // window belonging to this sandboxId closes (so closing a child terminal or extra
+          // window inside a sandboxed Nautilus never kills the sibling Nautilus window).
+          const hasLiveSibling = Array.from(this._sandboxByWinId.values()).some(
+            (other) => other.sandboxId === meta.sandboxId
+          );
+          if (meta.sandboxId && !hasLiveSibling) {
             this._daemon.closeSandbox(meta.sandboxId).catch(() => {});
           }
-          // When the user/app explicitly closes the sandboxed window itself (rather than
-          // reclaiming it to User), close the hidden original window as well so it does
-          // not unexpectedly resurrect like a duplicate window.
-          this._closeOriginal(meta);
+          // When the user/app explicitly closes the primary swapped sandbox window itself
+          // (rather than reclaiming it to User), close the hidden original window as well.
+          if (meta.originalWindowId > 0) {
+            this._closeOriginal(meta);
+          }
           this._onChanged();
         }
       });
@@ -485,6 +493,14 @@ export class HandoverManager {
     onUnmatchedHostWindow?: (metaWindow: any) => void
   ): void {
     if (!metaWindow || typeof metaWindow.get_pid !== 'function') return;
+    const wtype = metaWindow.get_window_type?.();
+    // Ignore context menus, dropdowns, tooltips, and override-redirect popups completely:
+    // registering a short-lived menu popup in _sandboxByWinId would fire closeSandbox()
+    // when the menu dismisses (e.g. clicking "Open in Terminal" in sandboxed Nautilus!).
+    const isNormal = wtype === Meta.WindowType.NORMAL;
+    const isDialog = wtype === Meta.WindowType.DIALOG || wtype === Meta.WindowType.MODAL_DIALOG;
+    if (!isNormal && !isDialog) return;
+
     const pid = Number(metaWindow.get_pid());
     const winId = Number(metaWindow.get_id?.() ?? 0);
     if (!pid || !winId) return;
@@ -577,12 +593,23 @@ export class HandoverManager {
           }
 
           // Window launched directly in a Muta sandbox (e.g. Boost desktop_launch_app for
-          // Nautilus/Ptyxis, or child window opened from an active sandboxed Nautilus)
+          // Nautilus/Ptyxis, or child window/dialog opened from an active sandboxed Nautilus)
           const inheritMode = policy?.windows?.inherit_ai_spawned_windows ?? 'sandboxed_only';
           const isBoostLaunch = this._compositor.isBoostActive() && sb.target_owner === 'OWNER_SHARED';
           if (isBoostLaunch || inheritMode === 'sandboxed_only' || inheritMode === 'all_ai_spawned') {
-            const owner: AiOwner =
+            let owner: AiOwner =
               sb.target_owner === 'OWNER_SHARED' ? 'OWNER_SHARED' : 'OWNER_AI';
+            // Prefer a live sibling window's current owner (e.g. user toggled AI <-> Shared
+            // after launch) so child dialogs match the parent window's live border/ownership.
+            for (const [sibId, sibMeta] of this._sandboxByWinId.entries()) {
+              if (sibMeta.sandboxId === sb.sandbox_id) {
+                const sibWin = this._compositor.getManagedWindows().find((w) => w.id === sibId);
+                if (sibWin && (sibWin.owner === 'OWNER_AI' || sibWin.owner === 'OWNER_SHARED')) {
+                  owner = sibWin.owner;
+                  break;
+                }
+              }
+            }
             this._compositor.setWindowOwner(winId, owner);
             if (
               owner === 'OWNER_SHARED' &&
@@ -591,24 +618,28 @@ export class HandoverManager {
             ) {
               this._compositor.pauseSharedWindow(winId);
             }
-            const directMeta: SandboxWindowMeta = {
-              sandboxId: sb.sandbox_id,
-              kind: sb.kind,
-              targetDir: sb.target_dir,
-              dirMode: sb.dir_mode,
-              targetOwner: owner,
-              originalWindowId: 0,
-              originalMetaWindow: null,
-              sandboxMetaWindow: metaWindow,
-              createdByBoost: isBoostLaunch,
-              lastX: 0,
-              lastY: 0,
-              positionSignalId: 0,
-              unmanagedSignalId: 0,
-              origUnmanagedSignalId: 0,
-            };
-            this._attachMetaSignals(winId, metaWindow, directMeta);
-            this._sandboxByWinId.set(winId, directMeta);
+            // Only register NORMAL toplevel windows in _sandboxByWinId so closing a transient
+            // dialog inside a sandboxed app never terminates the parent sandbox.
+            if (isNormal) {
+              const directMeta: SandboxWindowMeta = {
+                sandboxId: sb.sandbox_id,
+                kind: sb.kind,
+                targetDir: sb.target_dir,
+                dirMode: sb.dir_mode,
+                targetOwner: owner,
+                originalWindowId: 0,
+                originalMetaWindow: null,
+                sandboxMetaWindow: metaWindow,
+                createdByBoost: isBoostLaunch,
+                lastX: 0,
+                lastY: 0,
+                positionSignalId: 0,
+                unmanagedSignalId: 0,
+                origUnmanagedSignalId: 0,
+              };
+              this._attachMetaSignals(winId, metaWindow, directMeta);
+              this._sandboxByWinId.set(winId, directMeta);
+            }
             this._onChanged();
           }
           return;

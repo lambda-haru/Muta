@@ -353,12 +353,38 @@ class BwrapPtySession:
             os.close(slave_fd)
 
         self._master_fd = master_fd
-        # Disable bracketed paste & set clean prompt
-        os.write(
-            self._master_fd,
-            b"bind 'set enable-bracketed-paste off' 2>/dev/null || true\n",
-        )
+        # Wait briefly and verify bwrap/shell actually stayed alive; if it failed immediately,
+        # drain its exact stderr output from the PTY instead of caching a dead session.
         time.sleep(0.08)
+        if self._proc.poll() is not None:
+            rc = self._proc.returncode
+            err_chunks: list[bytes] = []
+            try:
+                while True:
+                    rlist, _, _ = select.select([self._master_fd], [], [], 0.05)
+                    if not rlist:
+                        break
+                    chunk = os.read(self._master_fd, 4096)
+                    if not chunk:
+                        break
+                    err_chunks.append(chunk)
+            except OSError:
+                pass
+            detail = _clean_pty_text(b"".join(err_chunks).decode("utf-8", errors="replace")).strip()
+            msg = f"Console session '{self.session_id}' failed to start (exit={rc})"
+            if detail:
+                msg = f"{msg}: {detail[:300]}"
+            raise MutaError(ERR_BACKEND_UNAVAILABLE, msg)
+
+        # Disable bracketed paste & set clean prompt
+        try:
+            os.write(
+                self._master_fd,
+                b"bind 'set enable-bracketed-paste off' 2>/dev/null || true\n",
+            )
+        except OSError:
+            pass
+        time.sleep(0.04)
 
     def _start_reader_thread(self) -> None:
         t = threading.Thread(
@@ -963,14 +989,18 @@ class ConsoleManager:
             for sid, sess in list(self._sessions.items()):
                 prev_cwd = sess.cwd
                 sess.close()
-                self._sessions[sid] = BwrapPtySession(
-                    sid,
-                    self.policy.config,
-                    initial_cwd=prev_cwd,
-                    use_bwrap=eff_bwrap,
-                    extra_dirs=extra,
-                    allow_network=eff_net,
-                )
+                try:
+                    self._sessions[sid] = BwrapPtySession(
+                        sid,
+                        self.policy.config,
+                        initial_cwd=prev_cwd,
+                        use_bwrap=eff_bwrap,
+                        extra_dirs=extra,
+                        allow_network=eff_net,
+                    )
+                except Exception as exc:
+                    self._sessions.pop(sid, None)
+                    print(f"muta-daemon: console session '{sid}' reconfigure failed: {exc}", file=sys.stderr)
 
     def _on_policy_changed(self, _cfg: PolicyConfig) -> None:
         if _cfg.console.network == "deny":
@@ -992,14 +1022,18 @@ class ConsoleManager:
                 ):
                     prev_cwd = sess.cwd
                     sess.close()
-                    self._sessions[sid] = BwrapPtySession(
-                        sid,
-                        self.policy.config,
-                        initial_cwd=prev_cwd,
-                        use_bwrap=eff_bwrap,
-                        extra_dirs=list(extra_tuple),
-                        allow_network=eff_net,
-                    )
+                    try:
+                        self._sessions[sid] = BwrapPtySession(
+                            sid,
+                            self.policy.config,
+                            initial_cwd=prev_cwd,
+                            use_bwrap=eff_bwrap,
+                            extra_dirs=list(extra_tuple),
+                            allow_network=eff_net,
+                        )
+                    except Exception as exc:
+                        self._sessions.pop(sid, None)
+                        print(f"muta-daemon: console session '{sid}' mount refresh failed: {exc}", file=sys.stderr)
 
     def get_or_create(self, session_id: str = "default") -> BwrapPtySession:
         sid = _validate_session_id(session_id)

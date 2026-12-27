@@ -45,6 +45,7 @@ from .policy import (
     PolicyEngine,
     SandboxDirMode,
     append_bwrap_directory_mounts,
+    append_bwrap_gui_font_mounts,
     mask_privilege_escalation_binaries,
 )
 
@@ -1190,6 +1191,10 @@ def build_sandbox_gui_bwrap_argv(
         allow_write=True,
     )
 
+    # Expose user fonts & fontconfig config/cache read-only (and private writable dconf cache when
+    # $HOME is bind-mounted RO) so user-installed Nerd Fonts / CJK monospace fonts render properly.
+    append_bwrap_gui_font_mounts(args, home_dir=home_dir, home_covered=home_covered)
+
     # When $HOME is not mounted, expose ~/.config/dconf and ONLY the selected terminal's own
     # non-secret config path read-only so user themes/fonts/keybindings carry over safely.
     if not home_covered:
@@ -1198,9 +1203,10 @@ def build_sandbox_gui_bwrap_argv(
             args.extend(["--ro-bind", str(dconf_dir), str(dconf_dir)])
         if term_profile is not None:
             for rel_cfg in term_profile.ro_config_paths:
-                cfg_p = (home_dir / rel_cfg).resolve(strict=False)
-                if cfg_p.exists():
-                    args.extend(["--ro-bind", str(cfg_p), str(cfg_p)])
+                cfg_dst = home_dir / rel_cfg
+                cfg_src = cfg_dst.resolve(strict=False)
+                if cfg_src.exists():
+                    args.extend(["--ro-bind", str(cfg_src), str(cfg_dst)])
 
     # Clean environment (no devkit LD_PRELOAD, no host D-Bus, no X11 DISPLAY, no host API secrets)
     for unset_var in (

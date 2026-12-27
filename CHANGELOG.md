@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.2] - 2026-12-27
+
+### Fixed
+- **Sandboxed Console & `$HOME` Masking (`daemon/src/muta_daemon/policy.py`, `daemon/src/muta_daemon/console.py`)**:
+  - Skipped mounting non-existent `sensitive_home_dirs` paths (e.g. `~/.aws`) inside `append_bwrap_directory_mounts()`, fixing immediate `bwrap` crashes (`Can't mkdir ...: Read-only file system`) when `$HOME` is mounted `ro` and preventing empty directory creation on host `$HOME` when mounted `rw`.
+  - Added startup liveness verification and `bwrap` stderr surfacing in `BwrapPtySession._start_process()` so failed sessions are never cached with opaque `Session default exited` errors, and guarded per-session rebuilds in `_reconfigure_sessions()` / `refresh_sandbox_mounts()`.
+- **Sandboxed GUI User Fonts & Symlinked Cache Support (`daemon/src/muta_daemon/policy.py`, `daemon/src/muta_daemon/sandbox_app.py`, `daemon/src/muta_daemon/file_chooser_portal.py`)**:
+  - Added `append_bwrap_gui_font_mounts()` exposing `~/.local/share/fonts`, `~/.fonts`, `~/.config/fontconfig`, `~/.cache/fontconfig`, and `~/.fonts.conf` read-only for sandboxed terminals, Nautilus, and restricted file chooser dialogs so user-installed monospace/Nerd Fonts render identically to the host instead of falling back to proportional CJK fonts in VTE.
+  - Resolved symlinked `~/.cache` targets (e.g. `~/.cache -> /mnt/data/.cache`) when `$HOME` is mounted `ro` and overlaid `~/.cache/dconf` with a private writable `--tmpfs` to eliminate `dconf` read-only errors.
+- **Layer 1 Shared Terminal IME Recovery (`patches/mutter/overlay/src/ai/meta-ai-wayland-seat.c`)**:
+  - Re-asserted `seat0` keyboard and `zwp_text_input_v3` focus after `seat1` sends `wl_keyboard.leave` / `zwp_text_input_v3.leave` on a surface currently focused by `seat0` (and not `OWNER_AI`), preventing GTK4/VTE from disabling IBus/IME when temporarily reclaiming a `Shared` terminal after AI key injection.
+- **Layer 2 Sandboxed Popups, Window Borders & Chat Context Chips (`shell-extension/src/handover.ts`, `shell-extension/src/windowOverlay.ts`, `shell-extension/src/sidebar.ts`, `shell-extension/stylesheet.css`)**:
+  - Filtered non-`NORMAL`/`DIALOG` popup windows out of `HandoverManager.handleWindowMapped()`, kept dialogs out of `_sandboxByWinId`, and added sibling refcounting before calling `closeSandbox()` so dismissing right-click menus in sandboxed Nautilus/terminals no longer kills the parent sandbox; child dialogs now inherit the live sibling window's current owner.
+  - Widened window ownership borders to `4px` outset by `2px × scale_factor` (straddling the window edge with `14px` floating / `0px` maximized radius and monitor/workarea clamping) to absorb ±1–2px fractional-scaling rounding drift without bleeding across monitors.
+  - Unified readable (`#22c55e` green) and paused (`#f87171` red) dot colors in Chat context chips with window borders and Windows tab cards.
+
 ## [0.3.1] - 2026-12-27
 
 ### Added
