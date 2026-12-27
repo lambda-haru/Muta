@@ -31,6 +31,9 @@ type PendingHandoverPrompt =
       targetOwner: AiOwner;
       detectedPath: string;
       confident: boolean;
+      sandboxAppLabel?: string;
+      sandboxSupportedNative?: boolean;
+      sandboxFallbackReason?: string;
       errorMsg?: string;
     }
   | {
@@ -2412,6 +2415,20 @@ export class MutaSidebar {
         note.clutter_text.ellipsize = 0;
         card.add_child(note);
       }
+      if (prompt.sandboxSupportedNative === false && prompt.sandboxAppLabel) {
+        const fbNote = new St.Label({
+          text: this._t('ho.fallback_terminal', {
+            app: prompt.window.appId || prompt.window.title || 'Terminal',
+            fallback: prompt.sandboxAppLabel,
+          }),
+          style_class: 'muta-handover-warn',
+          x_expand: true,
+        });
+        fbNote.clutter_text.line_wrap = true;
+        fbNote.clutter_text.line_wrap_mode = 2;
+        fbNote.clutter_text.ellipsize = 0;
+        card.add_child(fbNote);
+      }
     }
 
     if (prompt.errorMsg) {
@@ -2638,6 +2655,9 @@ export class MutaSidebar {
           targetOwner,
           detectedPath: info.path || '',
           confident: Boolean(info.confident && info.path),
+          sandboxAppLabel: info.sandbox_app_label,
+          sandboxSupportedNative: info.sandbox_supported_native,
+          sandboxFallbackReason: info.sandbox_fallback_reason,
         };
         this._renderApprovals();
         this.showOverlay();

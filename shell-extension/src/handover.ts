@@ -42,6 +42,8 @@ interface PendingSwap {
 const NAUTILUS_PATTERNS = ['*nautilus*', 'org.gnome.nautilus*'];
 const TERMINAL_PATTERNS = [
   '*ptyxis*',
+  'org.gnome.console*',
+  '*kgx*',
   'org.gnome.terminal*',
   '*ghostty*',
   '*wezterm*',
@@ -72,9 +74,16 @@ export function classifyHighPrivilege(
     '*nautilus*',
     'org.gnome.Ptyxis*',
     '*ptyxis*',
+    'org.gnome.Console*',
+    '*kgx*',
     'org.gnome.Terminal*',
+    'com.mitchellh.ghostty*',
+    'org.wezfurlong.wezterm*',
     '*alacritty*',
     '*kitty*',
+    '*foot*',
+    '*konsole*',
+    'xterm*',
   ];
   const matched = patterns.some((p) => matchesGlob(low, p));
   if (!matched) return { isHighPrivilege: false, kind: '' };
@@ -293,7 +302,8 @@ export class HandoverManager {
         targetDir,
         dirMode,
         targetOwner,
-        origWin.id
+        origWin.id,
+        origWin.appId || ''
       );
     } catch (err) {
       try {

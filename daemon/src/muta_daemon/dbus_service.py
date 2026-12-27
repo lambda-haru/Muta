@@ -161,6 +161,7 @@ DAEMON_INTROSPECTION_XML = f"""
       <arg type='s' name='target_owner' direction='in'/>
       <arg type='t' name='original_window_id' direction='in'/>
       <arg type='s' name='wayland_display' direction='in'/>
+      <arg type='s' name='source_app_id' direction='in'/>
       <arg type='s' name='instance_json' direction='out'/>
     </method>
     <method name='CheckSandboxBusy'>
@@ -786,6 +787,7 @@ class MutaDaemonService:
                 target_owner="OWNER_SHARED",
                 original_window_id=0,
                 wayland_display=wl,
+                source_app_id=resolved_app or exe_name,
                 include_policy_dirs=True,
                 include_home_rw=inc_home,
             )
@@ -1742,6 +1744,7 @@ class MutaDaemonService:
                 int(args[4]),
                 str(args[5]),
             )
+            source_app_id = str(args[6]) if len(args) > 6 else ""
             mode_val = "ro" if dir_mode == "ro" else "rw"
             inc_policy = self._boost_active and self.policy.config.boost.sandbox_mode != "unrestricted"
             inc_home = self._boost_active and self.policy.config.boost.sandbox_mode == "home_plus_policy"
@@ -1752,6 +1755,7 @@ class MutaDaemonService:
                 target_owner=target_owner,
                 original_window_id=orig_wid,
                 wayland_display=wl_disp,
+                source_app_id=source_app_id,
                 include_policy_dirs=inc_policy,
                 include_home_rw=inc_home,
             )

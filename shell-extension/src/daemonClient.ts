@@ -310,7 +310,17 @@ export class DaemonClient {
     pid: number,
     appId: string,
     title: string
-  ): Promise<{ path: string; confident: boolean; source: string; is_high_privilege: boolean; kind: string }> {
+  ): Promise<{
+    path: string;
+    confident: boolean;
+    source: string;
+    is_high_privilege: boolean;
+    kind: string;
+    sandbox_app?: string;
+    sandbox_app_label?: string;
+    sandbox_supported_native?: boolean;
+    sandbox_fallback_reason?: string;
+  }> {
     const [raw] = await this._callAsync(
       'DetectWindowDirectory',
       new GLib.Variant('(tiss)', [windowId, pid, appId, title]),
@@ -324,7 +334,8 @@ export class DaemonClient {
     targetDir: string,
     dirMode: 'rw' | 'ro',
     targetOwner: string,
-    originalWindowId: number
+    originalWindowId: number,
+    sourceAppId = ''
   ): Promise<{
     sandbox_id: string;
     kind: string;
@@ -334,11 +345,22 @@ export class DaemonClient {
     original_window_id: number;
     bwrap_pid: number;
     alive: boolean;
+    sandbox_app?: string;
+    sandbox_supported_native?: boolean;
+    sandbox_fallback_reason?: string;
   }> {
     const waylandDisplay = GLib.getenv('WAYLAND_DISPLAY') || '';
     const [raw] = await this._callAsync(
       'LaunchSandboxedApp',
-      new GLib.Variant('(ssssts)', [kind, targetDir, dirMode, targetOwner, originalWindowId, waylandDisplay]),
+      new GLib.Variant('(sssstss)', [
+        kind,
+        targetDir,
+        dirMode,
+        targetOwner,
+        originalWindowId,
+        waylandDisplay,
+        sourceAppId,
+      ]),
       10000
     );
     return JSON.parse(raw);

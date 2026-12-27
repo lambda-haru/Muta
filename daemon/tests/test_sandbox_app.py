@@ -404,3 +404,138 @@ def test_sandbox_gui_bwrap_ime_proxy_and_clean_env(tmp_path: Path) -> None:
     assert argv[idx_qt + 1] == "ibus"
     assert "DISPLAY" in argv and argv[argv.index("DISPLAY") - 1] == "--unsetenv"
     assert "XMODIFIERS" in argv and argv[argv.index("XMODIFIERS") - 1] == "--unsetenv"
+
+
+def test_per_terminal_sandbox_profiles_and_ro_config_mounts(monkeypatch, tmp_path: Path) -> None:
+    import shutil
+
+    from muta_daemon.errors import ERR_INVALID_ARGUMENT, MutaError
+    from muta_daemon.sandbox_app import resolve_terminal_sandbox_target
+
+    fake_home = tmp_path / "home"
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (fake_home / ".config" / "alacritty").mkdir(parents=True)
+    (fake_home / ".config" / "kitty").mkdir(parents=True)
+    (fake_home / ".config" / "ghostty").mkdir(parents=True)
+    (fake_home / ".config" / "wezterm").mkdir(parents=True)
+    (fake_home / ".config" / "foot").mkdir(parents=True)
+    (fake_home / ".local" / "share" / "konsole").mkdir(parents=True)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+
+    orig_which = shutil.which
+    all_terms = {
+        "ptyxis": "/usr/bin/ptyxis",
+        "kgx": "/usr/bin/kgx",
+        "alacritty": "/usr/bin/alacritty",
+        "kitty": "/usr/bin/kitty",
+        "foot": "/usr/bin/foot",
+        "ghostty": "/usr/bin/ghostty",
+        "wezterm": "/usr/bin/wezterm",
+        "konsole": "/usr/bin/konsole",
+        "xterm": "/usr/bin/xterm",
+        "gnome-terminal": "/usr/bin/gnome-terminal",
+    }
+    monkeypatch.setattr(shutil, "which", lambda n: all_terms.get(n) or orig_which(n))
+
+    cases = [
+        ("org.gnome.Console", "/usr/bin/kgx", ["--working-directory", str(proj.resolve())], None),
+        ("Alacritty", "/usr/bin/alacritty", ["--working-directory", str(proj.resolve())], fake_home / ".config" / "alacritty"),
+        ("kitty", "/usr/bin/kitty", ["--single-instance=no", "--directory", str(proj.resolve())], fake_home / ".config" / "kitty"),
+        ("foot", "/usr/bin/foot", ["--working-directory", str(proj.resolve())], fake_home / ".config" / "foot"),
+        ("com.mitchellh.ghostty", "/usr/bin/ghostty", ["--gtk-single-instance=false", f"--working-directory={proj.resolve()}"], fake_home / ".config" / "ghostty"),
+        ("org.wezfurlong.wezterm", "/usr/bin/wezterm", ["start", "--always-new-process", "--cwd", str(proj.resolve())], fake_home / ".config" / "wezterm"),
+        ("org.kde.konsole", "/usr/bin/konsole", ["--separate", "--workdir", str(proj.resolve())], fake_home / ".local" / "share" / "konsole"),
+    ]
+    cfg = PolicyConfig.for_profile("balanced")
+    for app_id, expected_bin, expected_flags, expected_ro_cfg in cases:
+        prof, exe, native, reason = resolve_terminal_sandbox_target(app_id)
+        assert prof is not None and exe == expected_bin
+        assert native is True and reason == ""
+        argv = build_sandbox_gui_bwrap_argv(
+            kind="terminal",
+            target_dir=str(proj),
+            dir_mode="rw",
+            policy=cfg,
+            wayland_display="wayland-0",
+            sandbox_id="sbx_term",
+            source_app_id=app_id,
+        )
+        assert "QT_QPA_PLATFORM" in argv
+        sep = argv.index("--")
+        inner = argv[sep + 1 :]
+        assert expected_bin in inner
+        for fl in expected_flags:
+            assert fl in inner
+        if expected_ro_cfg is not None:
+            bwrap_opts = argv[:sep]
+            idx = bwrap_opts.index(str(expected_ro_cfg.resolve()))
+            assert bwrap_opts[idx - 1] == "--ro-bind"
+            # Unrelated terminal config must NOT be mounted
+            if expected_ro_cfg.name != "kitty":
+                assert str((fake_home / ".config" / "kitty").resolve()) not in bwrap_opts
+
+    # Unsupported terminals (xterm, gnome-terminal) explicitly fall back to Ptyxis
+    prof_x, exe_x, native_x, reason_x = resolve_terminal_sandbox_target("xterm")
+    assert prof_x is not None and prof_x.id == "ptyxis" and exe_x == "/usr/bin/ptyxis"
+    assert native_x is False and reason_x == "x11_only"
+
+    prof_gt, exe_gt, native_gt, reason_gt = resolve_terminal_sandbox_target("org.gnome.Terminal")
+    assert prof_gt is not None and prof_gt.id == "ptyxis" and exe_gt == "/usr/bin/ptyxis"
+    assert native_gt is False and reason_gt == "dbus_server_coupled"
+
+    # kind="other" without explicit app_cmd must raise ERR_INVALID_ARGUMENT (not silently launch terminal)
+    import pytest
+
+    with pytest.raises(MutaError) as exc_info:
+        build_sandbox_gui_bwrap_argv(
+            kind="other",
+            target_dir=str(proj),
+            dir_mode="rw",
+            policy=cfg,
+            wayland_display="wayland-0",
+            sandbox_id="sbx_other",
+        )
+    assert exc_info.value.code == ERR_INVALID_ARGUMENT
+
+
+def test_terminal_multi_shell_cwd_disambiguation(monkeypatch, tmp_path: Path) -> None:
+    from muta_daemon import sandbox_app
+    from muta_daemon.sandbox_app import detect_window_directory
+
+    dir_a = tmp_path / "tab_a"
+    dir_b = tmp_path / "tab_b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+
+    # Simulate single-instance terminal PID 1000 owning two shells in different directories
+    monkeypatch.setattr(
+        sandbox_app,
+        "_read_proc_ppid_map",
+        lambda: {1000: (1, "kitty"), 1001: (1000, "bash"), 1002: (1000, "zsh")},
+    )
+    cwd_map = {1001: str(dir_a.resolve()), 1002: str(dir_b.resolve())}
+    monkeypatch.setattr(sandbox_app, "_read_proc_cwd", lambda pid: cwd_map.get(pid))
+
+    # Title matching tab_a disambiguates confidently
+    det_match = detect_window_directory(
+        window_id=1,
+        pid=1000,
+        app_id="kitty",
+        title=f"user@host:{dir_a}",
+        kind="terminal",
+    )
+    assert det_match["confident"] is True
+    assert det_match["path"] == str(dir_a.resolve())
+    assert det_match["source"] == "proc_shell_cwd_title_match"
+
+    # Generic title without path marks detection ambiguous (confident=False) so user confirms path
+    det_ambig = detect_window_directory(
+        window_id=2,
+        pid=1000,
+        app_id="kitty",
+        title="kitty",
+        kind="terminal",
+    )
+    assert det_ambig["confident"] is False
+    assert det_ambig["source"] == "proc_shell_cwd_ambiguous"

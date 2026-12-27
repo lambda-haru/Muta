@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-27
+
+### Added
+- **Per-Terminal Wayland Sandbox Profiles & Honest Fallback (`daemon/src/muta_daemon/sandbox_app.py`, `shell-extension/src/`)**:
+  - Passed `source_app_id` through `LaunchSandboxedApp` so native Wayland standalone terminals (`ptyxis`, `kgx`, `alacritty`, `kitty`, `foot`, `ghostty`, `wezterm`, `konsole`) launch their own binary inside `bwrap` with standalone/working-directory flags, `/sys/class/drm` + `QT_QPA_PLATFORM=wayland`, and read-only mounts of only that terminal's own config directory.
+  - Explicitly classified X11-only (`xterm`) and server-coupled (`gnome-terminal`) terminals as unsupported for direct `bwrap` isolation, falling back cleanly to the first installed supported Wayland terminal (preferring Ptyxis) with an inline notice in the handover card.
+  - Added multi-tab / single-instance terminal CWD disambiguation via window title matching in `detect_window_directory()`.
+  - Documented the exact Sandboxed GUI Handover support scope in `README.md`, `README.ja.md`, and `muta-settings`.
+
 ## [0.3.0] - 2026-12-27
 
 ### Added

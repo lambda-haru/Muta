@@ -146,8 +146,8 @@ _STRINGS: dict[str, dict[ResolvedLang, str]] = {
     # Handover & Sandbox
     "ho.group.modes": {"ja": "高権限アプリの譲渡動作", "en": "High-Privilege Handover"},
     "ho.group.modes.desc": {
-        "ja": "ファイルマネージャや端末を AI へ渡す際の隔離ポリシー",
-        "en": "Isolation behavior when handing Nautilus or terminals to AI",
+        "ja": "ファイルマネージャ（Nautilus）や対応 Wayland 端末（Ptyxis / kgx / Alacritty / Kitty / Foot / Ghostty / WezTerm / Konsole）を隔離起動します。非対応端末（xterm / GNOME Terminal 等）は代替端末で隔離起動、その他高権限アプリは警告付き直接譲渡となります。",
+        "en": "Isolates Nautilus and supported Wayland terminals (Ptyxis, kgx, Alacritty, Kitty, Foot, Ghostty, WezTerm, Konsole). Unsupported terminals (e.g. xterm, GNOME Terminal) fall back to a supported Wayland terminal; other high-privilege apps warn before direct handover.",
     },
     "ho.nautilus.title": {"ja": "Nautilus の譲渡モード", "en": "Nautilus Handover Mode"},
     "ho.terminal.title": {"ja": "端末（Terminal）の譲渡モード", "en": "Terminal Handover Mode"},

@@ -124,6 +124,10 @@ const STRINGS: Record<string, Record<ResolvedLang, string>> = {
     ja: '現在のディレクトリを自動特定できませんでした。パスを確認・入力してください。',
     en: 'Could not auto-detect the current directory. Please verify or enter the path.',
   },
+  'ho.fallback_terminal': {
+    ja: 'ℹ {app} は Wayland 隔離起動に直接非対応のため、隔離時は代わりに {fallback} で起動します。',
+    en: 'ℹ {app} cannot run directly in the Wayland sandbox; sandbox mode will open in {fallback} instead.',
+  },
   'ho.path.empty_err': {
     ja: '隔離起動するディレクトリパスを入力してください。',
     en: 'Please enter a directory path for sandbox launch.',

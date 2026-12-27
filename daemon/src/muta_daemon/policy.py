@@ -194,11 +194,15 @@ def _default_high_privilege_apps() -> list[str]:
         "*nautilus*",
         "org.gnome.Ptyxis*",
         "*ptyxis*",
+        "org.gnome.Console*",
+        "*kgx*",
         "org.gnome.Terminal*",
         "com.mitchellh.ghostty*",
         "org.wezfurlong.wezterm*",
         "*alacritty*",
         "*kitty*",
+        "*foot*",
+        "*konsole*",
         "xterm*",
     ]
 

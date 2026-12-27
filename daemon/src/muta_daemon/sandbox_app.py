@@ -53,6 +53,8 @@ _SHELL_NAMES = {"bash", "zsh", "fish", "sh", "dash", "nu", "tcsh", "csh", "ksh",
 _NAUTILUS_PATTERNS = ("*nautilus*", "org.gnome.nautilus*")
 _TERMINAL_PATTERNS = (
     "*ptyxis*",
+    "org.gnome.console*",
+    "*kgx*",
     "org.gnome.terminal*",
     "*ghostty*",
     "*wezterm*",
@@ -62,6 +64,165 @@ _TERMINAL_PATTERNS = (
     "*konsole*",
     "*foot*",
 )
+
+
+@dataclass(frozen=True)
+class TerminalSandboxProfile:
+    """Native Wayland terminal profile supported inside Muta's bwrap GUI sandbox."""
+
+    id: str
+    display_name: str
+    binary: str
+    patterns: tuple[str, ...]
+    ro_config_paths: tuple[str, ...] = ()
+    needs_dbus_session: bool = True
+
+    def build_inner_cmd(self, exe: str, target_dir: str, title_tag: str) -> list[str]:
+        if self.id == "ptyxis":
+            cmd = [exe, "--standalone", "--new-window", "-d", target_dir, "-T", title_tag]
+        elif self.id == "kgx":
+            cmd = [exe, "--working-directory", target_dir, "--title", title_tag]
+        elif self.id == "alacritty":
+            cmd = [exe, "--working-directory", target_dir, "--title", title_tag]
+        elif self.id == "kitty":
+            cmd = [exe, "--single-instance=no", "--directory", target_dir, "--title", title_tag]
+        elif self.id == "foot":
+            cmd = [exe, "--working-directory", target_dir, "--title", title_tag]
+        elif self.id == "ghostty":
+            cmd = [
+                exe,
+                "--gtk-single-instance=false",
+                f"--working-directory={target_dir}",
+                f"--title={title_tag}",
+            ]
+        elif self.id == "wezterm":
+            cmd = [exe, "start", "--always-new-process", "--cwd", target_dir]
+        elif self.id == "konsole":
+            cmd = [exe, "--separate", "--workdir", target_dir]
+        else:
+            cmd = [exe]
+        if self.needs_dbus_session:
+            return ["dbus-run-session", "--", *cmd]
+        return cmd
+
+
+# Preference order for native Wayland standalone terminals supported inside bwrap.
+# Real-desktop verified: ptyxis (+ nautilus). Profile-configured standalone Wayland support:
+# kgx, alacritty, kitty, foot, ghostty, wezterm, konsole.
+TERMINAL_SANDBOX_PROFILES: tuple[TerminalSandboxProfile, ...] = (
+    TerminalSandboxProfile(
+        id="ptyxis",
+        display_name="Ptyxis",
+        binary="ptyxis",
+        patterns=("org.gnome.ptyxis*", "*ptyxis*"),
+        ro_config_paths=(),
+        needs_dbus_session=True,
+    ),
+    TerminalSandboxProfile(
+        id="kgx",
+        display_name="GNOME Console (kgx)",
+        binary="kgx",
+        patterns=("org.gnome.console*", "*kgx*"),
+        ro_config_paths=(),
+        needs_dbus_session=True,
+    ),
+    TerminalSandboxProfile(
+        id="alacritty",
+        display_name="Alacritty",
+        binary="alacritty",
+        patterns=("*alacritty*",),
+        ro_config_paths=(".config/alacritty",),
+        needs_dbus_session=True,
+    ),
+    TerminalSandboxProfile(
+        id="kitty",
+        display_name="Kitty",
+        binary="kitty",
+        patterns=("*kitty*",),
+        ro_config_paths=(".config/kitty",),
+        needs_dbus_session=True,
+    ),
+    TerminalSandboxProfile(
+        id="foot",
+        display_name="Foot",
+        binary="foot",
+        patterns=("*foot*",),
+        ro_config_paths=(".config/foot",),
+        needs_dbus_session=True,
+    ),
+    TerminalSandboxProfile(
+        id="ghostty",
+        display_name="Ghostty",
+        binary="ghostty",
+        patterns=("com.mitchellh.ghostty*", "*ghostty*"),
+        ro_config_paths=(".config/ghostty",),
+        needs_dbus_session=True,
+    ),
+    TerminalSandboxProfile(
+        id="wezterm",
+        display_name="WezTerm",
+        binary="wezterm",
+        patterns=("org.wezfurlong.wezterm*", "*wezterm*"),
+        ro_config_paths=(".config/wezterm", ".wezterm.lua"),
+        needs_dbus_session=True,
+    ),
+    TerminalSandboxProfile(
+        id="konsole",
+        display_name="Konsole",
+        binary="konsole",
+        patterns=("org.kde.konsole*", "*konsole*"),
+        ro_config_paths=(".config/konsolerc", ".local/share/konsole"),
+        needs_dbus_session=True,
+    ),
+)
+
+# Terminals that CANNOT run cleanly inside Muta's Wayland-only bwrap sandbox and must
+# explicitly fall back to a supported Wayland terminal (or direct handover with warning).
+_UNSUPPORTED_SANDBOX_TERMINALS: tuple[tuple[tuple[str, ...], str], ...] = (
+    (("xterm*",), "x11_only"),
+    (("org.gnome.terminal*", "*gnome-terminal*"), "dbus_server_coupled"),
+)
+
+
+def resolve_terminal_sandbox_target(
+    source_app_id: str = "",
+) -> tuple[TerminalSandboxProfile | None, str | None, bool, str]:
+    """Resolve `(profile, binary_path, native_match, fallback_reason)` for terminal sandboxing.
+
+    - If `source_app_id` matches a supported native Wayland terminal AND its binary is installed,
+      returns that exact terminal (`native_match=True`).
+    - If `source_app_id` is explicitly unsupported (e.g. X11-only `xterm`, server-coupled
+      `gnome-terminal`) or its binary is missing, falls back to the first installed supported
+      Wayland terminal (preferring Ptyxis) with `native_match=False` and an explicit reason.
+    """
+    low = (source_app_id or "").strip().lower()
+    fallback_reason = ""
+
+    if low:
+        for pats, reason in _UNSUPPORTED_SANDBOX_TERMINALS:
+            if any(fnmatch.fnmatch(low, p) for p in pats):
+                fallback_reason = reason
+                break
+
+        if not fallback_reason:
+            for prof in TERMINAL_SANDBOX_PROFILES:
+                if any(fnmatch.fnmatch(low, p) for p in prof.patterns):
+                    exe = shutil.which(prof.binary)
+                    if exe:
+                        return prof, exe, True, ""
+                    fallback_reason = "binary_not_found"
+                    break
+
+    for prof in TERMINAL_SANDBOX_PROFILES:
+        exe = shutil.which(prof.binary)
+        if exe:
+            native = not low and not fallback_reason
+            reason = fallback_reason if not native else ""
+            if not native and not reason:
+                reason = "unsupported_terminal"
+            return prof, exe, native, reason
+
+    return None, None, False, fallback_reason or "no_supported_terminal"
 
 
 def classify_high_privilege_app(app_id: str, policy: PolicyConfig) -> tuple[bool, str]:
@@ -814,16 +975,29 @@ def detect_window_directory(
 ) -> dict[str, Any]:
     """Best-effort current directory detection for Terminal or Nautilus."""
     if kind == "terminal":
+        from_title = _extract_path_from_title(title)
         # 1. Inspect descendant shells in /proc/<pid>
         if pid > 0:
             pmap = _read_proc_ppid_map()
             descs = _descendants_of(pid, pmap)
-            # Prefer deepest shell process
+            shell_cwds: list[str] = []
             for cpid, comm in reversed(descs):
                 if comm in _SHELL_NAMES:
                     cwd = _read_proc_cwd(cpid)
                     if cwd:
-                        return {"path": cwd, "confident": True, "source": "proc_shell_cwd"}
+                        shell_cwds.append(cwd)
+
+            unique_shell_cwds = list(dict.fromkeys(shell_cwds))
+            if len(unique_shell_cwds) == 1:
+                return {"path": unique_shell_cwds[0], "confident": True, "source": "proc_shell_cwd"}
+            if len(unique_shell_cwds) > 1:
+                # Multi-tab / single-instance terminal sharing one PID: disambiguate via window title
+                if from_title:
+                    if from_title in unique_shell_cwds:
+                        return {"path": from_title, "confident": True, "source": "proc_shell_cwd_title_match"}
+                    return {"path": from_title, "confident": True, "source": "window_title"}
+                return {"path": unique_shell_cwds[0], "confident": False, "source": "proc_shell_cwd_ambiguous"}
+
             # Fallback to any descendant or pid itself
             for cpid, _ in reversed(descs):
                 cwd = _read_proc_cwd(cpid)
@@ -833,7 +1007,6 @@ def detect_window_directory(
             if cwd and cwd != "/":
                 return {"path": cwd, "confident": True, "source": "proc_cwd"}
 
-        from_title = _extract_path_from_title(title)
         if from_title:
             return {"path": from_title, "confident": True, "source": "window_title"}
         return {"path": str(Path.home()), "confident": False, "source": "fallback_home"}
@@ -878,6 +1051,7 @@ def build_sandbox_gui_bwrap_argv(
     policy: PolicyConfig,
     wayland_display: str,
     sandbox_id: str,
+    source_app_id: str = "",
     app_cmd: list[str] | None = None,
     include_policy_dirs: bool = False,
     include_home_rw: bool = False,
@@ -892,6 +1066,21 @@ def build_sandbox_gui_bwrap_argv(
     resolved_target = Path(os.path.expanduser(target_dir)).resolve(strict=False)
     if not resolved_target.is_dir():
         raise MutaError(ERR_INVALID_ARGUMENT, f"Target directory does not exist: {resolved_target}")
+
+    term_profile: TerminalSandboxProfile | None = None
+    term_exe: str | None = None
+    if app_cmd is None and kind == "terminal":
+        term_profile, term_exe, _native, _reason = resolve_terminal_sandbox_target(source_app_id)
+        if term_profile is None or not term_exe:
+            raise MutaError(
+                ERR_BACKEND_UNAVAILABLE,
+                "No supported Wayland terminal emulator found in PATH (supported: ptyxis, kgx, alacritty, kitty, foot, ghostty, wezterm, konsole)",
+            )
+    elif app_cmd is None and kind != "nautilus":
+        raise MutaError(
+            ERR_INVALID_ARGUMENT,
+            f"Sandbox launch is only supported for 'nautilus' and 'terminal' (got {kind!r})",
+        )
 
     home_dir = Path.home().resolve()
     xdg_runtime = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
@@ -946,10 +1135,10 @@ def build_sandbox_gui_bwrap_argv(
         args.extend(["--ro-bind", "/dev/null", sd_real])
     mask_privilege_escalation_binaries(args)
 
-    # GPU / EGL access for GTK4 rendering
+    # GPU / EGL / Wayland DRM access for GTK4 / wgpu / OpenGL / Qt terminals
     if Path("/dev/dri").exists():
         args.extend(["--dev-bind", "/dev/dri", "/dev/dri"])
-    for sys_sub in ("/sys/dev", "/sys/devices", "/sys/bus/pci"):
+    for sys_sub in ("/sys/dev", "/sys/devices", "/sys/bus/pci", "/sys/class/drm"):
         if Path(sys_sub).exists():
             args.extend(["--ro-bind", sys_sub, sys_sub])
     if Path("/var/cache/fontconfig").is_dir():
@@ -1001,11 +1190,17 @@ def build_sandbox_gui_bwrap_argv(
         allow_write=True,
     )
 
-    # When $HOME is not mounted, expose ~/.config/dconf read-only so dark/light theme matches host
+    # When $HOME is not mounted, expose ~/.config/dconf and ONLY the selected terminal's own
+    # non-secret config path read-only so user themes/fonts/keybindings carry over safely.
     if not home_covered:
         dconf_dir = home_dir / ".config" / "dconf"
         if dconf_dir.is_dir():
             args.extend(["--ro-bind", str(dconf_dir), str(dconf_dir)])
+        if term_profile is not None:
+            for rel_cfg in term_profile.ro_config_paths:
+                cfg_p = (home_dir / rel_cfg).resolve(strict=False)
+                if cfg_p.exists():
+                    args.extend(["--ro-bind", str(cfg_p), str(cfg_p)])
 
     # Clean environment (no devkit LD_PRELOAD, no host D-Bus, no X11 DISPLAY, no host API secrets)
     for unset_var in (
@@ -1035,6 +1230,7 @@ def build_sandbox_gui_bwrap_argv(
         "--setenv", "XDG_RUNTIME_DIR", str(xdg_runtime),
         "--setenv", "WAYLAND_DISPLAY", wl_disp,
         "--setenv", "GDK_BACKEND", "wayland",
+        "--setenv", "QT_QPA_PLATFORM", "wayland",
         "--setenv", "GTK_IM_MODULE", eff_im,
         "--setenv", "QT_IM_MODULE", eff_im,
         "--setenv", "ACCESSIBILITY_ENABLED", "1",
@@ -1053,34 +1249,10 @@ def build_sandbox_gui_bwrap_argv(
         nautilus = shutil.which("nautilus") or "/usr/bin/nautilus"
         inner_cmd = ["dbus-run-session", "--", nautilus, "--new-window", target_str]
     else:
-        ptyxis = shutil.which("ptyxis")
-        if ptyxis:
-            dir_name = resolved_target.name or target_str
-            title_tag = f"[Muta Sandbox {dir_mode.upper()}] {dir_name}"
-            inner_cmd = [
-                "dbus-run-session",
-                "--",
-                ptyxis,
-                "--standalone",
-                "--new-window",
-                "-d",
-                target_str,
-                "-T",
-                title_tag,
-            ]
-        else:
-            term = (
-                shutil.which("kgx")
-                or shutil.which("gnome-terminal")
-                or shutil.which("alacritty")
-                or shutil.which("kitty")
-                or shutil.which("foot")
-                or shutil.which("konsole")
-                or shutil.which("xterm")
-            )
-            if not term:
-                raise MutaError(ERR_BACKEND_UNAVAILABLE, "No supported terminal emulator found in PATH")
-            inner_cmd = ["dbus-run-session", "--", term]
+        assert term_profile is not None and term_exe is not None
+        dir_name = resolved_target.name or target_str
+        title_tag = f"[Muta Sandbox {dir_mode.upper()}] {dir_name}"
+        inner_cmd = term_profile.build_inner_cmd(term_exe, target_str, title_tag)
 
     args.extend(["--", *inner_cmd])
     return args
@@ -1299,6 +1471,22 @@ class SandboxAppManager:
         )
         res["is_high_privilege"] = is_hp
         res["kind"] = kind or "other"
+        if kind == "nautilus":
+            res["sandbox_app"] = "nautilus"
+            res["sandbox_app_label"] = "Nautilus"
+            res["sandbox_supported_native"] = True
+            res["sandbox_fallback_reason"] = ""
+        elif kind == "terminal":
+            prof, _exe, native, reason = resolve_terminal_sandbox_target(app_id)
+            res["sandbox_app"] = prof.id if prof else ""
+            res["sandbox_app_label"] = prof.display_name if prof else ""
+            res["sandbox_supported_native"] = bool(native)
+            res["sandbox_fallback_reason"] = reason
+        else:
+            res["sandbox_app"] = ""
+            res["sandbox_app_label"] = ""
+            res["sandbox_supported_native"] = False
+            res["sandbox_fallback_reason"] = "unsupported_app"
         return res
 
     def launch_sandboxed_app(
@@ -1310,12 +1498,19 @@ class SandboxAppManager:
         target_owner: str,
         original_window_id: int,
         wayland_display: str = "",
+        source_app_id: str = "",
         include_policy_dirs: bool = False,
         include_home_rw: bool = False,
     ) -> dict[str, Any]:
         cfg = self._policy.config
         sandbox_id = f"sbx_{uuid.uuid4().hex[:10]}"
         ime_proxy_sock, im_module = self.ensure_ime_proxy()
+        resolved_app = "nautilus"
+        native_match = True
+        fallback_reason = ""
+        if kind == "terminal":
+            prof, _exe, native_match, fallback_reason = resolve_terminal_sandbox_target(source_app_id)
+            resolved_app = prof.id if prof else ""
         argv = build_sandbox_gui_bwrap_argv(
             kind=kind,
             target_dir=target_dir,
@@ -1323,6 +1518,7 @@ class SandboxAppManager:
             policy=cfg,
             wayland_display=wayland_display,
             sandbox_id=sandbox_id,
+            source_app_id=source_app_id,
             include_policy_dirs=include_policy_dirs,
             include_home_rw=include_home_rw,
             ime_proxy_sock=ime_proxy_sock,
@@ -1362,13 +1558,21 @@ class SandboxAppManager:
             detail={
                 "sandbox_id": sandbox_id,
                 "kind": kind,
+                "source_app_id": source_app_id,
+                "sandbox_app": resolved_app,
+                "native_match": native_match,
+                "fallback_reason": fallback_reason,
                 "target_dir": inst.target_dir,
                 "dir_mode": dir_mode,
                 "original_window_id": original_window_id,
                 "bwrap_pid": proc.pid,
             },
         )
-        return inst.to_dict()
+        out = inst.to_dict()
+        out["sandbox_app"] = resolved_app
+        out["sandbox_supported_native"] = native_match
+        out["sandbox_fallback_reason"] = fallback_reason
+        return out
 
     def check_busy(self, sandbox_id: str) -> dict[str, Any]:
         with self._lock:
