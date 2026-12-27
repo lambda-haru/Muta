@@ -39,7 +39,14 @@ except Exception:  # pragma: no cover
 
 from .audit import AuditLogger
 from .errors import ERR_BACKEND_UNAVAILABLE, ERR_INVALID_ARGUMENT, MutaError
-from .policy import DirectoryRule, PolicyConfig, PolicyEngine, SandboxDirMode
+from .policy import (
+    DirectoryRule,
+    PolicyConfig,
+    PolicyEngine,
+    SandboxDirMode,
+    append_bwrap_directory_mounts,
+    mask_privilege_escalation_binaries,
+)
 
 _SHELL_NAMES = {"bash", "zsh", "fish", "sh", "dash", "nu", "tcsh", "csh", "ksh", "ash"}
 
@@ -872,6 +879,10 @@ def build_sandbox_gui_bwrap_argv(
     wayland_display: str,
     sandbox_id: str,
     app_cmd: list[str] | None = None,
+    include_policy_dirs: bool = False,
+    include_home_rw: bool = False,
+    ime_proxy_sock: str | None = None,
+    im_module: str = "wayland",
 ) -> list[str]:
     """Construct bwrap command to run a confined Nautilus or Terminal GUI window."""
     bwrap = shutil.which("bwrap")
@@ -928,14 +939,12 @@ def build_sandbox_gui_bwrap_argv(
     if Path("/etc").is_dir():
         args.extend(["--ro-bind", "/etc", "/etc"])
 
-    # Mask `systemd-run` inside sandboxed terminal sessions so ptyxis-agent spawns
-    # the interactive shell directly inside the bwrap namespace instead of failing
-    # to reach the isolated host `systemd --user` scope bus.
-    if kind == "terminal":
-        sd_run = shutil.which("systemd-run")
-        if sd_run:
-            sd_real = str(Path(sd_run).resolve())
-            args.extend(["--ro-bind", "/dev/null", sd_real])
+    # Mask `systemd-run` and privilege-escalation binaries (`sudo`/`pkexec`/`su`) inside sandbox
+    sd_run = shutil.which("systemd-run")
+    if sd_run:
+        sd_real = str(Path(sd_run).resolve())
+        args.extend(["--ro-bind", "/dev/null", sd_real])
+    mask_privilege_escalation_binaries(args)
 
     # GPU / EGL access for GTK4 rendering
     if Path("/dev/dri").exists():
@@ -950,78 +959,93 @@ def build_sandbox_gui_bwrap_argv(
     if wl_socket.exists():
         args.extend(["--bind", str(wl_socket), str(wl_socket)])
 
-    # Network follows existing console.network policy
-    if policy.console.network == "deny":
-        args.append("--unshare-net")
-    else:
+    # Pass through Muta's strictly filtered xdg-dbus-proxy socket (IME + appearance only)
+    if ime_proxy_sock and Path(ime_proxy_sock).exists():
+        sock_p = Path(ime_proxy_sock)
+        args.extend(["--dir", str(sock_p.parent)])
+        args.extend(["--bind", str(sock_p), str(sock_p)])
+
+    # Network follows existing console.network policy ("allow" only; "ask"/"deny" start isolated)
+    if policy.console.network == "allow":
         args.append("--share-net")
-
-    # Mount ONLY the single inherited target directory (RW or RO)
-    target_str = str(resolved_target)
-    if dir_mode == "rw":
-        args.extend(["--bind", target_str, target_str])
     else:
-        args.extend(["--ro-bind", target_str, target_str])
+        args.append("--unshare-net")
 
-    # Apply any deeper `deny` or `ro` subpath rules from policy.directories under target_dir
-    sorted_rules: list[DirectoryRule] = sorted(
-        policy.directories, key=lambda r: len(r.normalized_path().parts)
-    )
-    for rule in sorted_rules:
+    # Mount target_dir and (optionally) all policy.directories using shared hardened helper
+    target_str = str(resolved_target)
+    by_path: dict[str, DirectoryRule] = {target_str: DirectoryRule(path=target_str, mode=dir_mode)}
+    if include_home_rw:
+        home_str = str(home_dir)
+        if home_str not in by_path:
+            by_path[home_str] = DirectoryRule(path=home_str, mode="rw")
+    for rule in policy.directories:
         rpath = rule.normalized_path()
-        if rpath == resolved_target:
+        rkey = str(rpath)
+        if rkey == target_str:
             continue
-        try:
-            rpath.relative_to(resolved_target)
-        except ValueError:
-            continue
-        rstr = str(rpath)
-        if rule.mode == "deny":
-            if rpath.is_file():
-                args.extend(["--ro-bind", "/dev/null", rstr])
-            else:
-                args.extend(["--tmpfs", rstr])
-        elif rule.mode == "ro" and rpath.exists():
-            args.extend(["--ro-bind", rstr, rstr])
+        if include_policy_dirs:
+            by_path[rkey] = rule
+        else:
+            try:
+                rpath.relative_to(resolved_target)
+                by_path[rkey] = rule
+            except ValueError:
+                continue
 
-    # Auto-mask sensitive $HOME credential directories if $HOME (or an ancestor) is mounted
-    if policy.windows.mask_sensitive_home_dirs:
-        home_covered = False
-        try:
-            home_dir.relative_to(resolved_target)
-            home_covered = True
-        except ValueError:
-            home_covered = False
-        if home_covered:
-            for rel in policy.windows.sensitive_home_dirs:
-                sp = (home_dir / rel).resolve(strict=False)
-                if not sp.exists():
-                    continue
-                if sp.is_file():
-                    args.extend(["--ro-bind", "/dev/null", str(sp)])
-                elif sp.is_dir():
-                    args.extend(["--tmpfs", str(sp)])
+    _first_dir, home_covered = append_bwrap_directory_mounts(
+        args,
+        list(by_path.values()),
+        home_dir=home_dir,
+        mask_sensitive=policy.windows.mask_sensitive_home_dirs,
+        sensitive_home_dirs=policy.windows.sensitive_home_dirs,
+        allow_write=True,
+    )
 
-    # Clean environment (no devkit LD_PRELOAD, no host DBUS_SESSION_BUS_ADDRESS)
+    # When $HOME is not mounted, expose ~/.config/dconf read-only so dark/light theme matches host
+    if not home_covered:
+        dconf_dir = home_dir / ".config" / "dconf"
+        if dconf_dir.is_dir():
+            args.extend(["--ro-bind", str(dconf_dir), str(dconf_dir)])
+
+    # Clean environment (no devkit LD_PRELOAD, no host D-Bus, no X11 DISPLAY, no host API secrets)
     for unset_var in (
         "LD_PRELOAD",
         "LD_LIBRARY_PATH",
         "GI_TYPELIB_PATH",
         "DBUS_SESSION_BUS_ADDRESS",
         "GSETTINGS_BACKEND",
+        "DISPLAY",
+        "XAUTHORITY",
+        "XMODIFIERS",
+        "GEMINI_API_KEY",
+        "OPENAI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "SSH_AUTH_SOCK",
+        "GITHUB_TOKEN",
+        "GH_TOKEN",
+        "AWS_ACCESS_KEY_ID",
+        "AWS_SECRET_ACCESS_KEY",
     ):
         args.extend(["--unsetenv", unset_var])
 
+    eff_im = im_module if im_module in ("ibus", "wayland") else "wayland"
     args.extend([
         "--setenv", "HOME", str(home_dir),
         "--setenv", "XDG_RUNTIME_DIR", str(xdg_runtime),
         "--setenv", "WAYLAND_DISPLAY", wl_disp,
         "--setenv", "GDK_BACKEND", "wayland",
+        "--setenv", "GTK_IM_MODULE", eff_im,
+        "--setenv", "QT_IM_MODULE", eff_im,
         "--setenv", "ACCESSIBILITY_ENABLED", "1",
         "--setenv", "GNOME_ACCESSIBILITY", "1",
         "--setenv", "MUTA_SANDBOX_ID", sandbox_id,
         "--chdir", target_str,
     ])
+    if ime_proxy_sock and Path(ime_proxy_sock).exists():
+        args.extend(["--setenv", "IBUS_ADDRESS", f"unix:path={ime_proxy_sock}"])
+        if eff_im == "wayland":
+            args.extend(["--setenv", "IBUS_USE_PORTAL", "1"])
 
     if app_cmd is not None:
         inner_cmd = list(app_cmd)
@@ -1091,6 +1115,27 @@ class SandboxInstance:
         }
 
 
+def _host_dbus_has_owner(bus_name: str) -> bool:
+    if Gio is None or GLib is None:
+        return False
+    try:
+        conn = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        res = conn.call_sync(
+            "org.freedesktop.DBus",
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus",
+            "NameHasOwner",
+            GLib.Variant("(s)", (bus_name,)),
+            GLib.VariantType("(b)"),
+            Gio.DBusCallFlags.NONE,
+            1000,
+            None,
+        )
+        return bool(res.unpack()[0])
+    except Exception:
+        return False
+
+
 class SandboxAppManager:
     """Tracks and manages bwrap-sandboxed GUI app instances."""
 
@@ -1107,6 +1152,111 @@ class SandboxAppManager:
         self._on_mounts_changed = on_mounts_changed
         self._lock = threading.RLock()
         self._instances: dict[str, SandboxInstance] = {}
+        self._ime_proxy_proc: subprocess.Popen[Any] | None = None
+        self._ime_proxy_sock: Path | None = None
+
+    def ensure_ime_proxy(self) -> tuple[str | None, str]:
+        """Start/reuse a filtered xdg-dbus-proxy exposing ONLY host IME & appearance services.
+
+        Always returns `im_module = 'wayland'` so GTK4/GTK3/Qt apps inside `bwrap` use native
+        Wayland `zwp_text_input_v3` over the bind-mounted Wayland socket (matching normal host
+        Wayland windows on both fcitx5 and IBus GNOME sessions), while keeping the filtered proxy
+        mounted for `IBUS_ADDRESS` / `IBUS_USE_PORTAL=1` fallback.
+        """
+        im_module = "wayland"
+        proxy_bin = shutil.which("xdg-dbus-proxy")
+        host_bus = os.environ.get("DBUS_SESSION_BUS_ADDRESS", "").strip()
+        if not host_bus:
+            uid_bus = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}") / "bus"
+            if uid_bus.exists():
+                host_bus = f"unix:path={uid_bus}"
+        if not proxy_bin or not host_bus:
+            return None, "wayland"
+
+        with self._lock:
+            if (
+                self._ime_proxy_proc is not None
+                and self._ime_proxy_proc.poll() is None
+                and self._ime_proxy_sock is not None
+                and self._ime_proxy_sock.exists()
+            ):
+                return str(self._ime_proxy_sock), im_module
+
+            if self._ime_proxy_proc is not None and self._ime_proxy_proc.poll() is None:
+                try:
+                    self._ime_proxy_proc.terminate()
+                except OSError:
+                    pass
+                self._ime_proxy_proc = None
+
+            runtime = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}") / "muta"
+            try:
+                runtime.mkdir(parents=True, exist_ok=True)
+            except OSError:
+                return None, "wayland"
+
+            sock = runtime / "ime-dbus-proxy.sock"
+            try:
+                if sock.exists():
+                    sock.unlink()
+            except OSError:
+                pass
+
+            try:
+                proc = subprocess.Popen(
+                    [
+                        proxy_bin,
+                        host_bus,
+                        str(sock),
+                        "--filter",
+                        "--talk=org.freedesktop.portal.IBus",
+                        "--talk=org.freedesktop.IBus",
+                        "--talk=org.freedesktop.IBus.Panel",
+                        "--talk=org.freedesktop.portal.Fcitx",
+                        "--talk=org.fcitx.Fcitx5",
+                        "--call=org.freedesktop.portal.Desktop=org.freedesktop.portal.Settings.*@/org/freedesktop/portal/desktop",
+                    ],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+            except OSError:
+                return None, "wayland"
+
+            self._ime_proxy_proc = proc
+            self._ime_proxy_sock = sock
+
+        for _ in range(30):
+            if sock.exists():
+                return str(sock), im_module
+            if proc.poll() is not None:
+                break
+            time.sleep(0.05)
+
+        return (str(sock) if sock.exists() else None), im_module
+
+    def _stop_ime_proxy(self) -> None:
+        with self._lock:
+            proc = self._ime_proxy_proc
+            sock = self._ime_proxy_sock
+            self._ime_proxy_proc = None
+            self._ime_proxy_sock = None
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=1.5)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+        if sock is not None:
+            try:
+                if sock.exists():
+                    sock.unlink()
+            except OSError:
+                pass
 
     def _notify_mounts_changed(self) -> None:
         if self._on_mounts_changed is not None:
@@ -1160,9 +1310,12 @@ class SandboxAppManager:
         target_owner: str,
         original_window_id: int,
         wayland_display: str = "",
+        include_policy_dirs: bool = False,
+        include_home_rw: bool = False,
     ) -> dict[str, Any]:
         cfg = self._policy.config
         sandbox_id = f"sbx_{uuid.uuid4().hex[:10]}"
+        ime_proxy_sock, im_module = self.ensure_ime_proxy()
         argv = build_sandbox_gui_bwrap_argv(
             kind=kind,
             target_dir=target_dir,
@@ -1170,6 +1323,10 @@ class SandboxAppManager:
             policy=cfg,
             wayland_display=wayland_display,
             sandbox_id=sandbox_id,
+            include_policy_dirs=include_policy_dirs,
+            include_home_rw=include_home_rw,
+            ime_proxy_sock=ime_proxy_sock,
+            im_module=im_module,
         )
 
         env = os.environ.copy()
@@ -1286,3 +1443,4 @@ class SandboxAppManager:
             ids = list(self._instances.keys())
         for sid in ids:
             self.close_sandbox(sid)
+        self._stop_ime_proxy()

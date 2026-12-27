@@ -26,9 +26,18 @@ void meta_ai_seat_manager_inherit_transient_owner (MetaAiSeatManager *manager,
                                                    MetaWindow        *child,
                                                    MetaWindow        *parent);
 
+/* Called from meta-wayland-activation.c when an xdg_activation_v1 token activates a window. */
+void meta_ai_seat_manager_on_xdg_activation (MetaAiSeatManager *manager,
+                                             MetaWindow        *target,
+                                             MetaWindow        *source);
+
 /* Called when a new window is managed so XWayland windows join the xwayland_owner group. */
 void meta_ai_seat_manager_on_window_created (MetaAiSeatManager *manager,
                                              MetaWindow        *window);
+
+/* Called from meta_window_unmanage() so weak/focus/surface refs never dangle. */
+void meta_ai_seat_manager_on_window_unmanaged (MetaAiSeatManager *manager,
+                                               MetaWindow        *window);
 
 /* Internal MetaWindow state helpers (defined in core/window.c) */
 void meta_window_set_ai_state_internal (MetaWindow       *window,

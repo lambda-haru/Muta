@@ -83,13 +83,20 @@ def _crop_image(img: Image.Image, crop: dict) -> Image.Image:
     return img.crop((x0, y0, x1, y1))
 
 
-def apply_som_overlay(img: Image.Image, snapshot: SnapshotRecord | None) -> Image.Image:
+def apply_som_overlay(
+    img: Image.Image,
+    snapshot: SnapshotRecord | None,
+    *,
+    logical_size: tuple[int, int] | None = None,
+) -> Image.Image:
     """Draw Set-of-Mark (SoM) bounding boxes and `ref` labels over interactive A11y nodes."""
     if snapshot is None or not snapshot.nodes_by_ref:
         return img
 
     out = img.copy()
     draw = ImageDraw.Draw(out)
+    sx = (img.width / logical_size[0]) if (logical_size and logical_size[0] > 0) else 1.0
+    sy = (img.height / logical_size[1]) if (logical_size and logical_size[1] > 0) else 1.0
 
     for ref, node in snapshot.nodes_by_ref.items():
         if node.role.lower() not in INTERACTIVE_ROLES and not node.actions:
@@ -97,7 +104,10 @@ def apply_som_overlay(img: Image.Image, snapshot: SnapshotRecord | None) -> Imag
         x, y, w, h = node.bounds
         if w <= 1 or h <= 1:
             continue
-        x0, y0, x1, y1 = x, y, x + w, y + h
+        x0 = int(round(x * sx))
+        y0 = int(round(y * sy))
+        x1 = int(round((x + w) * sx))
+        y1 = int(round((y + h) * sy))
         draw.rectangle([x0, y0, x1, y1], outline=(255, 95, 64, 255), width=2)
         tag_w = max(24, len(ref) * 7 + 6)
         tag_h = 14
@@ -124,6 +134,7 @@ class CaptureService:
         crop: dict | None = None,
         overlay_som: bool = False,
         snapshot: SnapshotRecord | None = None,
+        logical_size: tuple[int, int] | None = None,
         image_format: Literal["jpeg", "png"] | None = None,
         jpeg_quality: int = 80,
     ) -> dict:
@@ -139,7 +150,7 @@ class CaptureService:
         frame = self.backend.capture(window_id, crop=crop_rect)
         img = frame.image
         if overlay_som and crop_rect is None:
-            img = apply_som_overlay(img, snapshot)
+            img = apply_som_overlay(img, snapshot, logical_size=logical_size)
 
         chosen_fmt = image_format or fmt_override or ("png" if crop_rect is not None else "jpeg")
         buf = io.BytesIO()
@@ -152,7 +163,7 @@ class CaptureService:
             mime = "image/png"
 
         b64 = base64.b64encode(buf.getvalue()).decode("ascii")
-        return {
+        out: dict = {
             "window_id": window_id,
             "width": img.width,
             "height": img.height,
@@ -160,3 +171,16 @@ class CaptureService:
             "mime_type": mime,
             "data_base64": b64,
         }
+        if crop_rect and crop_rect.get("width") and crop_rect.get("height"):
+            cw = max(1, int(crop_rect["width"]))
+            ch = max(1, int(crop_rect["height"]))
+            out["logical_width"] = cw
+            out["logical_height"] = ch
+            out["scale_x"] = round(img.width / cw, 4)
+            out["scale_y"] = round(img.height / ch, 4)
+        elif logical_size and logical_size[0] > 0 and logical_size[1] > 0:
+            out["logical_width"] = logical_size[0]
+            out["logical_height"] = logical_size[1]
+            out["scale_x"] = round(img.width / logical_size[0], 4)
+            out["scale_y"] = round(img.height / logical_size[1], 4)
+        return out

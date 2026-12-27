@@ -377,3 +377,30 @@ def test_nautilus_filemanager1_detection_and_disambiguation(monkeypatch, tmp_pat
     assert det["confident"] is True
     assert det["source"] == "filemanager1_dbus"
     assert det["path"] == str(dir_a.resolve())
+
+
+def test_sandbox_gui_bwrap_ime_proxy_and_clean_env(tmp_path: Path) -> None:
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    fake_sock = tmp_path / "ime-dbus-proxy.sock"
+    fake_sock.write_text("", encoding="utf-8")
+
+    argv = build_sandbox_gui_bwrap_argv(
+        kind="other",
+        target_dir=str(proj),
+        dir_mode="rw",
+        policy=PolicyConfig.for_profile("balanced"),
+        wayland_display="wayland-0",
+        sandbox_id="sbx_ime",
+        app_cmd=["dbus-run-session", "--", "/bin/true"],
+        ime_proxy_sock=str(fake_sock),
+        im_module="ibus",
+    )
+    assert str(fake_sock) in argv
+    assert f"unix:path={fake_sock}" in argv
+    idx_gtk = argv.index("GTK_IM_MODULE")
+    assert argv[idx_gtk + 1] == "ibus"
+    idx_qt = argv.index("QT_IM_MODULE")
+    assert argv[idx_qt + 1] == "ibus"
+    assert "DISPLAY" in argv and argv[argv.index("DISPLAY") - 1] == "--unsetenv"
+    assert "XMODIFIERS" in argv and argv[argv.index("XMODIFIERS") - 1] == "--unsetenv"

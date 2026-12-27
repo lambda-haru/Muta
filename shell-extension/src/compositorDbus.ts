@@ -1,10 +1,27 @@
+import GdkPixbuf from 'gi://GdkPixbuf';
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import Meta from 'gi://Meta';
 import Mtk from 'gi://Mtk';
+import Shell from 'gi://Shell';
 import St from 'gi://St';
+import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 
-import type { AiOwner, ApprovalRequest, WindowInfo } from './types.js';
+import type { AiOwner, ApprovalRequest, InheritMode, WindowInfo } from './types.js';
+
+const AUTH_PROMPT_TOKENS = [
+  'gcr-prompter',
+  'polkit-gnome-authentication-agent',
+  'polkit-kde-authentication-agent',
+  'polkit-mate-authentication-agent',
+  'org.gnome.shell.portalhelper',
+];
+
+// Preserved across GNOME Shell screen-lock / suspend (disable -> enable cycle)
+// so Boost ownership snapshots are never lost when locking the screen.
+let _persistedBoostActive = false;
+let _persistedBoostPaused = false;
+let _persistedBoostSnapshot = new Map<number, { owner: AiOwner; readable: boolean }>();
 
 const XKB_KEY_Control_L = 0xffe3;
 const XKB_KEY_Shift_L = 0xffe1;
@@ -104,6 +121,26 @@ const COMPOSITOR_IFACE_XML = `
       <arg type="s" name="text" direction="in"/>
       <arg type="a{sv}" name="meta" direction="in"/>
     </method>
+    <method name="ResolvePortalOwner">
+      <arg type="s" name="app_id" direction="in"/>
+      <arg type="s" name="parent_window" direction="in"/>
+      <arg type="s" name="owner" direction="out"/>
+    </method>
+    <method name="CaptureScreen">
+      <arg type="i" name="monitor_index" direction="in"/>
+      <arg type="ay" name="png_bytes" direction="out"/>
+      <arg type="s" name="protected_rects_json" direction="out"/>
+    </method>
+    <method name="ManageWindow">
+      <arg type="t" name="window_id" direction="in"/>
+      <arg type="s" name="action" direction="in"/>
+      <arg type="a{sv}" name="params" direction="in"/>
+      <arg type="b" name="ok" direction="out"/>
+    </method>
+    <method name="TriggerGlobalShortcut">
+      <arg type="as" name="keys" direction="in"/>
+      <arg type="b" name="ok" direction="out"/>
+    </method>
 
     <signal name="WindowStateChanged">
       <arg type="t" name="window_id"/>
@@ -142,6 +179,10 @@ interface LocalWindowState {
 export interface CompositorCallbacks {
   onWindowsChanged: () => void;
   onWindowMapped?: (metaWindow: any) => void;
+  onBoostStateChanged?: (active: boolean, paused: boolean) => void;
+  shouldDeferBoostWindow?: (win: WindowInfo) => boolean;
+  onBoostActivated?: (deferredWindows: WindowInfo[]) => void;
+  onBoostDeactivated?: () => void;
   onApprovalRequested: (req: ApprovalRequest) => void;
   onDisconnectPrompt: (reason: string, aiWindowIds: number[]) => void;
   onChatMessage: (role: string, text: string, meta: Record<string, string>) => void;
@@ -162,6 +203,17 @@ export class CompositorDbusService {
   private _xwaylandOwner: AiOwner = 'OWNER_USER';
   private _readScopeAll = false;
   private _sharedAutoResumeSec = 0;
+  private _sharedPassthroughPatterns: string[] = [];
+  private _deniedReadPatterns: string[] = [];
+  private _inheritMode: InheritMode = 'sandboxed_only';
+  private _boostActive = false;
+  private _boostPaused = false;
+  private _boostSnapshot = new Map<number, { owner: AiOwner; readable: boolean }>();
+  private _boostAutoResumeTimerId = 0;
+  private _emergencyLocked = false;
+  private _lastShortcutWindowId = 0;
+  private _lastSeat1ActionMs = 0;
+  private _lastSeat1WindowId = 0;
   private _autoResumeTimers = new Map<number, number>();
   private _clipboard = new Map<string, Uint8Array>();
   private _pasteQueue: Promise<void> = Promise.resolve();
@@ -284,6 +336,14 @@ export class CompositorDbusService {
         const win = actor?.get_meta_window?.();
         if (win) {
           this._trackWindow(win);
+          if (this._boostActive) {
+            this._autoEnrollWindowInBoost(win);
+          } else {
+            const st = this._stateForWindow(win);
+            if (st.owner === 'OWNER_SHARED') {
+              this._applySharedModeForWindow(this._windowId(win), win.get_gtk_application_id?.() || win.get_wm_class?.() || '');
+            }
+          }
           this._callbacks.onWindowMapped?.(win);
         }
         this._scheduleWindowsChanged();
@@ -315,7 +375,11 @@ export class CompositorDbusService {
       this._globalSignals.push({
         obj: mgr,
         id: mgr.connect('user-intervened', (_m: any, windowId: number) => {
-          this._scheduleAutoResume(Number(windowId));
+          if (this._boostActive) {
+            this.pauseBoost();
+          } else {
+            this._scheduleAutoResume(Number(windowId));
+          }
           this.emitUserIntervened(Number(windowId));
           this._scheduleWindowsChanged();
         }),
@@ -327,10 +391,48 @@ export class CompositorDbusService {
         }),
       });
     }
+
+    // Restore Boost mode safely (paused) after returning from screen lock / suspend
+    if (_persistedBoostActive) {
+      this._boostActive = true;
+      this._boostPaused = true;
+      this._boostSnapshot = new Map(_persistedBoostSnapshot);
+      _persistedBoostActive = false;
+      _persistedBoostPaused = false;
+      _persistedBoostSnapshot.clear();
+      try {
+        mgr?.set_boost_active?.(true);
+      } catch {
+        // Ignore
+      }
+      this.pauseBoost();
+    }
   }
 
-  disable(): void {
+  disable(preserveState = false): void {
+    this._cancelBoostAutoResume();
     this._cancelAllAutoResume();
+    if (this._boostActive) {
+      if (preserveState) {
+        // Screen lock / suspend: pause Boost safely and preserve ownership snapshot for unlock
+        this.pauseBoost();
+        _persistedBoostActive = true;
+        _persistedBoostPaused = true;
+        _persistedBoostSnapshot = new Map(this._boostSnapshot);
+        this._boostActive = false;
+        this._boostPaused = false;
+        this._boostSnapshot.clear();
+      } else {
+        _persistedBoostActive = false;
+        _persistedBoostPaused = false;
+        _persistedBoostSnapshot.clear();
+        this.setBoostMode(false);
+      }
+    } else if (!preserveState) {
+      _persistedBoostActive = false;
+      _persistedBoostPaused = false;
+      _persistedBoostSnapshot.clear();
+    }
     if (this._refreshTimeoutId) {
       GLib.source_remove(this._refreshTimeoutId);
       this._refreshTimeoutId = 0;
@@ -451,13 +553,257 @@ export class CompositorDbusService {
 
   isProtectedApp(appId: string): boolean {
     const low = (appId || '').trim().toLowerCase();
-    return low.startsWith('org.muta.aidesktop.settings') || low.includes('muta-settings');
+    if (!low) return false;
+    if (low.startsWith('org.muta.aidesktop.settings') || low.includes('muta-settings')) {
+      return true;
+    }
+    return AUTH_PROMPT_TOKENS.some((tok) => low.includes(tok));
+  }
+
+  private _globMatch(pattern: string, value: string): boolean {
+    const p = (pattern || '').trim().toLowerCase();
+    const v = (value || '').trim().toLowerCase();
+    if (!p || !v) return false;
+    const escaped = p.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.');
+    try {
+      return new RegExp(`^${escaped}$`, 'i').test(v);
+    } catch {
+      return false;
+    }
+  }
+
+  private _isSharedPassthroughApp(appId: string): boolean {
+    if (!appId) return false;
+    return this._sharedPassthroughPatterns.some((pat) => this._globMatch(pat, appId));
+  }
+
+  isBoostExcludedApp(appId: string): boolean {
+    if (this.isProtectedApp(appId)) return true;
+    if (!appId) return false;
+    return this._deniedReadPatterns.some((pat) => this._globMatch(pat, appId));
+  }
+
+  private _isBoostExcludedApp(appId: string): boolean {
+    return this.isBoostExcludedApp(appId);
+  }
+
+  private _applySharedModeForWindow(windowId: number, appId: string): void {
+    const mgr = this._getAiSeatManager();
+    if (!mgr || typeof mgr.set_shared_mode !== 'function') return;
+    const mode = this._isSharedPassthroughApp(appId) ? 1 : 0; // 1 = PASSTHROUGH, 0 = MEDIATED
+    try {
+      mgr.set_shared_mode(windowId, mode);
+    } catch {
+      // Ignore if window already gone
+    }
+  }
+
+  setSharedPassthroughApps(patterns: string[]): void {
+    this._sharedPassthroughPatterns = Array.isArray(patterns) ? patterns.map(String) : [];
+    for (const w of this.getManagedWindows()) {
+      if (w.owner === 'OWNER_SHARED') {
+        this._applySharedModeForWindow(w.id, w.appId);
+      }
+    }
+  }
+
+  setDeniedReadAppPatterns(patterns: string[]): void {
+    this._deniedReadPatterns = Array.isArray(patterns) ? patterns.map(String) : [];
+  }
+
+  setInheritMode(mode: InheritMode): void {
+    this._inheritMode = mode;
+    const mgr = this._getAiSeatManager();
+    if (mgr && typeof mgr.set_inherit_mode === 'function') {
+      const enumVal = mode === 'off' ? 0 : mode === 'all_ai_spawned' ? 2 : 1;
+      mgr.set_inherit_mode(enumVal);
+    }
+  }
+
+  isBoostActive(): boolean {
+    return this._boostActive;
+  }
+
+  isBoostPaused(): boolean {
+    return this._boostPaused;
+  }
+
+  private _cancelBoostAutoResume(): void {
+    if (this._boostAutoResumeTimerId) {
+      GLib.source_remove(this._boostAutoResumeTimerId);
+      this._boostAutoResumeTimerId = 0;
+    }
+  }
+
+  private _scheduleBoostAutoResume(): void {
+    this._cancelBoostAutoResume();
+    if (!this._boostActive || !this._boostPaused || this._sharedAutoResumeSec <= 0) return;
+    this._boostAutoResumeTimerId = GLib.timeout_add_seconds(
+      GLib.PRIORITY_DEFAULT,
+      this._sharedAutoResumeSec,
+      () => {
+        this._boostAutoResumeTimerId = 0;
+        if (this._boostActive && this._boostPaused) {
+          this.resumeBoost();
+        }
+        return GLib.SOURCE_REMOVE;
+      }
+    );
+  }
+
+  private _autoEnrollWindowInBoost(win: any): void {
+    if (!this._boostActive || !win) return;
+    const wtype = win.get_window_type?.();
+    if (wtype !== Meta.WindowType.NORMAL || win.is_skip_taskbar?.()) return;
+    const appId = win.get_gtk_application_id?.() || win.get_wm_class?.() || '';
+    if (this._isBoostExcludedApp(appId)) return;
+    const id = this._windowId(win);
+    if (!id) return;
+    const rect = win.get_frame_rect?.() ?? { x: 0, y: 0, width: 0, height: 0 };
+    const info: WindowInfo = {
+      id,
+      pid: typeof win.get_pid === 'function' ? Number(win.get_pid()) : 0,
+      title: (win.get_title?.() || '').trim() || appId,
+      appId,
+      owner: 'OWNER_USER',
+      readable: false,
+      paused: false,
+      isXwayland: this._isXwayland(win),
+      geometry: [rect.x, rect.y, rect.width, rect.height],
+      metaWindow: win,
+    };
+    if (this._callbacks.shouldDeferBoostWindow?.(info)) {
+      // High-privilege windows (Nautilus / terminals) under sandboxed Boost are handled
+      // exclusively via HandoverManager (matched by PID if launched in bwrap; host instances stay USER).
+      return;
+    }
+    this.setWindowOwner(id, 'OWNER_SHARED');
+    if (this._boostPaused) {
+      this.pauseSharedWindow(id);
+    }
+  }
+
+  pauseSharedWindow(windowId: number): void {
+    const mgr = this._getAiSeatManager();
+    if (mgr && typeof mgr.pause_shared_window === 'function') {
+      mgr.pause_shared_window(windowId);
+    } else {
+      const st = this._localState.get(windowId);
+      if (st) st.paused = true;
+    }
+    const target = this.getManagedWindows().find((w) => w.id === windowId);
+    if (target) {
+      this._emitWindowStateChanged(target.id, target.owner, target.readable, true);
+    }
+  }
+
+  setBoostMode(active: boolean): void {
+    if (active === this._boostActive) return;
+    const mgr = this._getAiSeatManager();
+
+    if (active) {
+      this._boostSnapshot.clear();
+      const wins = this.getManagedWindows();
+      for (const w of wins) {
+        this._boostSnapshot.set(w.id, { owner: w.owner, readable: w.readable });
+      }
+      this._boostActive = true;
+      this._boostPaused = false;
+      this._cancelAllAutoResume();
+      this._cancelBoostAutoResume();
+      mgr?.set_boost_active?.(true);
+
+      // Notify daemon BEFORE launching Boost sandboxes so LaunchSandboxedApp sees boost_active=true
+      this._callbacks.onBoostStateChanged?.(true, false);
+
+      const deferred: WindowInfo[] = [];
+      for (const w of wins) {
+        if (this._isBoostExcludedApp(w.appId)) continue;
+        if (this._callbacks.shouldDeferBoostWindow?.(w)) {
+          deferred.push(w);
+          continue;
+        }
+        this.setWindowOwner(w.id, 'OWNER_SHARED');
+      }
+      if (deferred.length > 0) {
+        this._callbacks.onBoostActivated?.(deferred);
+      }
+      this._callbacks.onWindowsChanged();
+      return;
+    }
+
+    // Turning Boost OFF: reclaim Boost-created sandboxes first, then restore ownership snapshot
+    this._cancelBoostAutoResume();
+    this._cancelAllAutoResume();
+    this._boostActive = false;
+    this._boostPaused = false;
+    mgr?.set_boost_active?.(false);
+    this._callbacks.onBoostDeactivated?.();
+
+    const snapshot = new Map(this._boostSnapshot);
+    this._boostSnapshot.clear();
+    for (const w of this.getManagedWindows()) {
+      if (this.isProtectedApp(w.appId)) continue;
+      const prev = snapshot.get(w.id);
+      if (prev) {
+        this.setWindowOwner(w.id, prev.owner);
+        this.setWindowReadable(w.id, prev.readable);
+      } else if (w.owner !== 'OWNER_USER') {
+        this.setWindowOwner(w.id, 'OWNER_USER');
+        this.setWindowReadable(w.id, false);
+      }
+    }
+    this._callbacks.onBoostStateChanged?.(false, false);
+    this._callbacks.onWindowsChanged();
+  }
+
+  pauseBoost(): void {
+    if (!this._boostActive) return;
+    const mgr = this._getAiSeatManager();
+    this._boostPaused = true;
+    for (const w of this.getManagedWindows()) {
+      if (w.owner === 'OWNER_SHARED') {
+        if (mgr && typeof mgr.pause_shared_window === 'function') {
+          mgr.pause_shared_window(w.id);
+        } else {
+          const st = this._stateForWindow(w.metaWindow);
+          st.paused = true;
+        }
+        this._emitWindowStateChanged(w.id, 'OWNER_SHARED', w.readable, true);
+      }
+    }
+    this._scheduleBoostAutoResume();
+    this._callbacks.onBoostStateChanged?.(true, true);
+    this._callbacks.onWindowsChanged();
+  }
+
+  resumeBoost(): void {
+    if (!this._boostActive) return;
+    this._cancelBoostAutoResume();
+    const mgr = this._getAiSeatManager();
+    this._boostPaused = false;
+    for (const w of this.getManagedWindows()) {
+      if (w.owner === 'OWNER_SHARED') {
+        if (mgr) {
+          mgr.resume_shared_window(w.id);
+        } else {
+          const st = this._stateForWindow(w.metaWindow);
+          st.paused = false;
+        }
+        this._emitWindowStateChanged(w.id, 'OWNER_SHARED', w.readable, false);
+      }
+    }
+    this._callbacks.onBoostStateChanged?.(true, false);
+    this._callbacks.onWindowsChanged();
   }
 
   setWindowOwner(windowId: number, owner: AiOwner): void {
     const current = this.getManagedWindows().find((w) => w.id === windowId);
     if (current && this.isProtectedApp(current.appId) && owner !== 'OWNER_USER') {
       return;
+    }
+    if (owner !== 'OWNER_USER') {
+      this._emergencyLocked = false;
     }
     if (current?.isXwayland) {
       for (const w of this.getManagedWindows()) {
@@ -470,6 +816,9 @@ export class CompositorDbusService {
     if (mgr) {
       const enumVal = owner === 'OWNER_AI' ? 1 : owner === 'OWNER_SHARED' ? 2 : 0;
       mgr.set_window_owner(windowId, enumVal);
+      if (owner === 'OWNER_SHARED' && current) {
+        this._applySharedModeForWindow(windowId, current.appId);
+      }
       const target = this.getManagedWindows().find((w) => w.id === windowId);
       if (target) {
         this._emitWindowStateChanged(target.id, target.owner, target.readable, target.paused);
@@ -504,7 +853,7 @@ export class CompositorDbusService {
 
   setWindowReadable(windowId: number, readable: boolean): void {
     const current = this.getManagedWindows().find((w) => w.id === windowId);
-    if (current && this.isProtectedApp(current.appId) && readable) {
+    if (current && this._isBoostExcludedApp(current.appId) && readable) {
       return;
     }
     const mgr = this._getAiSeatManager();
@@ -538,10 +887,18 @@ export class CompositorDbusService {
     const prev = this._sharedAutoResumeSec;
     this._sharedAutoResumeSec = next;
     if (next <= 0) {
+      this._cancelBoostAutoResume();
       this._cancelAllAutoResume();
       return;
     }
     if (next !== prev) {
+      if (this._emergencyLocked) {
+        return;
+      }
+      if (this._boostActive && this._boostPaused) {
+        this._scheduleBoostAutoResume();
+        return;
+      }
       for (const w of this.getManagedWindows()) {
         if (w.owner === 'OWNER_SHARED' && w.paused) {
           this._scheduleAutoResume(w.id);
@@ -567,7 +924,7 @@ export class CompositorDbusService {
 
   private _scheduleAutoResume(windowId: number): void {
     this._cancelAutoResume(windowId);
-    if (this._sharedAutoResumeSec <= 0 || !windowId) return;
+    if (this._emergencyLocked || this._sharedAutoResumeSec <= 0 || !windowId) return;
     const delaySec = this._sharedAutoResumeSec;
     const tid = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, delaySec, () => {
       this._autoResumeTimers.delete(windowId);
@@ -582,6 +939,7 @@ export class CompositorDbusService {
 
   resumeSharedWindow(windowId: number): void {
     this._cancelAutoResume(windowId);
+    this._emergencyLocked = false;
     const mgr = this._getAiSeatManager();
     if (mgr) {
       mgr.resume_shared_window(windowId);
@@ -600,18 +958,63 @@ export class CompositorDbusService {
     }
   }
 
+  getTargetWindowForShortcut(): WindowInfo | null {
+    const wins = this.getManagedWindows();
+    // 1. Check topmost window under the pointer — essential for OWNER_AI windows,
+    //    which intentionally never receive seat0 keyboard focus_window.
+    try {
+      const [px, py] = global.get_pointer();
+      const actors = global.get_window_actors();
+      for (let i = actors.length - 1; i >= 0; i--) {
+        const actor = actors[i];
+        if (!actor || actor.is_destroyed?.() || !actor.visible) continue;
+        const mw = actor.get_meta_window?.();
+        if (!mw || mw.minimized) continue;
+        const wid = this._windowId(mw);
+        const match = wins.find((w) => w.id === wid);
+        if (!match) continue;
+        const [gx, gy, gw, gh] = match.geometry;
+        if (px >= gx && px < gx + gw && py >= gy && py < gy + gh) {
+          if (match.owner === 'OWNER_AI') {
+            this._lastShortcutWindowId = match.id;
+            return match;
+          }
+          break;
+        }
+      }
+    } catch {
+      // Ignore pointer lookup errors
+    }
+
+    // 2. Otherwise use currently focused seat0 window
+    const focused = global.display.focus_window;
+    if (focused) {
+      const fid = this._windowId(focused);
+      const hit = wins.find((w) => w.id === fid);
+      if (hit) {
+        this._lastShortcutWindowId = hit.id;
+        return hit;
+      }
+    }
+
+    // 3. Fallback to most recently cycled window (e.g. immediately after USER -> AI unset focus)
+    if (this._lastShortcutWindowId) {
+      const prev = wins.find((w) => w.id === this._lastShortcutWindowId);
+      if (prev) return prev;
+    }
+    return null;
+  }
+
   cycleFocusedWindowOwner(): void {
-    const win = global.display.focus_window;
-    if (!win) return;
-    const id = this._windowId(win);
-    const st = this._stateForWindow(win);
+    const target = this.getTargetWindowForShortcut();
+    if (!target) return;
     const next: AiOwner =
-      st.owner === 'OWNER_USER'
+      target.owner === 'OWNER_USER'
         ? 'OWNER_AI'
-        : st.owner === 'OWNER_AI'
+        : target.owner === 'OWNER_AI'
           ? 'OWNER_SHARED'
           : 'OWNER_USER';
-    this.setWindowOwner(id, next);
+    this.setWindowOwner(target.id, next);
   }
 
   // --- D-Bus Methods (org.muta.AiDesktop.Compositor) ---
@@ -619,7 +1022,7 @@ export class CompositorDbusService {
   ListWindows(): any[] {
     const result: any[] = [];
     for (const w of this.getManagedWindows(true)) {
-      if (this.isProtectedApp(w.appId)) continue;
+      if (this._isBoostExcludedApp(w.appId)) continue;
       const visibleToAi =
         w.owner !== 'OWNER_USER' || w.readable || this._readScopeAll;
       if (!visibleToAi) continue;
@@ -651,7 +1054,8 @@ export class CompositorDbusService {
   }
 
   CaptureWindowAsync(params: [number, Record<string, any>], invocation: any): void {
-    const [windowId, rawCrop] = params;
+    const [rawWindowId, rawCrop] = params;
+    const windowId = Number(rawWindowId);
     const mgr = this._getAiSeatManager();
     if (!mgr || typeof mgr.capture_window_memfd !== 'function') {
       invocation.return_dbus_error(
@@ -659,6 +1063,20 @@ export class CompositorDbusService {
         `Mutter memfd capture not yet enabled (Step 3.4) for window ${windowId}`
       );
       return;
+    }
+    // Enforce protected / denied-read app exclusion unconditionally in Layer 2
+    for (const actor of global.get_window_actors()) {
+      const mw = actor?.get_meta_window?.();
+      if (!mw || this._windowId(mw) !== windowId) continue;
+      const appId = mw.get_gtk_application_id?.() || mw.get_wm_class?.() || '';
+      if (this._isBoostExcludedApp(appId)) {
+        invocation.return_dbus_error(
+          'org.muta.AiDesktop.Error.ERR_PERMISSION_DENIED',
+          `ERR_PERMISSION_DENIED: Window ${windowId} (${appId}) is blocked from AI capture`
+        );
+        return;
+      }
+      break;
     }
     try {
       let cropRect: any = null;
@@ -704,6 +1122,8 @@ export class CompositorDbusService {
         'ERR_PAUSED_BY_USER: OWNER_SHARED window is paused by user intervention'
       );
     }
+    this._lastSeat1ActionMs = Date.now();
+    this._lastSeat1WindowId = windowId;
     return target;
   }
 
@@ -958,31 +1378,24 @@ export class CompositorDbusService {
 
   GetClipboardAsync(params: [string], invocation: any): void {
     const [mime] = params;
-    const run = async (): Promise<Uint8Array> => {
-      if (this._isTextMime(mime)) {
-        const txt = await this._clipboardGetText();
-        if (txt !== null) {
-          return new TextEncoder().encode(txt);
-        }
-      } else {
-        const raw = await this._clipboardGetContent(mime);
-        if (raw && raw.length > 0) {
-          return raw;
-        }
-      }
+    try {
+      // Strictly isolated seat1 clipboard only (§3.3) — NEVER reads human seat0 St.Clipboard.
       const mgr = this._getAiSeatManager();
+      let data: Uint8Array;
       if (mgr && typeof mgr.get_clipboard === 'function') {
         const bytes = mgr.get_clipboard(mime);
-        return bytes ? new Uint8Array(bytes.get_data()) : new Uint8Array();
+        data = bytes ? new Uint8Array(bytes.get_data()) : new Uint8Array();
+      } else {
+        data = this._clipboard.get(mime) ?? new Uint8Array();
       }
-      return this._clipboard.get(mime) ?? new Uint8Array();
-    };
-    run()
-      .then((data) => invocation.return_value(new GLib.Variant('(ay)', [data])))
-      .catch((err) => this._returnDbusError(invocation, err));
+      invocation.return_value(new GLib.Variant('(ay)', [data]));
+    } catch (err) {
+      this._returnDbusError(invocation, err);
+    }
   }
 
   SetClipboard(mime: string, data: Uint8Array): void {
+    // Strictly isolated seat1 clipboard only (§3.3) — NEVER overwrites human seat0 St.Clipboard.
     const arr = data instanceof Uint8Array ? data : new Uint8Array(data);
     const mgr = this._getAiSeatManager();
     if (mgr && typeof mgr.set_clipboard === 'function') {
@@ -990,26 +1403,19 @@ export class CompositorDbusService {
     } else {
       this._clipboard.set(mime, arr);
     }
-    try {
-      const cb = St.Clipboard.get_default();
-      if (this._isTextMime(mime)) {
-        const text = new TextDecoder('utf-8').decode(arr);
-        cb.set_text(St.ClipboardType.CLIPBOARD, text);
-      } else {
-        cb.set_content(St.ClipboardType.CLIPBOARD, mime, new GLib.Bytes(arr));
-      }
-      mgr?.sync_clipboard_to_window?.(0);
-    } catch (err) {
-      logError(err as any, 'Muta: St.Clipboard sync failed');
-    }
   }
 
   EmergencyResetSeat(): void {
+    this._emergencyLocked = true;
+    if (this._boostActive) {
+      this.setBoostMode(false);
+    }
+    this._cancelBoostAutoResume();
     this._cancelAllAutoResume();
     this._getAiSeatManager()?.emergency_reset_seat();
-    // Pause all OWNER_SHARED windows locally as well
+    // Pause BOTH OWNER_AI and OWNER_SHARED windows locally as well
     for (const w of this.getManagedWindows()) {
-      if (w.owner === 'OWNER_SHARED') {
+      if (w.owner === 'OWNER_SHARED' || w.owner === 'OWNER_AI') {
         const st = this._stateForWindow(w.metaWindow);
         st.paused = true;
         this._emitWindowStateChanged(w.id, st.owner, st.readable, true);
@@ -1017,6 +1423,392 @@ export class CompositorDbusService {
     }
     this._callbacks.onAiCursorMoved(0, 0, 0, false);
     this._callbacks.onWindowsChanged();
+  }
+
+  private _requireBoostWritable(): void {
+    if (!this._boostActive) {
+      throw new GLib.Error(
+        Gio.DBusError,
+        Gio.DBusError.ACCESS_DENIED,
+        'ERR_PERMISSION_DENIED: This operation requires Boost mode'
+      );
+    }
+    if (this._boostPaused) {
+      throw new GLib.Error(
+        Gio.DBusError,
+        Gio.DBusError.FAILED,
+        'ERR_PAUSED_BY_USER: Boost mode is currently paused by user intervention'
+      );
+    }
+  }
+
+  ResolvePortalOwner(appId: string, parentWindow: string): string {
+    const wins = this.getManagedWindows(true);
+    const pw = (parentWindow || '').trim();
+
+    // 1. Exact Wayland xdg_foreign handle resolution via Mutter Layer 1
+    if (pw.startsWith('wayland:')) {
+      const handle = pw.slice('wayland:'.length).trim();
+      const mgr = this._getAiSeatManager();
+      if (handle && mgr && typeof mgr.lookup_window_by_wayland_handle === 'function') {
+        try {
+          const wid = Number(mgr.lookup_window_by_wayland_handle(handle) || 0);
+          if (wid > 0) {
+            const hit = wins.find((w) => w.id === wid);
+            if (hit) return this.isProtectedApp(hit.appId) ? 'OWNER_USER' : hit.owner;
+          }
+        } catch {
+          // Ignore lookup failure and fall through to conservative checks
+        }
+      }
+    }
+
+    // 2. Exact X11 XID handle resolution
+    if (pw.startsWith('x11:')) {
+      const xid = Number.parseInt(pw.slice(4), 16);
+      if (!Number.isNaN(xid) && xid > 0) {
+        const hit = wins.find((w) => {
+          try {
+            return Number(w.metaWindow.get_xwindow?.() ?? 0) === xid;
+          } catch {
+            return false;
+          }
+        });
+        if (hit) return this.isProtectedApp(hit.appId) ? 'OWNER_USER' : hit.owner;
+      }
+    }
+
+    // 3. App ID resolution (fail-closed if any matching window of that app is AI/Shared)
+    const cleanApp = (appId || '').trim().replace(/\.desktop$/i, '').toLowerCase();
+    if (cleanApp) {
+      if (this.isProtectedApp(cleanApp)) return 'OWNER_USER';
+      const matching = wins.filter((w) => {
+        const wa = (w.appId || '').trim().replace(/\.desktop$/i, '').toLowerCase();
+        return wa === cleanApp || wa.endsWith(`.${cleanApp}`);
+      });
+      if (matching.length > 0) {
+        const aiActive = matching.find(
+          (w) => w.owner === 'OWNER_AI' || (w.owner === 'OWNER_SHARED' && !w.paused)
+        );
+        if (aiActive) return aiActive.owner;
+        const focused = global.display.get_focus_window?.();
+        const focusedId = focused ? this._windowId(focused) : 0;
+        const fMatch = matching.find((w) => w.id === focusedId);
+        if (fMatch) return fMatch.owner;
+        return matching[0].owner;
+      }
+    }
+
+    // 4. Ambiguous request (no resolvable parent_window handle and no matching app_id):
+    //    Fail-closed whenever any AI or active Shared window exists so an AI process
+    //    cannot bypass the restricted FileChooser by omitting parent_window/app_id.
+    const anyActiveAi = wins.find(
+      (w) =>
+        !this.isProtectedApp(w.appId) &&
+        (w.owner === 'OWNER_AI' || (w.owner === 'OWNER_SHARED' && !w.paused))
+    );
+    if (anyActiveAi) {
+      return anyActiveAi.owner;
+    }
+
+    const focused = global.display.get_focus_window?.();
+    if (focused) {
+      const fApp = focused.get_gtk_application_id?.() || focused.get_wm_class?.() || '';
+      if (this.isProtectedApp(fApp)) return 'OWNER_USER';
+      return this._stateForWindow(focused).owner;
+    }
+    return this._boostActive && !this._boostPaused ? 'OWNER_SHARED' : 'OWNER_USER';
+  }
+
+  private _isWindowOrAncestorExcluded(metaWindow: any): boolean {
+    let cur = metaWindow;
+    let depth = 0;
+    while (cur && depth++ < 8) {
+      const appId = cur.get_gtk_application_id?.() || cur.get_wm_class?.() || '';
+      if (this._isBoostExcludedApp(appId)) {
+        return true;
+      }
+      cur = cur.get_transient_for?.() ?? null;
+    }
+    return false;
+  }
+
+  CaptureScreenAsync(params: [number], invocation: any): void {
+    try {
+      this._requireBoostWritable();
+    } catch (err) {
+      this._returnDbusError(invocation, err);
+      return;
+    }
+
+    // Refuse screen capture while a GNOME Shell system modal (e.g. Polkit / Keyring auth) is active
+    if (Number(Main.modalCount || 0) > 0) {
+      invocation.return_dbus_error(
+        'org.muta.AiDesktop.Error.ERR_PERMISSION_DENIED',
+        'ERR_PERMISSION_DENIED: Screen capture blocked while system modal/authentication dialog is active'
+      );
+      return;
+    }
+
+    const [monitorIndex] = params;
+    const monitors = Main.layoutManager?.monitors ?? [];
+    const mon =
+      monitorIndex >= 0 && monitorIndex < monitors.length
+        ? monitors[monitorIndex]
+        : null;
+
+    const originX = mon ? mon.x : 0;
+    const originY = mon ? mon.y : 0;
+    const logicalW = mon ? mon.width : Number(global.stage?.width ?? 0);
+    const logicalH = mon ? mon.height : Number(global.stage?.height ?? 0);
+
+    // Scan ALL mapped window actors (including OWNER_USER dialogs, popups, skip_taskbar,
+    // gcr-prompter, and transient children of protected/password-manager apps).
+    const protectedLogicalRects: Array<{ x: number; y: number; width: number; height: number }> = [];
+    for (const actor of global.get_window_actors()) {
+      if (!actor || actor.is_destroyed?.() || !actor.visible) continue;
+      const mw = actor.get_meta_window?.();
+      if (!mw || mw.minimized) continue;
+      if (!this._isWindowOrAncestorExcluded(mw)) continue;
+      const rect = mw.get_buffer_rect?.() ?? mw.get_frame_rect?.();
+      if (!rect || rect.width <= 0 || rect.height <= 0) continue;
+      protectedLogicalRects.push({
+        x: rect.x - originX,
+        y: rect.y - originY,
+        width: rect.width,
+        height: rect.height,
+      });
+    }
+
+    const screenshot = new Shell.Screenshot();
+    const stream = Gio.MemoryOutputStream.new_resizable();
+    const onDone = (_obj: any, res: any, isArea: boolean) => {
+      try {
+        if (isArea) {
+          screenshot.screenshot_area_finish(res);
+        } else {
+          screenshot.screenshot_finish(res);
+        }
+        stream.close(null);
+        const bytes = stream.steal_as_bytes();
+        let data: Uint8Array = bytes ? new Uint8Array(bytes.get_data() as any) : new Uint8Array();
+        let scaledRects: Array<{ x: number; y: number; width: number; height: number }> = [];
+
+        // Perform HiDPI-scaled blackout redaction directly in Layer 2 before bytes cross D-Bus.
+        if (protectedLogicalRects.length > 0 && bytes) {
+          const inStream = Gio.MemoryInputStream.new_from_bytes(bytes);
+          const pixbuf = GdkPixbuf.Pixbuf.new_from_stream(inStream, null);
+          const imgW = Number(pixbuf.get_width());
+          const imgH = Number(pixbuf.get_height());
+          const scaleX = logicalW > 0 ? imgW / logicalW : 1.0;
+          const scaleY = logicalH > 0 ? imgH / logicalH : 1.0;
+
+          for (const r of protectedLogicalRects) {
+            const x0 = Math.max(0, Math.floor(r.x * scaleX));
+            const y0 = Math.max(0, Math.floor(r.y * scaleY));
+            const x1 = Math.min(imgW, Math.ceil((r.x + r.width) * scaleX));
+            const y1 = Math.min(imgH, Math.ceil((r.y + r.height) * scaleY));
+            const pw = x1 - x0;
+            const ph = y1 - y0;
+            if (pw > 0 && ph > 0) {
+              const mask = GdkPixbuf.Pixbuf.new(
+                GdkPixbuf.Colorspace.RGB,
+                pixbuf.get_has_alpha(),
+                8,
+                pw,
+                ph
+              );
+              mask.fill(0x000000ff);
+              mask.copy_area(0, 0, pw, ph, pixbuf, x0, y0);
+              scaledRects.push({ x: x0, y: y0, width: pw, height: ph });
+            }
+          }
+
+          const [ok, redactedBuf] = pixbuf.save_to_bufferv('png', [], []);
+          if (!ok || !redactedBuf) {
+            throw new Error('ERR_FAILED: Failed to encode redacted screen capture');
+          }
+          data = new Uint8Array(redactedBuf);
+        }
+
+        invocation.return_value(
+          new GLib.Variant('(ays)', [data, JSON.stringify(scaledRects)])
+        );
+      } catch (err) {
+        this._returnDbusError(invocation, err);
+      }
+    };
+
+    try {
+      if (mon) {
+        screenshot.screenshot_area(mon.x, mon.y, mon.width, mon.height, stream, (o: any, r: any) =>
+          onDone(o, r, true)
+        );
+      } else {
+        screenshot.screenshot(false, stream, (o: any, r: any) => onDone(o, r, false));
+      }
+    } catch (err) {
+      this._returnDbusError(invocation, err);
+    }
+  }
+
+  ManageWindow(windowId: number, action: string, rawParams: Record<string, any>): boolean {
+    this._requireBoostWritable();
+    const unpack = (k: string): any => {
+      const v = rawParams?.[k];
+      return typeof v?.deepUnpack === 'function' ? v.deepUnpack() : v;
+    };
+
+    const act = (action || '').trim().toLowerCase();
+    const wm = global.workspace_manager;
+    if (act === 'switch_workspace') {
+      const idx = Number(unpack('workspace_index') ?? 0);
+      if (wm && idx >= 0 && idx < wm.get_n_workspaces()) {
+        wm.get_workspace_by_index(idx)?.activate(global.get_current_time());
+        return true;
+      }
+      return false;
+    }
+
+    const target = this.getManagedWindows(true).find((w) => w.id === Number(windowId));
+    if (!target || this._isBoostExcludedApp(target.appId)) {
+      throw new GLib.Error(
+        Gio.DBusError,
+        Gio.DBusError.ACCESS_DENIED,
+        'ERR_PERMISSION_DENIED: Window not found or protected'
+      );
+    }
+    const mw = target.metaWindow;
+    const now = global.get_current_time();
+
+    switch (act) {
+      case 'move': {
+        const x = Number(unpack('x') ?? target.geometry[0]);
+        const y = Number(unpack('y') ?? target.geometry[1]);
+        mw.move_frame(true, Math.round(x), Math.round(y));
+        break;
+      }
+      case 'resize': {
+        const x = Number(unpack('x') ?? target.geometry[0]);
+        const y = Number(unpack('y') ?? target.geometry[1]);
+        const w = Math.max(100, Number(unpack('width') ?? target.geometry[2]));
+        const h = Math.max(80, Number(unpack('height') ?? target.geometry[3]));
+        mw.move_resize_frame(true, Math.round(x), Math.round(y), Math.round(w), Math.round(h));
+        break;
+      }
+      case 'minimize':
+        mw.minimize();
+        break;
+      case 'unminimize':
+        mw.unminimize();
+        break;
+      case 'maximize':
+        mw.maximize(Meta.MaximizeFlags.BOTH);
+        break;
+      case 'unmaximize':
+        mw.unmaximize(Meta.MaximizeFlags.BOTH);
+        break;
+      case 'raise':
+        mw.unminimize();
+        mw.raise();
+        break;
+      case 'close':
+        mw.delete(now);
+        break;
+      case 'move_workspace': {
+        const idx = Number(unpack('workspace_index') ?? 0);
+        if (wm && idx >= 0 && idx < wm.get_n_workspaces()) {
+          mw.change_workspace_by_index(idx, false);
+        } else {
+          return false;
+        }
+        break;
+      }
+      default:
+        return false;
+    }
+    this._scheduleWindowsChanged();
+    return true;
+  }
+
+  TriggerGlobalShortcut(keys: string[]): boolean {
+    this._requireBoostWritable();
+    const norm = (keys || []).map((k) => String(k || '').trim().toLowerCase()).filter(Boolean);
+    const keySet = new Set(norm);
+    const hasSuper = keySet.has('super') || keySet.has('super_l') || keySet.has('meta');
+    const hasAlt = keySet.has('alt') || keySet.has('alt_l');
+    const hasCtrl = keySet.has('ctrl') || keySet.has('control') || keySet.has('control_l');
+    const hasShift = keySet.has('shift') || keySet.has('shift_l');
+    const wm = global.workspace_manager;
+    const now = global.get_current_time();
+
+    if (norm.length === 1 && (hasSuper || norm[0] === 'overview')) {
+      if (Main.overview.visible) Main.overview.hide();
+      else Main.overview.show();
+      return true;
+    }
+    if (norm.length === 1 && norm[0] === 'escape') {
+      if (Main.overview.visible) {
+        Main.overview.hide();
+        return true;
+      }
+      return false;
+    }
+    if (hasSuper && keySet.has('a')) {
+      Main.overview.showApps();
+      return true;
+    }
+    if (hasAlt && keySet.has('tab')) {
+      const ws = wm?.get_active_workspace();
+      const wins = this.getManagedWindows().filter(
+        (w) => !this._isBoostExcludedApp(w.appId) && (!ws || w.metaWindow.get_workspace?.() === ws)
+      );
+      if (wins.length === 0) return false;
+      const focused = global.display.get_focus_window?.();
+      const curIdx = focused ? wins.findIndex((w) => w.id === this._windowId(focused)) : -1;
+      const delta = hasShift ? -1 : 1;
+      const next = wins[(curIdx + delta + wins.length) % wins.length];
+      next.metaWindow.unminimize();
+      next.metaWindow.raise();
+      return true;
+    }
+    if (
+      (hasSuper && (keySet.has('page_down') || keySet.has('right'))) ||
+      (hasCtrl && hasAlt && (keySet.has('right') || keySet.has('down')))
+    ) {
+      if (!wm) return false;
+      const cur = wm.get_active_workspace_index();
+      if (cur + 1 < wm.get_n_workspaces()) {
+        wm.get_workspace_by_index(cur + 1)?.activate(now);
+        return true;
+      }
+      return false;
+    }
+    if (
+      (hasSuper && (keySet.has('page_up') || keySet.has('left'))) ||
+      (hasCtrl && hasAlt && (keySet.has('left') || keySet.has('up')))
+    ) {
+      if (!wm) return false;
+      const cur = wm.get_active_workspace_index();
+      if (cur > 0) {
+        wm.get_workspace_by_index(cur - 1)?.activate(now);
+        return true;
+      }
+      return false;
+    }
+    if ((hasSuper || (hasCtrl && hasAlt)) && keySet.has('d')) {
+      const ws = wm?.get_active_workspace();
+      const wins = this.getManagedWindows().filter(
+        (w) => !this._isBoostExcludedApp(w.appId) && (!ws || w.metaWindow.get_workspace?.() === ws)
+      );
+      const anyVisible = wins.some((w) => !w.metaWindow.minimized);
+      for (const w of wins) {
+        if (anyVisible) w.metaWindow.minimize();
+        else w.metaWindow.unminimize();
+      }
+      return true;
+    }
+    return false;
   }
 
   ShowApprovalRequest(

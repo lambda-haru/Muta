@@ -1,10 +1,11 @@
 [project]
 name = "muta-mcp"
-version = "0.2.2"
+version = "0.3.0"
 description = "Layer 4 MCP server bridging AI clients to Muta Daemon and Compositor over D-Bus"
 requires-python = ">=3.11"
 dependencies = [
   "mcp>=1.6.0",
+  "pillow>=11.0",
 ]
 
 [project.scripts]

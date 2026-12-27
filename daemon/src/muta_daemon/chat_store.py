@@ -17,6 +17,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from .policy import write_private_text
+
 
 def default_chat_store_path() -> Path:
     state_home = os.environ.get("XDG_STATE_HOME") or str(Path.home() / ".local" / "state")
@@ -139,9 +141,7 @@ class ChatStore:
                 for t in sorted(self._threads.values(), key=lambda t: t.updated_at, reverse=True)
             ],
         }
-        tmp = self.path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(tmp, self.path)
+        write_private_text(self.path, json.dumps(payload, ensure_ascii=False, indent=2))
 
     def _newest_thread_id_locked(self) -> str | None:
         if not self._threads:

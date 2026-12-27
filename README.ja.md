@@ -1,6 +1,6 @@
 # Muta — AI 統合 Wayland デスクトップ環境
 
-[![Version](https://img.shields.io/badge/version-0.2.2-blue.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.3.0-blue.svg)](CHANGELOG.md)
 [![License: GPL v2+](https://img.shields.io/badge/License-GPLv2%2B-green.svg)](LICENSE)
 [![GNOME / Mutter](https://img.shields.io/badge/Mutter%20%2F%20GNOME%20Shell-50.1-informational.svg)](patches/mutter/)
 
@@ -8,7 +8,7 @@
 
 **Muta** は、Linux（Wayland / GNOME Shell 50.1 / Mutter 50.1）上で **人間（`seat0`）** と **AI エージェント（`seat1`）** が、マウスカーソル・キーボードフォーカス・日本語 IME を奪い合わずに同じデスクトップ上で並行作業・共同作業できる 4 層構成の AI 統合デスクトップ環境です。
 
-> **ステータス（`v0.2.2`）**: GNOME Shell / Mutter 50.1（Wayland）向けの初期公開プレビュー版です。Mutter 本体は独立プレフィックス（`/opt/muta`）へ導入し、専用の GDM セッション（`Muta AI Desktop (Wayland)`）として登録するため、既存の Ubuntu / GNOME 環境を一切壊さずに導入・切り替えできます。
+> **ステータス（`v0.3.0`）**: GNOME Shell / Mutter 50.1（Wayland）向けの初期公開プレビュー版です。Mutter 本体は独立プレフィックス（`/opt/muta`）へ導入し、専用の GDM セッション（`Muta AI Desktop (Wayland)`）として登録するため、既存の Ubuntu / GNOME 環境を一切壊さずに導入・切り替えできます。
 
 ---
 
@@ -20,15 +20,19 @@
   - 各ウィンドウを **`User`**（コンポジタ C 層で AI 入力を完全遮断。閲覧のみ許可する **`Read`** は 3px 緑枠で表示）、**`AI`**（3px 水色枠。AI 専用操作で `seat0` のキーボード／IME／ホバーを完全遮断し、クリック時は最前面表示・移動・最小化・安全な WM メニューのみ実行。リサイズ・最大化・タイル化は禁止）、**`Shared`**（3px 黄色枠。人間操作で自動一時停止し、設定秒数の無操作で自動復帰可能な共同モード）に切り替え可能。
   - **サイドバー**だけでなく、任意ウィンドウの **タイトルバー右クリックメニュー（`Muta AI ▸`）** から直接譲渡・共有・読み取り許可が行えます。
   - **`Super+Shift+Escape`** またはサイドバーの **`KILL`** ボタンで AI 入力を即座に全停止できます。
-- **Bubblewrap（`bwrap`）隔離コンソールと高権限アプリの隔離譲渡**
-  - 標準でホストの `$HOME` を一切見せず、明示的に許可したディレクトリのみ（`rw` / `ro` / `deny`）をマウントする隔離 PTY コンソール（`console_exec` / `console_interactive` / `muta-attach`）を内蔵。
+- **Boost モード（デスクトップ全体の掌握・協働）**
+  - サイドバーのクイックメニュー（`⋮`）から確認付きで有効化可能。`muta-settings` やパスワードマネージャ等の保護対象を除く全ウィンドウを一括で `Shared` に切り替え、人間の操作で全体が一時停止（手動再開・無操作自動復帰両対応）、終了または `Super+Shift+Escape` で開始前のウィンドウ所有権を復元します。
+  - Boost 有効時限定のフルデスクトップ MCP ツール（`desktop_launch_app` / 保護ウィンドウを自動黒塗り秘匿する `desktop_capture_screen` / `desktop_window_manage` / `desktop_global_shortcut`）を解放し、サンドボックス方針も設定画面から `follow_policy` / `home_plus_policy` / `unrestricted` で切替できます。
+- **Bubblewrap（`bwrap`）隔離コンソール・FileChooser ポータル・高権限アプリの隔離譲渡**
+  - 標準でホストの `$HOME` を一切見せず、明示的に許可したディレクトリのみ（`rw` / `ro` / `deny`）をマウントする隔離 PTY コンソール（`console_exec` / `console_interactive` / `muta-attach`）を内蔵。未許可パスを参照した場合はサイドバー承認カード（RO/RW・一時/永続）から自動リマウント＆再実行できます。
+  - Muta セッション専用の `xdg-desktop-portal` `FileChooser` バックエンド（`muta.portal`）により、`User` ウィンドウは通常の GNOME/GTK ダイアログへ透過転送しつつ、`AI`/`Shared` ウィンドウでは許可ディレクトリのみを表示する `bwrap` 隔離 GTK4 ピッカーへ差し替えます。
   - Nautilus や端末エミュレータ（Ptyxis 等）を AI へ渡す際は、現在開いているディレクトリを自動検出（`org.freedesktop.FileManager1` D-Bus / `/proc` / AT-SPI2）し、**そのフォルダだけに閉じた `bwrap` 隔離ウィンドウ（RW / RO）** でシームレスに置き換えます。元のウィンドウはコンポジタ層で完全に非表示化（`inhibit_mapped` + `hide_from_window_list`、Dock 上も 1 ウィンドウのまま）され、画面ロック・サスペンド復帰後も維持されるほか、隔離対象フォルダは `console_exec` へ自動同期され、`$HOME` 許可時の機密ディレクトリ（`.ssh` / `.gnupg` / `.aws` 等）自動マスクや返還時の実行中プロセス検知も備えています。
-- **ネイティブ GNOME Shell サイドバー & GTK4/libadwaita 設定画面**
-  - 画面右端への**カーソル押し込み（`Meta.Barrier` + `PressureBarrier`）**、またはトップバーの `Muta` ボタンで開閉するオーバーレイ／プッシュ両対応サイドバー。
+- **ネイティブ GNOME Shell サイドバー・電源制御 & GTK4/libadwaita 設定画面**
+  - 画面右端への**カーソル押し込み（`Meta.Barrier` + `PressureBarrier`）**、またはトップバーの `Muta` ボタンで開閉するオーバーレイ／プッシュ両対応サイドバー。クイックメニュー（`⋮`）から **Clamshell（スリープ防止）** および **画面消灯（AI 継続・人間操作で即時復帰）** も切り替え可能です。
   - 3 タブ構成（ライブプレビュー付き **Windows** / **Console** / Markdown・履歴・IME 対応複数行入力・モデル＋思考レベル分離選択付き **Chat**）。日本語／英語の即時切替、フォントサイズ・サイドバー幅のリアルタイム変更に対応。
-  - 独立ウィンドウの **`muta-settings`**（AI からの閲覧・操作・譲渡をハードコードで完全禁止）から、ポリシープロファイル・フォルダ権限・コマンド正規表現ルール・隔離設定・AI プラットフォーム（`agy` / `gemini-api` / `codex` / `claude` / `mock`）を柔軟に設定できます。
+  - 独立ウィンドウの **`muta-settings`**（AI からの閲覧・操作・譲渡をハードコードで完全禁止）から、ポリシープロファイル・フォルダ権限・コマンド正規表現ルール・Boost サンドボックス方針・隔離設定・AI プラットフォーム（`agy` / `codex` / `claude` / `gemini-api` / `claude-api` / `openai-compat` / `mock`）を柔軟に設定できます。
 - **標準 MCP サーバー（`muta-mcp`）**
-  - パスワード欄を無条件秘匿する AT-SPI2 構造化ツリー取得、右クリックメニュー合成対応ウィンドウキャプチャ、一括 GUI 操作（`desktop_batch_actions`）、隔離コンソール実行、承認ダイアログを stdio MCP ツールとして提供します。
+  - パスワード欄を無条件秘匿する AT-SPI2 構造化ツリー取得、右クリックメニュー合成対応ウィンドウキャプチャ、一括 GUI 操作（`desktop_batch_actions`）、隔離コンソール実行、Boost 全体操作ツール、承認ダイアログ、およびリアルタイムな `notifications/resources/updated` 通知を stdio MCP として提供します。
 
 ---
 
@@ -80,7 +84,7 @@ flowchart TB
 
 ```text
 Muta/
-├── VERSION                # SemVer の単一情報源（現在 0.2.2）
+├── VERSION                # SemVer の単一情報源（現在 0.3.0）
 ├── CHANGELOG.md           # 変更履歴
 ├── LICENSE                # GNU General Public License v2.0 or later
 ├── docs/
@@ -213,13 +217,15 @@ sudo ./scripts/install-session.sh --system
 
 サイドバー右上の **設定（⚙）**（または `.venv/bin/muta-settings`）を開き、**AI プラットフォーム**から利用するバックエンドを選択できます：
 
-| ドライバ | 説明 |
-|---|---|
-| `agy` | Google Antigravity CLI（`PATH` または `~/.local/bin/agy`）。モデル一覧・思考レベルを動的取得 |
-| `gemini-api` | Gemini REST API 直接接続（SSE ストリーミング・チャット対応モデル動的取得・世代別思考量制御対応。API キーは `~/.config/muta/gemini_api_key` に権限 `0600` で保存） |
-| `codex` | OpenAI Codex CLI（カタログ／`/v1/models` 動的取得・推論強度設定対応） |
-| `claude` | Anthropic Claude Code CLI（`/v1/models` 動的取得・`--effort` 思考量設定対応） |
-| `mock` | オフライン UI 確認用のモックドライバ |
+| ドライバ | 種別 | 説明 |
+|---|---|---|
+| `agy` | CLI (`bwrap`) | Google Antigravity CLI（`PATH` または `~/.local/bin/agy`）。中立ワークスペース＋Muta 専用 `xdg-dbus-proxy` 内で隔離実行し、モデル一覧・思考レベルを動的取得 |
+| `codex` | CLI (`bwrap`) | OpenAI Codex CLI（`bwrap`＋Muta 専用 `xdg-dbus-proxy` 隔離、カタログ／`/v1/models` 動的取得、推論強度設定、スレッド履歴引き継ぎ対応） |
+| `claude` | CLI (`bwrap`) | Anthropic Claude Code CLI（`bwrap`＋Muta 専用 `xdg-dbus-proxy` 隔離、`--tools ""`＋`mcp__muta-desktop__*` 固定、スレッド別 `--resume` 対応）。※サードパーティ連携では `ANTHROPIC_API_KEY` または `claude-api` ドライバの利用を推奨します（コンシューマ向け Pro/Max OAuth は Anthropic 規約上の制限対象となる場合があります） |
+| `gemini-api` | API | Gemini REST API 直接接続（SSE ストリーミング・マルチモーダル Muta ツール呼び出し・チャットモデル動的取得・世代別思考量制御対応。API キーは `~/.config/muta/secrets/gemini_api_key` に権限 `0600` で保存） |
+| `claude-api` | API | Anthropic Messages API（`/v1/messages`）直接接続（マルチモーダル Muta ツール呼び出し・`/v1/models` 動的取得・Base URL 指定・拡張思考制御対応。API キーは `~/.config/muta/secrets/anthropic_api_key` に `0600` で保存） |
+| `openai-compat` | API / ローカル | OpenAI 互換・ローカル LLM サーバー（`llama-server` `http://127.0.0.1:8080/v1` / Ollama `11434` / LM Studio `1234` / OpenAI `https://api.openai.com/v1` / カスタム URL）対応。API キー任意、`/v1/models` 動的取得、手動モデル名指定、マルチモーダル Muta ツール呼び出しに対応 |
+| `mock` | Mock | オフライン UI 確認用のモックドライバ |
 
 外部の MCP 対応クライアントから Layer 4 MCP サーバーへ直接接続する場合は、`.venv/bin/muta-mcp` を指定してください（[.agents/mcp_config.json](.agents/mcp_config.json) 参照）：
 

@@ -37,6 +37,7 @@ if command -v apt-get >/dev/null 2>&1; then
     gir1.2-atspi-2.0 \
     at-spi2-core \
     bubblewrap \
+    xdg-dbus-proxy \
     gobject-introspection \
     libgirepository-2.0-dev \
     dbus-x11 \
@@ -46,7 +47,8 @@ else
   echo "Notice: apt-get not found. Please install Mutter 50 build dependencies, bubblewrap, Node.js/npm, Python 3.11+, PyGObject (GTK4, libadwaita, AT-SPI2), and meson/ninja via your distro package manager (see README.md)."
 fi
 
-echo "[3/5] Preparing $PREFIX (owned by current user for rootless meson install)..."
+echo "[3/5] Preparing $PREFIX (temporarily owned by $USER for rootless dev meson install)..."
+echo "      Note: Running 'sudo ./scripts/install-session.sh --system' hardens $PREFIX back to root:root."
 sudo mkdir -p "$PREFIX"
 sudo chown -R "$USER:$USER" "$PREFIX"
 

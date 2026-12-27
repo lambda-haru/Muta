@@ -7,6 +7,7 @@ export type InheritMode = 'off' | 'sandboxed_only' | 'all_ai_spawned';
 export type PolicyProfile = 'strict' | 'balanced' | 'autonomous';
 export type UiLanguage = 'auto' | 'ja' | 'en';
 export type SidebarMode = 'overlay' | 'push';
+export type BoostSandboxMode = 'follow_policy' | 'home_plus_policy' | 'unrestricted';
 
 export interface WindowInfo {
   id: number;
@@ -39,6 +40,11 @@ export interface PolicyConfig {
     driver: string;
     model: string;
     timeout_sec: number;
+    openai_base_url?: string;
+    claude_base_url?: string;
+  };
+  boost?: {
+    sandbox_mode: BoostSandboxMode;
   };
   directories: DirectoryRule[];
   console: {

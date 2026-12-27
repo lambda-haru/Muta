@@ -1,3 +1,4 @@
+import Clutter from 'gi://Clutter';
 import GLib from 'gi://GLib';
 import Meta from 'gi://Meta';
 import Shell from 'gi://Shell';
@@ -8,6 +9,7 @@ import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
 
 import { CompositorDbusService } from './compositorDbus.js';
 import { DaemonClient } from './daemonClient.js';
+import { tr } from './i18n.js';
 import { MutaSidebar } from './sidebar.js';
 import { WindowMenuPatch } from './windowMenuPatch.js';
 import { WindowOverlayManager } from './windowOverlay.js';
@@ -20,6 +22,12 @@ export default class MutaExtension extends Extension {
   private _sidebar: MutaSidebar | null = null;
   private _windowMenuPatch: WindowMenuPatch | null = null;
   private _indicator: any = null;
+  private _indicatorLabel: any = null;
+  private _displayWakeCaptureId = 0;
+  private _displayOff = false;
+  private _clamshellEnabled = false;
+  private _boostActive = false;
+  private _boostPaused = false;
   private _active = false;
 
   private _isMutaSession(): boolean {
@@ -27,6 +35,55 @@ export default class MutaExtension extends Extension {
     if (desktop.split(':').includes('Muta')) return true;
     if (GLib.getenv('MUTA_DEVKIT')) return true;
     return typeof (Meta.Window.prototype as any).get_ai_owner === 'function';
+  }
+
+  private _updateIndicator(): void {
+    if (!this._indicatorLabel || this._indicatorLabel.is_destroyed?.()) return;
+    const lang = this._sidebar?.getResolvedLang() ?? 'en';
+    if (this._boostActive) {
+      this._indicatorLabel.text = this._boostPaused
+        ? tr(lang, 'indicator.boost_paused')
+        : tr(lang, 'indicator.boost');
+      this._indicatorLabel.style_class = this._boostPaused
+        ? 'muta-indicator-boost-paused'
+        : 'muta-indicator-boost';
+    } else if (this._clamshellEnabled) {
+      this._indicatorLabel.text = tr(lang, 'indicator.clamshell');
+      this._indicatorLabel.style_class = 'muta-indicator-clamshell';
+    } else {
+      this._indicatorLabel.text = 'Muta';
+      this._indicatorLabel.style_class = '';
+    }
+  }
+
+  private _setDisplayWakeMonitor(active: boolean): void {
+    if (active && !this._displayWakeCaptureId) {
+      // Hardware seat0 events traverse global.stage; seat1 Wayland injection does NOT,
+      // so this wakes the display immediately on human input while letting AI run screen-off.
+      this._displayWakeCaptureId = global.stage.connect('captured-event', (_stage: any, event: any) => {
+        if (!this._displayOff) return Clutter.EVENT_PROPAGATE;
+        const et = event.type();
+        if (
+          et === Clutter.EventType.MOTION ||
+          et === Clutter.EventType.BUTTON_PRESS ||
+          et === Clutter.EventType.KEY_PRESS ||
+          et === Clutter.EventType.TOUCH_BEGIN
+        ) {
+          this._displayOff = false;
+          this._setDisplayWakeMonitor(false);
+          this._sidebar?.setPowerState(this._clamshellEnabled, false);
+          this._daemon?.setDisplayPowerSave(false).catch(() => {});
+        }
+        return Clutter.EVENT_PROPAGATE;
+      });
+    } else if (!active && this._displayWakeCaptureId) {
+      try {
+        global.stage.disconnect(this._displayWakeCaptureId);
+      } catch {
+        // Ignore
+      }
+      this._displayWakeCaptureId = 0;
+    }
   }
 
   override enable(): void {
@@ -49,6 +106,16 @@ export default class MutaExtension extends Extension {
       onWindowMapped: (metaWindow) => {
         this._sidebar?.handleWindowMapped(metaWindow);
       },
+      onBoostStateChanged: (active, paused) => {
+        this._boostActive = active;
+        this._boostPaused = paused;
+        this._sidebar?.setBoostState(active, paused);
+        this._daemon?.setBoostState(active, paused).catch(() => {});
+        this._updateIndicator();
+      },
+      shouldDeferBoostWindow: (win) => this._sidebar?.shouldDeferBoostWindow(win) ?? false,
+      onBoostActivated: (deferred) => this._sidebar?.handleBoostActivated(deferred),
+      onBoostDeactivated: () => this._sidebar?.handleBoostDeactivated(),
       onApprovalRequested: (req) => this._sidebar?.addApprovalRequest(req),
       onDisconnectPrompt: (reason, ids) => this._sidebar?.showDisconnectPrompt(reason, ids),
       onChatMessage: (role, text, meta) => this._sidebar?.appendChatMessage(role, text, meta),
@@ -61,8 +128,24 @@ export default class MutaExtension extends Extension {
     this._sidebar = new MutaSidebar(this._settings, this._compositor, this._daemon);
 
     this._daemon.connectSignals({
-      onPolicyChanged: (pol) => this._sidebar?.setPolicy(pol),
+      onPolicyChanged: (pol) => {
+        this._sidebar?.setPolicy(pol);
+        this._updateIndicator();
+      },
       onChatMessage: (role, text, meta) => this._sidebar?.appendChatMessage(role, text, meta),
+      onBoostStateChanged: (active, paused) => {
+        this._boostActive = active;
+        this._boostPaused = paused;
+        this._sidebar?.setBoostState(active, paused);
+        this._updateIndicator();
+      },
+      onPowerStateChanged: (clamshell, displayOff) => {
+        this._clamshellEnabled = clamshell;
+        this._displayOff = displayOff;
+        this._setDisplayWakeMonitor(displayOff);
+        this._sidebar?.setPowerState(clamshell, displayOff);
+        this._updateIndicator();
+      },
       onDaemonReady: () => this._sidebar?.refreshFromDaemon(),
     });
 
@@ -73,7 +156,8 @@ export default class MutaExtension extends Extension {
     this._windowMenuPatch.enable();
 
     this._indicator = new PanelMenu.Button(0.0, 'Muta AI Desktop', true);
-    this._indicator.add_child(new St.Label({ text: 'Muta', y_align: 2 }));
+    this._indicatorLabel = new St.Label({ text: 'Muta', y_align: 2 });
+    this._indicator.add_child(this._indicatorLabel);
     this._indicator.connect('button-press-event', () => {
       this._sidebar?.toggleVisibility();
     });
@@ -87,6 +171,7 @@ export default class MutaExtension extends Extension {
   override disable(): void {
     if (!this._active) return;
     this._active = false;
+    this._setDisplayWakeMonitor(false);
     const isSessionLock = Boolean(
       Main.sessionMode?.isLocked ||
       Main.sessionMode?.currentMode === 'unlock-dialog' ||
@@ -97,9 +182,10 @@ export default class MutaExtension extends Extension {
     this._windowMenuPatch = null;
     this._indicator?.destroy();
     this._indicator = null;
+    this._indicatorLabel = null;
     this._sidebar?.disable(isSessionLock);
     this._sidebar = null;
-    this._compositor?.disable();
+    this._compositor?.disable(isSessionLock);
     this._compositor = null;
     this._overlays?.disable();
     this._overlays = null;
@@ -114,7 +200,7 @@ export default class MutaExtension extends Extension {
       this._sidebar?.toggleVisibility();
     });
     Main.wm.addKeybinding('cycle-window-owner', this._settings, Meta.KeyBindingFlags.NONE, mode, () => {
-      this._compositor?.cycleFocusedWindowOwner();
+      this._sidebar?.cycleWindowOwnerViaHandover();
     });
     Main.wm.addKeybinding('emergency-stop', this._settings, Meta.KeyBindingFlags.NONE, mode, () => {
       this._compositor?.EmergencyResetSeat();

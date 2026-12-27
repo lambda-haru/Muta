@@ -1,7 +1,7 @@
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 
-import type { PolicyConfig, PolicyProfile } from './types.js';
+import type { BoostSandboxMode, PolicyConfig, PolicyProfile } from './types.js';
 
 const DAEMON_BUS = 'org.muta.AiDesktop.Daemon';
 const DAEMON_PATH = '/org/muta/AiDesktop/Daemon';
@@ -12,15 +12,21 @@ export class DaemonClient {
   private _nameWatchId = 0;
   private _onPolicyChanged?: (policy: PolicyConfig) => void;
   private _onChatMessage?: (role: string, text: string, meta: Record<string, string>) => void;
+  private _onBoostStateChanged?: (active: boolean, paused: boolean, sandboxMode: BoostSandboxMode) => void;
+  private _onPowerStateChanged?: (clamshell: boolean, displayOff: boolean) => void;
   private _onDaemonReady?: () => void;
 
   connectSignals(handlers: {
     onPolicyChanged?: (policy: PolicyConfig) => void;
     onChatMessage?: (role: string, text: string, meta: Record<string, string>) => void;
+    onBoostStateChanged?: (active: boolean, paused: boolean, sandboxMode: BoostSandboxMode) => void;
+    onPowerStateChanged?: (clamshell: boolean, displayOff: boolean) => void;
     onDaemonReady?: () => void;
   }): void {
     this._onPolicyChanged = handlers.onPolicyChanged;
     this._onChatMessage = handlers.onChatMessage;
+    this._onBoostStateChanged = handlers.onBoostStateChanged;
+    this._onPowerStateChanged = handlers.onPowerStateChanged;
     this._onDaemonReady = handlers.onDaemonReady;
 
     if (!this._nameWatchId) {
@@ -68,6 +74,44 @@ export class DaemonClient {
             this._onChatMessage?.(role, text, JSON.parse(metaJson || '{}'));
           } catch (e) {
             logError(e, 'Muta: Failed to parse ChatMessagePosted signal');
+          }
+        }
+      )
+    );
+
+    this._signalSubs.push(
+      Gio.DBus.session.signal_subscribe(
+        DAEMON_BUS,
+        DAEMON_IFACE,
+        'BoostStateChanged',
+        DAEMON_PATH,
+        null,
+        Gio.DBusSignalFlags.NONE,
+        (_conn: any, _sender: string, _path: string, _iface: string, _sig: string, params: any) => {
+          try {
+            const [active, paused, sandboxMode] = params.deepUnpack();
+            this._onBoostStateChanged?.(Boolean(active), Boolean(paused), String(sandboxMode) as BoostSandboxMode);
+          } catch (e) {
+            logError(e, 'Muta: Failed to parse BoostStateChanged signal');
+          }
+        }
+      )
+    );
+
+    this._signalSubs.push(
+      Gio.DBus.session.signal_subscribe(
+        DAEMON_BUS,
+        DAEMON_IFACE,
+        'PowerStateChanged',
+        DAEMON_PATH,
+        null,
+        Gio.DBusSignalFlags.NONE,
+        (_conn: any, _sender: string, _path: string, _iface: string, _sig: string, params: any) => {
+          try {
+            const [clamshell, displayOff] = params.deepUnpack();
+            this._onPowerStateChanged?.(Boolean(clamshell), Boolean(displayOff));
+          } catch (e) {
+            logError(e, 'Muta: Failed to parse PowerStateChanged signal');
           }
         }
       )
@@ -344,5 +388,34 @@ export class DaemonClient {
       'ResolveApproval',
       new GLib.Variant('(sbs)', [reqId, approved, JSON.stringify(options)])
     );
+  }
+
+  async setClamshellMode(enabled: boolean): Promise<boolean> {
+    const [ok] = await this._callAsync('SetClamshellMode', new GLib.Variant('(b)', [enabled]));
+    return Boolean(ok);
+  }
+
+  async setDisplayPowerSave(off: boolean): Promise<boolean> {
+    const [ok] = await this._callAsync('SetDisplayPowerSave', new GLib.Variant('(b)', [off]));
+    return Boolean(ok);
+  }
+
+  async getPowerState(): Promise<{ clamshell: boolean; displayOff: boolean }> {
+    const [clamshell, displayOff] = await this._callAsync('GetPowerState', null);
+    return { clamshell: Boolean(clamshell), displayOff: Boolean(displayOff) };
+  }
+
+  async getBoostState(): Promise<{ active: boolean; paused: boolean; sandboxMode: BoostSandboxMode }> {
+    const [active, paused, sandboxMode] = await this._callAsync('GetBoostState', null);
+    return {
+      active: Boolean(active),
+      paused: Boolean(paused),
+      sandboxMode: String(sandboxMode || 'follow_policy') as BoostSandboxMode,
+    };
+  }
+
+  async setBoostState(active: boolean, paused: boolean): Promise<boolean> {
+    const [ok] = await this._callAsync('SetBoostState', new GLib.Variant('(bb)', [active, paused]));
+    return Boolean(ok);
   }
 }

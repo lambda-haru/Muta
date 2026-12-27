@@ -30,6 +30,7 @@ def test_mcp_to_daemon_over_real_dbus(tmp_path: Path) -> None:
         audit=audit,
         chat_store_path=tmp_path / "chats.json",
         use_bwrap=False,
+        enforce_dbus_caller_auth=False,
     )
     daemon.start()
 
@@ -161,7 +162,15 @@ def test_mcp_to_daemon_over_real_dbus(tmp_path: Path) -> None:
         models_info = json.loads(models_raw)
         assert models_info["driver"] == "gemini-api"
         assert any(m["id"] == "gemini-2.5-pro@high" and m["effort"] == "High" for m in models_info["models"])
-        assert {d["name"] for d in models_info["drivers"]} == {"agy", "codex", "claude", "gemini-api", "mock"}
+        assert {d["name"] for d in models_info["drivers"]} == {
+            "agy",
+            "codex",
+            "claude",
+            "gemini-api",
+            "claude-api",
+            "openai-compat",
+            "mock",
+        }
 
         conn.call_sync(
             DAEMON_BUS_NAME,
@@ -294,6 +303,201 @@ def test_mcp_to_daemon_over_real_dbus(tmp_path: Path) -> None:
         t1_reloaded = reloaded.get_thread(t1["id"])
         assert t1_reloaded is not None
         assert t1_reloaded["backend_session_id"] == "agy-conv-uuid-1"
+
+        # 11. Boost Mode state, LaunchApp gating, screen redaction, and resource notifications
+        boost_initial = json.loads(mcp_server.resource_boost())
+        assert boost_initial["active"] is False
+        assert boost_initial["sandbox_mode"] == "follow_policy"
+
+        # LaunchApp denied while Boost OFF
+        launch_denied = json.loads(mcp_server.desktop_launch_app(command="true"))
+        assert launch_denied["error_code"] == "ERR_PERMISSION_DENIED"
+
+        # Enable Boost via D-Bus, verify resource & paused gating
+        conn.call_sync(
+            DAEMON_BUS_NAME,
+            "/org/muta/AiDesktop/Daemon",
+            DAEMON_BUS_NAME,
+            "SetBoostState",
+            GLib.Variant("(bb)", (True, True)),
+            None,
+            Gio.DBusCallFlags.NONE,
+            5000,
+            None,
+        )
+        launch_paused = json.loads(mcp_server.desktop_launch_app(command="true"))
+        assert launch_paused["error_code"] == "ERR_PAUSED_BY_USER"
+
+        # Unpause Boost & verify muta-settings is ALWAYS blocked even in unrestricted mode
+        pol_u = policy.config.to_dict()
+        pol_u["boost"] = {"sandbox_mode": "unrestricted"}
+        policy.update_from_dict(pol_u)
+        conn.call_sync(
+            DAEMON_BUS_NAME,
+            "/org/muta/AiDesktop/Daemon",
+            DAEMON_BUS_NAME,
+            "SetBoostState",
+            GLib.Variant("(bb)", (True, False)),
+            None,
+            Gio.DBusCallFlags.NONE,
+            5000,
+            None,
+        )
+        boost_on = json.loads(mcp_server.resource_boost())
+        assert boost_on == {"active": True, "paused": False, "sandbox_mode": "unrestricted"}
+
+        launch_protected = json.loads(mcp_server.desktop_launch_app(app_id="org.muta.AiDesktop.Settings"))
+        assert launch_protected["error_code"] == "ERR_PERMISSION_DENIED"
+
+        launch_ok = json.loads(mcp_server.desktop_launch_app(command="/bin/true"))
+        assert launch_ok["ok"] is True
+        assert launch_ok["sandbox_mode"] == "unrestricted"
+
+        # Power state D-Bus query
+        clamshell, disp_off = conn.call_sync(
+            DAEMON_BUS_NAME,
+            "/org/muta/AiDesktop/Daemon",
+            DAEMON_BUS_NAME,
+            "GetPowerState",
+            None,
+            None,
+            Gio.DBusCallFlags.NONE,
+            5000,
+            None,
+        ).unpack()
+        assert clamshell is False and disp_off is False
+
+        # Protected-window screenshot redaction (muta-settings rect blacked out)
+        import base64
+        import io
+        from PIL import Image
+
+        raw_img = Image.new("RGB", (60, 40), (255, 255, 255))
+        raw_buf = io.BytesIO()
+        raw_img.save(raw_buf, format="PNG")
+        b64_redacted, mime = mcp_server._redact_protected_rects_png(
+            raw_buf.getvalue(),
+            [{"x": 10, "y": 5, "width": 20, "height": 15}],
+            output_format="png",
+        )
+        assert mime == "image/png"
+        out_img = Image.open(io.BytesIO(base64.b64decode(b64_redacted)))
+        assert out_img.getpixel((15, 10)) == (0, 0, 0)
+        assert out_img.getpixel((2, 2)) == (255, 255, 255)
+
+        # Turn Boost OFF cleanly
+        conn.call_sync(
+            DAEMON_BUS_NAME,
+            "/org/muta/AiDesktop/Daemon",
+            DAEMON_BUS_NAME,
+            "SetBoostState",
+            GLib.Variant("(bb)", (False, False)),
+            None,
+            Gio.DBusCallFlags.NONE,
+            5000,
+            None,
+        )
+        assert json.loads(mcp_server.resource_boost())["active"] is False
+
+        # Verify GUI actions recorded into audit.jsonl (SEC-02)
+        audit_entries = audit.tail(limit=100)
+        assert any(e.get("category") == "gui" and e.get("action") == "batch_actions" for e in audit_entries)
+    finally:
+        daemon.stop()
+        GLib.idle_add(loop.quit)
+        thread.join(timeout=3.0)
+
+
+def test_dbus_caller_auth_blocks_untrusted_management_and_mcp_enforces_gui_policy(tmp_path: Path) -> None:
+    """SEC-10 & SEC-02: Privileged Daemon D-Bus methods reject untrusted callers; MCP enforces GUI policy."""
+    loop = GLib.MainLoop()
+    policy = PolicyEngine(tmp_path / "policy.toml")
+    work = tmp_path / "work"
+    work.mkdir()
+    policy.set_allowed_dirs([(str(work), "rw")])
+    audit = AuditLogger(tmp_path / "audit.jsonl")
+
+    daemon = MutaDaemonService(
+        policy=policy,
+        audit=audit,
+        chat_store_path=tmp_path / "chats.json",
+        use_bwrap=False,
+        enforce_dbus_caller_auth=True,
+    )
+    daemon.start()
+
+    thread = threading.Thread(target=loop.run, daemon=True)
+    thread.start()
+
+    try:
+        bridge = MutaDBusBridge()
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and not bridge._has_owner(DAEMON_BUS_NAME):
+            time.sleep(0.05)
+        assert bridge._has_owner(DAEMON_BUS_NAME)
+        mcp_server.set_bridge(bridge)
+
+        # Separate untrusted peer process must be rejected on privileged management methods (SEC-10)
+        import subprocess
+        import sys
+
+        probe = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                """
+import json
+from gi.repository import Gio, GLib
+conn = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+results = {}
+for method, sig, vals in (
+    ("SetPolicyProfile", "(s)", ("autonomous",)),
+    ("SetBoostState", "(bb)", (True, False)),
+    ("SetProviderApiKey", "(ss)", ("gemini", "stolen-key")),
+    ("SetAgentDriver", "(s)", ("mock",)),
+    ("ResolveApproval", "(sbs)", ("req_fake", True, "{}")),
+):
+    try:
+        conn.call_sync(
+            "org.muta.AiDesktop.Daemon",
+            "/org/muta/AiDesktop/Daemon",
+            "org.muta.AiDesktop.Daemon",
+            method,
+            GLib.Variant(sig, vals),
+            None,
+            Gio.DBusCallFlags.NONE,
+            3000,
+            None,
+        )
+        results[method] = "ALLOWED"
+    except GLib.Error as exc:
+        results[method] = exc.message or str(exc)
+print(json.dumps(results))
+""",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=True,
+        )
+        probe_res = json.loads(probe.stdout.strip())
+        for method, msg in probe_res.items():
+            assert "ERR_PERMISSION_DENIED" in msg, f"Privileged method {method} was not rejected: {msg}"
+
+        # Non-privileged MCP calls still work and enforce sensitive shortcuts / protected apps (SEC-02)
+        shortcut_res = json.loads(mcp_server.desktop_key_event(1234, ["Control_L", "q"]))
+        assert shortcut_res["error_code"] == "ERR_APPROVAL_REQUIRED"
+
+        global_sc_res = json.loads(mcp_server.desktop_global_shortcut(["Alt_L", "F4"]))
+        assert global_sc_res["error_code"] == "ERR_APPROVAL_REQUIRED"
+
+        pw_read_res = json.loads(mcp_server.desktop_get_a11y_tree(1234, app_id="org.keepassxc.KeePassXC"))
+        assert pw_read_res["error_code"] == "ERR_PERMISSION_DENIED"
+
+        # Audit log captured both dbus_auth denials and gui policy enforcement
+        entries = audit.tail(limit=50)
+        assert any(e.get("category") == "dbus_auth" and e.get("decision") == "deny" for e in entries)
+        assert any(e.get("category") == "gui" and e.get("action") == "key_event" for e in entries)
     finally:
         daemon.stop()
         GLib.idle_add(loop.quit)

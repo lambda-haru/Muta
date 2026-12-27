@@ -1,6 +1,6 @@
 # Muta — AI-Integrated Wayland Desktop Environment
 
-[![Version](https://img.shields.io/badge/version-0.2.2-blue.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.3.0-blue.svg)](CHANGELOG.md)
 [![License: GPL v2+](https://img.shields.io/badge/License-GPLv2%2B-green.svg)](LICENSE)
 [![GNOME / Mutter](https://img.shields.io/badge/Mutter%20%2F%20GNOME%20Shell-50.1-informational.svg)](patches/mutter/)
 
@@ -8,7 +8,7 @@
 
 **Muta** is a 4-layer, Mutter 50.1-based Wayland desktop environment for Linux where a **human (`seat0`)** and an **AI agent (`seat1`)** collaborate on the same desktop in parallel—without fighting over the mouse cursor, keyboard focus, or IME.
 
-> **Status (`v0.2.2`)**: Early public preview targeting **GNOME Shell / Mutter 50.1 (Wayland)**. Muta installs into an isolated prefix (`/opt/muta`) and registers its own GDM Wayland session (`Muta AI Desktop (Wayland)`), leaving your stock Ubuntu/GNOME session completely untouched.
+> **Status (`v0.3.0`)**: Early public preview targeting **GNOME Shell / Mutter 50.1 (Wayland)**. Muta installs into an isolated prefix (`/opt/muta`) and registers its own GDM Wayland session (`Muta AI Desktop (Wayland)`), leaving your stock Ubuntu/GNOME session completely untouched.
 
 ---
 
@@ -20,15 +20,19 @@
   - Assign any window to **`User`** (AI input blocked at compositor C-level; optional **`Read`** flag with a 3px green border for view-only access), **`AI`** (3px blue border; AI controls window while `seat0` keyboard/IME/hover focus stays off it—clicking only raises, moves, minimizes, or opens the safe WM menu, with resize/maximize/tile locked), or **`Shared`** (3px amber border; collaborative mode with automatic AI pause on human intervention and configurable inactivity auto-resume).
   - Manage ownership from the **sidebar** or directly from any window's **titlebar right-click menu (`Muta AI ▸`)**.
   - Instant emergency stop via **`Super+Shift+Escape`** or the red **`KILL`** button.
-- **Bubblewrap (`bwrap`) Isolated Console & Sandboxed App Handover**
-  - Built-in isolated PTY console (`console_exec` / `console_interactive` / `muta-attach`) with zero host `$HOME` exposure by default—only explicitly allowed folders are mounted (`rw` / `ro` / `deny`).
+- **Boost Mode (Full-Desktop AI Takeover)**
+  - Enable from the sidebar quick menu (`⋮`) to snapshot current ownership and temporarily hand all non-protected windows (`muta-settings` and denied password managers remain strictly protected) to `Shared` mode with global human-input pause/auto-resume and instant restoration on stop or `Super+Shift+Escape`.
+  - Unlocks full-desktop MCP tools (`desktop_launch_app`, `desktop_capture_screen` with automatic protected-window blackout, `desktop_window_manage`, `desktop_global_shortcut`) with configurable sandbox scope (`follow_policy`, `home_plus_policy`, or `unrestricted`) in `muta-settings`.
+- **Bubblewrap (`bwrap`) Isolated Console, FileChooser Portal & Sandboxed App Handover**
+  - Built-in isolated PTY console (`console_exec` / `console_interactive` / `muta-attach`) with zero host `$HOME` exposure by default—only explicitly allowed folders are mounted (`rw` / `ro` / `deny`), with on-demand sidebar approval (`RO/RW Temp/Persist`) and automatic `bwrap` remount + retry when a command references an unmounted path.
+  - Custom `xdg-desktop-portal` `FileChooser` backend (`muta.portal`, active only in the Muta session) transparently proxies `User` file dialogs to GNOME/GTK while restricting `AI`/`Shared` dialogs to a `bwrap`-jailed GTK4 picker showing only allowed directories.
   - Handing over high-privilege apps (Nautilus or terminal emulators such as Ptyxis) automatically detects the current directory (via `org.freedesktop.FileManager1` D-Bus / `/proc` / AT-SPI2) and seamlessly replaces the window with a **directory-scoped `bwrap` sandbox** (RW or RO): the original window is completely hidden at the compositor level (`inhibit_mapped` + `hide_from_window_list`, keeping Dock at a single window), survives screen lock/suspend, mirrors cleanly into `console_exec`, masks sensitive `$HOME` credential directories (`.ssh`, `.gnupg`, `.aws`, etc.), and checks for running foreground commands on reclaim.
-- **Native GNOME Shell Sidebar & Standalone GTK4/libadwaita Settings**
-  - Right-edge overlay/push sidebar revealed via **cursor push pressure (`Meta.Barrier` + `PressureBarrier`)** or the top-bar `Muta` indicator.
+- **Native GNOME Shell Sidebar, Power Controls & Standalone GTK4/libadwaita Settings**
+  - Right-edge overlay/push sidebar revealed via **cursor push pressure (`Meta.Barrier` + `PressureBarrier`)** or the top-bar `Muta` indicator, including **Clamshell (keep-awake)** and **Display Off** controls (screen turns off while AI keeps running, waking instantly on human `seat0` input).
   - Three tabs (**Windows** with live previews, **Console**, **Chat** with Markdown, thread history, IME-safe multi-line composer, and separated model + thinking-level selectors) with live English/Japanese UI switching, font scaling, and width adjustment.
-  - Standalone **`muta-settings`** app (hard-protected from AI read/input/handover) for policies, folder rules, command regex rules, sandbox masking, and AI platform selection (`agy`, `gemini-api`, `codex`, `claude`, `mock`).
+  - Standalone **`muta-settings`** app (hard-protected from AI read/input/handover) for policies, folder rules, command regex rules, Boost sandbox policy, sandbox masking, and AI platform selection (`agy`, `codex`, `claude`, `gemini-api`, `claude-api`, `openai-compat`, `mock`).
 - **Standard MCP Server (`muta-mcp`)**
-  - Exposes structured AT-SPI2 observation (with unconditional password field redaction), window capture (including composited right-click popups), batched GUI actions (`desktop_batch_actions`), isolated console execution, and approval prompts over stdio MCP.
+  - Exposes structured AT-SPI2 observation (with unconditional password field redaction), window capture (including composited right-click popups), batched GUI actions (`desktop_batch_actions`), isolated console execution, Boost full-desktop tools, approval prompts, and real-time `notifications/resources/updated` pushes over stdio MCP.
 
 ---
 
@@ -80,7 +84,7 @@ flowchart TB
 
 ```text
 Muta/
-├── VERSION                # Single source of truth for SemVer (currently 0.2.2)
+├── VERSION                # Single source of truth for SemVer (currently 0.3.0)
 ├── CHANGELOG.md           # Release history
 ├── LICENSE                # GNU General Public License v2.0 or later
 ├── docs/
@@ -213,13 +217,15 @@ Then:
 
 Open **Settings (⚙)** from the Muta sidebar (or run `.venv/bin/muta-settings`) and select your preferred AI platform under **AI Platform**:
 
-| Driver | Notes |
-|---|---|
-| `agy` | Google Antigravity CLI (`agy` in `PATH` / `~/.local/bin/agy`) with live model & thinking-level discovery |
-| `gemini-api` | Direct Gemini REST API with SSE streaming, live chat-model discovery (`GET /v1beta/models`), and per-generation thinking controls (API key stored in `~/.config/muta/gemini_api_key` with `0600` permissions) |
-| `codex` | OpenAI Codex CLI with live catalog / `/v1/models` discovery and reasoning effort controls |
-| `claude` | Anthropic Claude Code CLI with `/v1/models` discovery and `--effort` thinking controls |
-| `mock` | Local echo driver for offline UI/integration testing |
+| Driver | Category | Notes |
+|---|---|---|
+| `agy` | CLI (`bwrap`) | Google Antigravity CLI (`agy` in `PATH` / `~/.local/bin/agy`) running in an isolated neutral workspace with a Muta-only `xdg-dbus-proxy` and live model & thinking-level discovery |
+| `codex` | CLI (`bwrap`) | OpenAI Codex CLI running in `bwrap` + Muta-only `xdg-dbus-proxy`, with live catalog / `/v1/models` discovery, reasoning effort controls, and thread history injection |
+| `claude` | CLI (`bwrap`) | Anthropic Claude Code CLI running in `bwrap` + Muta-only `xdg-dbus-proxy`, restricted to `mcp__muta-desktop__*` (`--tools ""`) with per-thread `--resume`. *Note: for third-party harness usage, authenticating with `ANTHROPIC_API_KEY` (or using `claude-api`) is recommended; consumer Pro/Max OAuth may be restricted under Anthropic ToS.* |
+| `gemini-api` | API | Direct Gemini REST API with SSE streaming, native multimodal Muta tool calling, live chat-model discovery (`GET /v1beta/models`), and per-generation thinking controls (API key stored in `~/.config/muta/secrets/gemini_api_key` with `0600` permissions) |
+| `claude-api` | API | Direct Anthropic Messages API (`/v1/messages`) with native multimodal Muta tool calling, `/v1/models` discovery, configurable Base URL, and extended thinking budget controls (API key stored in `~/.config/muta/secrets/anthropic_api_key`, `0600`) |
+| `openai-compat` | API / Local | OpenAI-compatible & local LLM servers (`llama-server` `http://127.0.0.1:8080/v1`, Ollama `11434`, LM Studio `1234`, OpenAI `https://api.openai.com/v1`, or custom URL) with optional API key, `/v1/models` discovery, manual model override, and multimodal Muta tool calling |
+| `mock` | Mock | Local echo driver for offline UI/integration testing |
 
 To connect any external MCP-compatible client directly to Muta's Layer 4 MCP server, point it at `.venv/bin/muta-mcp` (see [.agents/mcp_config.json](.agents/mcp_config.json)):
 

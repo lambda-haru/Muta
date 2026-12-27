@@ -94,6 +94,8 @@ ai_seat_get_pointer (struct wl_client   *client,
                      uint32_t            id)
 {
   MetaWaylandSeat *seat = wl_resource_get_user_data (resource);
+  if (!seat || !seat->pointer)
+    return;
   meta_wayland_pointer_create_new_resource (seat->pointer, client, resource, id);
 }
 
@@ -103,6 +105,8 @@ ai_seat_get_keyboard (struct wl_client   *client,
                       uint32_t            id)
 {
   MetaWaylandSeat *seat = wl_resource_get_user_data (resource);
+  if (!seat || !seat->keyboard)
+    return;
   meta_wayland_keyboard_create_new_resource (seat->keyboard, client, resource, id);
 }
 
@@ -374,9 +378,6 @@ meta_ai_wayland_seat_new (MetaWaylandCompositor *compositor)
   meta_wayland_keyboard_enable (seat->keyboard);
   seat->capabilities = WL_SEAT_CAPABILITY_POINTER | WL_SEAT_CAPABILITY_KEYBOARD;
 
-  if (compositor && compositor->tablet_manager)
-    seat->tablet_seat = meta_wayland_tablet_manager_ensure_seat (compositor->tablet_manager, seat);
-
   ai_seat->pressed_buttons = g_array_new (FALSE, FALSE, sizeof (uint32_t));
   ai_seat->pressed_keys = g_array_new (FALSE, FALSE, sizeof (uint32_t));
 
@@ -400,10 +401,28 @@ meta_ai_wayland_seat_new (MetaWaylandCompositor *compositor)
 void
 meta_ai_wayland_seat_free (MetaAiWaylandSeat *ai_seat)
 {
+  struct wl_resource *res, *tmp;
+
   if (!ai_seat)
     return;
 
   meta_ai_wayland_seat_release_all (ai_seat);
+
+  wl_list_remove (&ai_seat->pointer_focus_destroy.link);
+  wl_list_init (&ai_seat->pointer_focus_destroy.link);
+  wl_list_remove (&ai_seat->keyboard_focus_destroy.link);
+  wl_list_init (&ai_seat->keyboard_focus_destroy.link);
+
+  /* Detach bound wl_seat client resources before freeing ai_seat so client
+   * teardown cannot dereference freed base_resource_list memory.
+   */
+  wl_resource_for_each_safe (res, tmp, &ai_seat->base.base_resource_list)
+    {
+      wl_list_remove (wl_resource_get_link (res));
+      wl_list_init (wl_resource_get_link (res));
+      wl_resource_set_user_data (res, NULL);
+      wl_resource_set_destructor (res, NULL);
+    }
 
   g_clear_pointer (&ai_seat->seat_global, wl_global_destroy);
   g_clear_pointer (&ai_seat->pressed_buttons, g_array_unref);

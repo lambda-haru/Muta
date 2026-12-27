@@ -7,6 +7,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-27
+
+### Added
+- **Boost Mode (Full-Desktop AI Control across Layers 1–4)**:
+  - Toggleable from the sidebar quick menu (`⋮`) with a confirmation card and prominent active/paused banner + top-bar badge (`Muta ⚡BOOST` / `Muta ⚡PAUSED`).
+  - Snapshots pre-Boost window ownership and switches all non-protected windows (excluding `muta-settings` and `app_read_rules`-denied password managers) to `OWNER_SHARED`, auto-enrolling newly mapped windows.
+  - Global human mediation: any human (`seat0`) input pauses all Boost windows together, supporting both manual Resume and inactivity auto-resume (`windows.shared_auto_resume_sec`); stopping Boost or pressing `Super+Shift+Escape` immediately restores the pre-Boost ownership snapshot.
+  - Configurable `boost.sandbox_mode` in `policy.toml` & `muta-settings` (`follow_policy` default, `home_plus_policy` adding `$HOME` RW with sensitive dir masking, or `unrestricted` disabling `bwrap` while keeping all hard security invariants).
+  - Four Boost-only MCP tools (`desktop_launch_app`, `desktop_capture_screen` with automatic `muta-settings` / protected-window blackout redaction, `desktop_window_manage`, `desktop_global_shortcut` honoring `gui.sensitive_shortcuts`) plus `desktop://boost` resource.
+- **Custom `FileChooser` Portal Backend (§3.3)**:
+  - Implemented `org.freedesktop.impl.portal.desktop.muta` (`muta-filechooser-portal`) + `muta.portal` / `Muta-portals.conf` installation in `scripts/install-session.sh`.
+  - Transparently proxies `OWNER_USER` requests to GNOME/GTK upstream portals while replacing `OWNER_AI`/`OWNER_SHARED` dialogs with a `bwrap`-sandboxed GTK4 restricted file picker exposing only policy-allowed directories and re-validating returned URIs.
+- **Single-Process Child Window Attribution (§2.4)**:
+  - Hooked `xdg_activation_v1` in Mutter Layer 1 (`meta-wayland-activation.c`) to propagate `OWNER_AI`/`OWNER_SHARED` from the requesting surface when `inherit_ai_spawned_windows != "off"`, plus recent-`seat1` PID attribution heuristic when `inherit_ai_spawned_windows == "all_ai_spawned"`.
+- **Clamshell Mode & Display PowerSaveMode UI (§5.1, §5.2)**:
+  - Added Clamshell (keep-awake) and Display Off (screen-off while AI continues running) toggles to the sidebar quick menu (`⋮`), top-bar Clamshell indicator (`Muta ☕`), and automatic display wake on any human (`seat0`) input while ignoring `seat1` AI input.
+- **`OWNER_SHARED` Passthrough Mode Wiring (§2.3)**:
+  - Wired `windows.shared_passthrough_apps` glob patterns in Layer 2 to call `MetaAiSeatManager.set_shared_mode(..., PASSTHROUGH)` so configured apps do not auto-pause AI on human input.
+- **Console Disallowed-Path Auto-Approval & Remount (§4.2)**:
+  - Added pre-execution path inspection and post-failure error detection in `ConsoleManager.exec`, surfacing an inline sidebar approval card (`RO (Temp)`, `RW (Temp)`, `RO (Persist)`, `RW (Persist)`, `Deny`), remounting `bwrap` preserving `cwd`, and automatically retrying the command.
+- **MCP Real-Time Resource Notifications (§7.3.A)**:
+  - Added background D-Bus signal listener in `muta-mcp` pushing real-time `notifications/resources/updated` (both `subscriptions/listen` and legacy `resources/subscribe`) on `WindowStateChanged`, `UserIntervened`, `PolicyChanged`, and `BoostStateChanged`.
+- **Expanded Direct API / Local LLM Drivers & Settings UI Redesign**:
+  - Added `claude-api` (Anthropic Messages API direct) and `openai-compat` (`llama-server`, Ollama, LM Studio, OpenAI, and custom endpoints with optional API key, `/v1/models` discovery, and manual model override) alongside `gemini-api`, sharing a unified 16-tool native Muta execution layer with multimodal screenshot vision support.
+  - Added `GetProviderApiKeyStatus`, `SetProviderApiKey`, `TestAgentConnection`, and `LogGuiAudit` D-Bus methods on `org.muta.AiDesktop.Daemon`.
+  - Redesigned `muta-settings` AI Platform page separating **CLI Agents** and **API / Local LLM** groups, removing the duplicate Gemini API key row, and adding contextual endpoint presets, Base URL, single-row API key management, manual model entry, and live connection testing.
+
+### Security
+- **CLI Agent OS Isolation (`SEC-01`)**: Isolated `agy`, `codex`, and `claude` CLI drivers inside `bubblewrap` (`bwrap`) with a neutral workspace (`~/.local/state/muta/agent-workspace`), `--clearenv`, privilege-escalation masking, and a method-allowlisted Muta-only `xdg-dbus-proxy` socket; restricted `claude` CLI with `--tools ""` and `--allowedTools "mcp__muta-desktop__*"` and JSON-escaped `codex` TOML `-c` arguments.
+- **Unified Policy & Audit Enforcement (`SEC-02`, `SEC-04`, `SEC-10`, `SEC-11`)**:
+  - Wired `window.read`, `gui.input`, `gui.shortcut` (with canonical shortcut normalization), and `HARD_PROTECTED_APPS` (`muta-settings`, `gcr-prompter`, `polkit` auth prompts) across Layer 1, Layer 2, Daemon, API tool execution, and Layer 4 MCP with audit logging (`audit.jsonl`).
+  - Enforced `PolicyEngine` + `AuditLogger` on `console_interactive` (`ConsoleSendInput`), multiline/flag-order command detection, `sudo`/`pkexec`/`su` binary masking, `--clearenv` in `console.py`, and initial `--unshare-net` + approval-gated network enablement for `console.network = "ask"`.
+  - Added Session D-Bus caller authentication (`enforce_dbus_caller_auth`) restricting privileged Daemon management methods to verified GNOME Shell / `muta-settings` callers.
+- **Expanded `$HOME` Masking, Clipboard, Screen Redaction, Portal & File Permissions (`SEC-03`, `SEC-05`, `SEC-06`, `SEC-07`, `SEC-08`, `SEC-09`, `SEC-12`)**:
+  - Unified `$HOME` RW sensitive masking across `console.py`, `sandbox_app.py`, and `file_chooser_portal.py`, adding shell rc / systemd / D-Bus / autostart / credential paths and blocking not-yet-existing sensitive paths.
+  - Strictly isolated `GetClipboard` / `SetClipboard` to `seat1` only; moved HiDPI-scaled blackout redaction (covering all mapped excluded windows, transient dialogs, and `Main.modalCount > 0` auth prompts) into Layer 2 `CaptureScreenAsync`.
+  - Added Layer 1 `xdg_foreign` lookup for Wayland `FileChooser` `wayland:<handle>` resolution with fail-closed fallback, routed `Super+Shift+A` through `HandoverManager`, enforced strict PID + geometry matching & collision rejection in AT-SPI2 (`a11y.py`), hardened `/opt/muta` to `root:root` (`go-w`) in `install-session.sh --system`, moved `run-devkit.sh` config to `$XDG_RUNTIME_DIR` (`0700`/`0600`), and enforced atomic `0700`/`0600` permissions on secrets, `policy.toml`, `audit.jsonl`, and `chats.json`.
+
+### Fixed
+- **Layer 1 Mutter C (`FUNC-01`, `FUNC-02`, `FUNC-03`, `FUNC-04`, `FUNC-06`)**: Added weak pointer + `meta_window_unmanage` cleanup for `ai_focus_window`, hooked `meta_ai_seat_manager_on_window_created` in `meta_display_notify_window_created`, detached `wl_seat` resources and removed dangling tablet seat registration in `meta_ai_wayland_seat_free`, normalized full-window captures to logical 1:1 HiDPI coordinates with scaled popup compositing, and separated global emergency kill lock from individual `OWNER_SHARED` resume.
+- **Layer 2 Shell Extension (`FUNC-05`, `FUNC-06`, `FUNC-07`, `FUNC-11`)**: Preserved and paused Boost mode & ownership snapshot across screen lock/unlock, fixed `__disconnect__` reclaim for sandboxed windows, attached `unmanaged` cleanup signals on directly launched sandbox windows, and deduplicated approval resolution logging.
+- **Layer 3 & Tooling (`FUNC-08`, `FUNC-09`, `FUNC-10`, `FUNC-12`)**: Added `session_id` validation, `bash -n` syntax pre-check, fast exit detection, and timeout session reset in `console.py`; fixed per-thread Claude `--resume` tracking, Codex thread history injection, concurrent submit cancellation, and Gemini `model_id` URL-quoting; added `Ctrl+H` hidden-files toggle (preserving sensitive masking) in restricted FileChooser picker; updated `scripts/bump-version.sh` to rebuild `shell-extension/dist/`.
+- Added comprehensive audit regression test suite (`daemon/tests/test_security_and_audit_fixes.py`, `docs/AUDIT.md`).
+
 ## [0.2.2] - 2026-12-27
 
 ### Fixed

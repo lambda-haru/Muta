@@ -88,6 +88,18 @@ gboolean meta_ai_seat_manager_resume_shared_window (MetaAiSeatManager *manager,
                                                     uint64_t           window_id);
 
 META_EXPORT
+gboolean meta_ai_seat_manager_pause_shared_window (MetaAiSeatManager *manager,
+                                                   uint64_t           window_id);
+
+META_EXPORT
+void meta_ai_seat_manager_set_inherit_mode (MetaAiSeatManager *manager,
+                                            int                mode);
+
+META_EXPORT
+void meta_ai_seat_manager_set_boost_active (MetaAiSeatManager *manager,
+                                            gboolean           active);
+
+META_EXPORT
 gboolean meta_ai_seat_manager_inject_pointer_move (MetaAiSeatManager  *manager,
                                                    uint64_t            window_id,
                                                    double              rel_x,
@@ -142,6 +154,10 @@ int meta_ai_seat_manager_capture_window_memfd (MetaAiSeatManager  *manager,
                                                uint32_t           *height,
                                                uint32_t           *stride,
                                                GError            **error);
+
+META_EXPORT
+uint64_t meta_ai_seat_manager_lookup_window_by_wayland_handle (MetaAiSeatManager *manager,
+                                                               const char        *handle);
 
 META_EXPORT
 void meta_ai_seat_manager_emergency_reset_seat (MetaAiSeatManager *manager);

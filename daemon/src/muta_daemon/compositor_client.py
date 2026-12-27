@@ -148,3 +148,21 @@ class CompositorClient:
         if not self.is_available():
             return
         self._call("EmergencyResetSeat")
+
+    def capture_screen(self, monitor_index: int = -1) -> tuple[bytes, list[dict[str, Any]]]:
+        import json
+
+        png_bytes, rects_json = self._call(
+            "CaptureScreen",
+            GLib.Variant("(i)", (int(monitor_index),)),
+            timeout_ms=15000,
+        )
+        rects = json.loads(str(rects_json) or "[]")
+        return bytes(png_bytes), rects if isinstance(rects, list) else []
+
+    def get_clipboard(self, mime: str = "text/plain;charset=utf-8") -> bytes:
+        (data,) = self._call("GetClipboard", GLib.Variant("(s)", (mime,)))
+        return bytes(data)
+
+    def set_clipboard(self, mime: str, data: bytes) -> None:
+        self._call("SetClipboard", GLib.Variant("(say)", (mime, list(data))))

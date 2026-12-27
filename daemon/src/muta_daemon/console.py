@@ -37,13 +37,56 @@ from .audit import AuditLogger
 from .errors import (
     ERR_APPROVAL_REQUIRED,
     ERR_BACKEND_UNAVAILABLE,
+    ERR_INVALID_ARGUMENT,
     ERR_NOT_FOUND,
     ERR_PERMISSION_DENIED,
     MutaError,
 )
-from .policy import DirectoryRule, PolicyConfig, PolicyEngine
+from .policy import (
+    DirectoryRule,
+    PolicyConfig,
+    PolicyEngine,
+    append_bwrap_directory_mounts,
+    mask_privilege_escalation_binaries,
+)
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[a-zA-Z]|\x1b\][^\x07]*\x07")
+_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,48}$")
+
+_NETWORK_CMD_HINTS = {
+    "curl",
+    "wget",
+    "ssh",
+    "scp",
+    "sftp",
+    "rsync",
+    "ping",
+    "nc",
+    "ncat",
+    "netcat",
+    "dig",
+    "nslookup",
+    "host",
+    "gh",
+    "telnet",
+    "ftp",
+}
+_NETWORK_ERR_RE = re.compile(
+    r"(?:Could not resolve host|Temporary failure in name resolution|Network is unreachable|"
+    r"Name or service not known|Failed to connect|Connection refused|nodename nor servname|"
+    r"getaddrinfo|Failed to establish a new connection|ENETUNREACH|EAI_AGAIN)",
+    re.IGNORECASE,
+)
+
+
+def _validate_session_id(session_id: str) -> str:
+    sid = (session_id or "default").strip() or "default"
+    if not _SESSION_ID_RE.match(sid) or sid in (".", ".."):
+        raise MutaError(
+            ERR_INVALID_ARGUMENT,
+            f"Invalid session_id '{session_id}': must match ^[A-Za-z0-9_.-]{{1,48}}$",
+        )
+    return sid
 
 
 def runtime_dir() -> Path:
@@ -51,6 +94,10 @@ def runtime_dir() -> Path:
     base = Path(xdg) if xdg else Path(f"/tmp/muta-runtime-{os.getuid()}")
     d = base / "muta"
     d.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(d, 0o700)
+    except OSError:
+        pass
     return d
 
 
@@ -82,6 +129,7 @@ def build_bwrap_argv(
     initial_cwd: str | None = None,
     shell_cmd: list[str] | None = None,
     extra_dirs: list[tuple[str, str]] | None = None,
+    allow_network: bool | None = None,
 ) -> list[str]:
     """Construct deterministic bwrap arguments enforcing PolicyConfig + active sandbox mounts."""
     bwrap = shutil.which("bwrap")
@@ -127,55 +175,35 @@ def build_bwrap_argv(
     if Path("/etc").is_dir():
         args.extend(["--ro-bind", "/etc", "/etc"])
 
-    # Network isolation toggle from flexible policy
-    if policy.console.network == "deny":
-        args.append("--unshare-net")
-    else:
+    # Mask privilege-escalation binaries inside the sandbox namespace
+    mask_privilege_escalation_binaries(args)
+
+    # Network isolation toggle: only "allow" (or explicit override after "ask" approval) shares net
+    net_enabled = allow_network if allow_network is not None else (policy.console.network == "allow")
+    if net_enabled:
         args.append("--share-net")
+    else:
+        args.append("--unshare-net")
 
     # Merge policy directory rules with active sandboxed GUI app directories.
-    # Sort shallowest-first, then rw -> ro -> deny so stricter rules override on equal paths.
     combined_rules: list[DirectoryRule] = list(policy.directories)
     for ep, em in extra_dirs or []:
         mode_val = "ro" if em == "ro" else "rw"
         combined_rules.append(DirectoryRule(path=ep, mode=mode_val))
 
+    first_allowed_dir, _home_covered = append_bwrap_directory_mounts(
+        args,
+        combined_rules,
+        home_dir=home_path,
+        mask_sensitive=policy.windows.mask_sensitive_home_dirs,
+        sensitive_home_dirs=policy.windows.sensitive_home_dirs,
+        allow_write=True,
+    )
+
     sorted_rules: list[DirectoryRule] = sorted(
         combined_rules,
         key=lambda r: (len(r.normalized_path().parts), _MODE_SORT_ORDER.get(r.mode, 9)),
     )
-    first_allowed_dir: str | None = None
-    home_covered = False
-    for rule in sorted_rules:
-        resolved = rule.normalized_path()
-        target = str(resolved)
-        if rule.mode == "deny":
-            # Mask excluded subdirectory with an empty read-only/tmpfs mount
-            if resolved.is_file():
-                args.extend(["--ro-bind", "/dev/null", target])
-            else:
-                args.extend(["--tmpfs", target])
-        elif resolved.exists():
-            if first_allowed_dir is None:
-                first_allowed_dir = target
-            flag = "--bind" if rule.mode == "rw" else "--ro-bind"
-            args.extend([flag, target, target])
-            try:
-                home_path.relative_to(resolved)
-                home_covered = True
-            except ValueError:
-                pass
-
-    # Auto-mask sensitive $HOME credential directories whenever $HOME (or an ancestor) is mounted
-    if home_covered and policy.windows.mask_sensitive_home_dirs:
-        for rel in policy.windows.sensitive_home_dirs:
-            sp = (home_path / rel).resolve(strict=False)
-            if not sp.exists():
-                continue
-            if sp.is_file():
-                args.extend(["--ro-bind", "/dev/null", str(sp)])
-            elif sp.is_dir():
-                args.extend(["--tmpfs", str(sp)])
 
     # Choose working directory inside the container
     cwd = initial_cwd
@@ -188,18 +216,25 @@ def build_bwrap_argv(
         cwd = first_allowed_dir or home_dir
 
     args.extend(["--chdir", cwd])
+    # Wipe ALL host environment variables (prevents API keys / DBUS / SSH_AUTH_SOCK leakage)
+    # and re-inject only a strict safe allowlist.
+    args.append("--clearenv")
+    safe_path = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
     args.extend([
-        "--unsetenv", "LD_PRELOAD",
-        "--unsetenv", "LD_LIBRARY_PATH",
-        "--unsetenv", "GI_TYPELIB_PATH",
+        "--setenv", "PATH", safe_path,
         "--setenv", "HOME", home_dir,
         "--setenv", "USER", user,
+        "--setenv", "LOGNAME", user,
         "--setenv", "TERM", "xterm-256color",
         "--setenv", "MUTA_SANDBOX", "1",
         "--setenv", "MUTA_SESSION_ID", session_id,
         "--setenv", "PS1", r"muta:\w\$ ",
         "--setenv", "PROMPT_COMMAND", r'printf "\033]0;Muta Console (%s): %s\007" "${MUTA_SESSION_ID:-default}" "$PWD"',
     ])
+    for locale_var in ("LANG", "LC_ALL", "LC_CTYPE", "TZ"):
+        val = os.environ.get(locale_var)
+        if val:
+            args.extend(["--setenv", locale_var, val])
 
     args.extend(shell_cmd or ["/bin/bash", "--norc", "--noprofile", "-i"])
     return args
@@ -226,11 +261,13 @@ class BwrapPtySession:
         initial_cwd: str | None = None,
         use_bwrap: bool = True,
         extra_dirs: list[tuple[str, str]] | None = None,
+        allow_network: bool | None = None,
     ) -> None:
-        self.session_id = session_id
+        self.session_id = _validate_session_id(session_id)
         self.created_at = time.time()
         self.cwd = initial_cwd or str(Path.home())
         self.use_bwrap = use_bwrap
+        self.allow_network = allow_network if allow_network is not None else (policy.console.network == "allow")
         self.extra_dirs: tuple[tuple[str, str], ...] = tuple(sorted(extra_dirs or []))
         self._closed = False
 
@@ -245,12 +282,21 @@ class BwrapPtySession:
         # Attached external terminal sockets (muta-attach / ptyxis)
         self._clients_lock = threading.Lock()
         self._clients: list[socket.socket] = []
-        self._sock_path = runtime_dir() / f"pty-{session_id}.sock"
+        self._sock_path = runtime_dir() / f"pty-{self.session_id}.sock"
         self._server_sock: socket.socket | None = None
 
-        self._start_process(policy, initial_cwd=initial_cwd, extra_dirs=list(self.extra_dirs))
-        self._start_reader_thread()
-        self._start_socket_server()
+        try:
+            self._start_process(
+                policy,
+                initial_cwd=initial_cwd,
+                extra_dirs=list(self.extra_dirs),
+                allow_network=self.allow_network,
+            )
+            self._start_reader_thread()
+            self._start_socket_server()
+        except Exception:
+            self.close()
+            raise
 
     @property
     def socket_path(self) -> Path:
@@ -265,6 +311,7 @@ class BwrapPtySession:
         *,
         initial_cwd: str | None,
         extra_dirs: list[tuple[str, str]] | None = None,
+        allow_network: bool | None = None,
     ) -> None:
         if self.use_bwrap:
             argv = build_bwrap_argv(
@@ -272,6 +319,7 @@ class BwrapPtySession:
                 session_id=self.session_id,
                 initial_cwd=initial_cwd,
                 extra_dirs=extra_dirs,
+                allow_network=allow_network,
             )
         else:
             argv = ["/bin/bash", "--norc", "--noprofile", "-i"]
@@ -443,6 +491,27 @@ class BwrapPtySession:
             if not self.is_alive():
                 raise MutaError(ERR_BACKEND_UNAVAILABLE, f"Session {self.session_id} exited")
 
+            # Pre-validate bash syntax without executing so unmatched quotes/braces
+            # fail fast instead of hanging in PS2 continuation until timeout_ms.
+            try:
+                syn = subprocess.run(
+                    ["/bin/bash", "-n"],
+                    input=f"{{\n{command}\n}}\n",
+                    capture_output=True,
+                    text=True,
+                    timeout=2,
+                )
+                if syn.returncode != 0:
+                    return ExecResult(
+                        exit_code=syn.returncode,
+                        stdout="",
+                        stderr=(syn.stderr or "Bash syntax error").strip(),
+                        cwd=self.cwd,
+                        timed_out=False,
+                    )
+            except Exception:
+                pass
+
             tok = uuid.uuid4().hex[:12]
             start_marker = f"__MUTA_START_{tok}__"
             stderr_marker = f"__MUTA_STDERR_{tok}__"
@@ -470,11 +539,15 @@ class BwrapPtySession:
             captured = ""
             end_re = re.compile(re.escape(end_prefix) + r"(\d+)__(.*?)__")
             timed_out = False
+            shell_exited = False
 
             while True:
                 with self._buf_cond:
                     _, captured = self.read_buffer_locked(start_seq)
                     if end_re.search(captured):
+                        break
+                    if not self.is_alive():
+                        shell_exited = True
                         break
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
@@ -482,8 +555,22 @@ class BwrapPtySession:
                         break
                     self._buf_cond.wait(timeout=min(remaining, 0.2))
 
+            if shell_exited and not end_re.search(captured):
+                cleaned = _clean_pty_text(captured)
+                if start_marker in cleaned:
+                    cleaned = cleaned.split(start_marker, 1)[1].lstrip("\r\n")
+                rc = self._proc.returncode if (self._proc and self._proc.returncode is not None) else 0
+                return ExecResult(
+                    exit_code=int(rc),
+                    stdout=cleaned.strip("\r\n"),
+                    stderr="",
+                    cwd=self.cwd,
+                    timed_out=False,
+                )
+
             if timed_out:
-                # Interrupt stuck command cleanly with Ctrl+C
+                # Interrupt stuck command and close session so late output/trapped-SIGINT
+                # processes cannot pollute subsequent exec_command calls.
                 try:
                     os.write(self._master_fd, b"\x03")
                 except OSError:
@@ -491,6 +578,7 @@ class BwrapPtySession:
                 cleaned = _clean_pty_text(captured)
                 if start_marker in cleaned:
                     cleaned = cleaned.split(start_marker, 1)[1].lstrip("\r\n")
+                self.close()
                 return ExecResult(
                     exit_code=124,
                     stdout=cleaned,
@@ -574,6 +662,199 @@ def _clean_pty_text(raw: str) -> str:
     return ANSI_RE.sub("", raw).replace("\r\n", "\n").replace("\r", "")
 
 
+import shlex
+
+_SYSTEM_READONLY_PREFIXES = (
+    "/usr",
+    "/bin",
+    "/sbin",
+    "/lib",
+    "/lib64",
+    "/etc",
+    "/dev",
+    "/proc",
+    "/sys",
+    "/tmp",
+    "/run",
+)
+
+_WRITE_CMD_HINTS = {
+    "rm",
+    "mv",
+    "cp",
+    "mkdir",
+    "rmdir",
+    "touch",
+    "tee",
+    "chmod",
+    "chown",
+    "ln",
+    "dd",
+    "truncate",
+    "install",
+    "unzip",
+    "tar",
+}
+
+_PATH_ERR_RE = re.compile(
+    r"(?:No such file or directory|Permission denied|Read-only file system|cannot access|cannot create|Not a directory)",
+    re.IGNORECASE,
+)
+_QUOTED_PATH_RE = re.compile(r"['\"`]((?:/|~/)[^'\"`\s]+)['\"`]|(?:^|[\s:])((?:/|~/)[^\s:'\"`;|&><()]+)")
+
+
+def _command_likely_writes(command: str) -> bool:
+    if any(op in command for op in (">", ">>", "sed -i", "git commit", "git checkout")):
+        return True
+    try:
+        tokens = shlex.split(command)
+    except ValueError:
+        tokens = command.split()
+    return any(Path(t).name in _WRITE_CMD_HINTS for t in tokens[:6] if not t.startswith("-"))
+
+
+def _mounted_mode_for_path(target: Path, rules: list[DirectoryRule]) -> str | None:
+    res = target.resolve(strict=False)
+    matched: str | None = None
+    for rule in rules:
+        rp = rule.normalized_path()
+        if res == rp or rp in res.parents:
+            matched = rule.mode
+    return matched
+
+
+def _is_system_prefix(path: Path) -> bool:
+    s = str(path)
+    return any(s == p or s.startswith(p + "/") for p in _SYSTEM_READONLY_PREFIXES)
+
+
+def _host_target_dir_for_token(raw_token: str, cwd: str) -> Path | None:
+    tok = raw_token.strip().strip("'\"`,;)")
+    if not tok or tok.startswith("-") or "://" in tok:
+        return None
+    if not (tok.startswith("/") or tok == "~" or tok.startswith("~/")):
+        return None
+    expanded = os.path.expanduser(tok)
+    cand = Path(expanded).resolve(strict=False)
+    if _is_system_prefix(cand):
+        return None
+    if cand.is_dir():
+        return cand
+    if cand.is_file():
+        return cand.parent
+    # New file being created inside an existing host directory
+    if cand.parent != cand and cand.parent.is_dir() and not _is_system_prefix(cand.parent):
+        return cand.parent
+    return None
+
+
+def detect_disallowed_paths_in_command(
+    command: str,
+    cwd: str,
+    mounted_rules: list[DirectoryRule],
+) -> list[tuple[Path, bool]]:
+    """Detect host paths referenced in `command` that are outside currently mounted bwrap rules."""
+    likely_write = _command_likely_writes(command)
+    try:
+        tokens = shlex.split(command)
+    except ValueError:
+        tokens = command.split()
+
+    # Also capture redirect targets like `> /path/to/file` or `cat</path/to/file`
+    extra_tokens: list[str] = []
+    for m in _QUOTED_PATH_RE.finditer(command):
+        g = m.group(1) or m.group(2)
+        if g:
+            extra_tokens.append(g)
+
+    sorted_rules = sorted(
+        mounted_rules,
+        key=lambda r: (len(r.normalized_path().parts), _MODE_SORT_ORDER.get(r.mode, 9)),
+    )
+
+    out: list[tuple[Path, bool]] = []
+    seen: set[str] = set()
+    for tok in [*tokens, *extra_tokens]:
+        # Split KEY=/path assignments
+        if "=" in tok and not tok.startswith("/"):
+            tok = tok.split("=", 1)[1]
+        host_dir = _host_target_dir_for_token(tok, cwd)
+        if host_dir is None:
+            continue
+        mode = _mounted_mode_for_path(host_dir, sorted_rules)
+        if mode == "rw" or (mode == "ro" and not likely_write):
+            continue
+        key = str(host_dir)
+        if key not in seen:
+            seen.add(key)
+            out.append((host_dir, likely_write))
+    return out
+
+
+def detect_disallowed_path_from_error(
+    command: str,
+    result: ExecResult,
+    mounted_rules: list[DirectoryRule],
+) -> list[tuple[Path, bool]]:
+    """Inspect failed command output for host paths blocked by bwrap isolation."""
+    if result.exit_code == 0:
+        return []
+    combined = f"{result.stderr}\n{result.stdout}"
+    if not _PATH_ERR_RE.search(combined):
+        return []
+    likely_write = _command_likely_writes(command) or ("read-only file system" in combined.lower())
+    sorted_rules = sorted(
+        mounted_rules,
+        key=lambda r: (len(r.normalized_path().parts), _MODE_SORT_ORDER.get(r.mode, 9)),
+    )
+    out: list[tuple[Path, bool]] = []
+    seen: set[str] = set()
+    for m in _QUOTED_PATH_RE.finditer(combined):
+        raw = m.group(1) or m.group(2)
+        if not raw:
+            continue
+        host_dir = _host_target_dir_for_token(raw, result.cwd)
+        if host_dir is None:
+            continue
+        mode = _mounted_mode_for_path(host_dir, sorted_rules)
+        if mode == "rw" or (mode == "ro" and not likely_write):
+            continue
+        key = str(host_dir)
+        if key not in seen:
+            seen.add(key)
+            out.append((host_dir, likely_write))
+    return out
+
+
+def _command_likely_needs_network(command: str) -> bool:
+    low = (command or "").lower()
+    if "http://" in low or "https://" in low or "git@" in low or "ssh://" in low:
+        return True
+    try:
+        tokens = shlex.split(command)
+    except ValueError:
+        tokens = command.split()
+    names = [Path(t).name.lower() for t in tokens if t and not t.startswith("-")]
+    if any(n in _NETWORK_CMD_HINTS for n in names):
+        return True
+    for i, tok in enumerate(names):
+        nxt = names[i + 1] if i + 1 < len(names) else ""
+        if tok == "git" and nxt in ("clone", "fetch", "pull", "push", "ls-remote"):
+            return True
+        if tok in ("pip", "pip3", "uv", "npm", "pnpm", "yarn", "cargo", "apt", "apt-get", "dnf", "pacman") and nxt in (
+            "install",
+            "add",
+            "sync",
+            "update",
+            "upgrade",
+            "download",
+            "publish",
+            "search",
+        ):
+            return True
+    return False
+
+
 class ConsoleManager:
     """Manages multiple persistent bwrap PTY sessions governed by PolicyEngine."""
 
@@ -584,11 +865,21 @@ class ConsoleManager:
         *,
         use_bwrap: bool = True,
         extra_dirs_provider: Callable[[], list[tuple[str, str]]] | None = None,
+        use_bwrap_provider: Callable[[], bool] | None = None,
+        path_approval_callback: Callable[[str, bool, str], tuple[bool, str, bool]] | None = None,
+        command_approval_callback: Callable[[str, str], bool | None] | None = None,
+        network_approval_callback: Callable[[str], tuple[bool, bool]] | None = None,
     ) -> None:
         self.policy = policy
         self.audit = audit
         self.use_bwrap = use_bwrap
         self._extra_dirs_provider = extra_dirs_provider
+        self._use_bwrap_provider = use_bwrap_provider
+        self._path_approval_callback = path_approval_callback
+        self._command_approval_callback = command_approval_callback
+        self._network_approval_callback = network_approval_callback
+        self._temp_extra_dirs: dict[str, str] = {}
+        self._temp_network_allowed = False
         self._lock = threading.RLock()
         self._sessions: dict[str, BwrapPtySession] = {}
         self.policy.add_listener(self._on_policy_changed)
@@ -596,16 +887,78 @@ class ConsoleManager:
     def set_extra_dirs_provider(self, provider: Callable[[], list[tuple[str, str]]] | None) -> None:
         self._extra_dirs_provider = provider
 
+    def set_use_bwrap_provider(self, provider: Callable[[], bool] | None) -> None:
+        self._use_bwrap_provider = provider
+
+    def set_path_approval_callback(
+        self, callback: Callable[[str, bool, str], tuple[bool, str, bool]] | None
+    ) -> None:
+        self._path_approval_callback = callback
+
+    def set_command_approval_callback(
+        self, callback: Callable[[str, str], bool | None] | None
+    ) -> None:
+        self._command_approval_callback = callback
+
+    def set_network_approval_callback(
+        self, callback: Callable[[str], tuple[bool, bool]] | None
+    ) -> None:
+        self._network_approval_callback = callback
+
+    def _effective_allow_network(self) -> bool:
+        net = self.policy.config.console.network
+        if net == "allow":
+            return True
+        if net == "ask":
+            return self._temp_network_allowed
+        return False
+
+    def add_temp_dir(self, path: str, mode: str = "ro") -> None:
+        """Add a session-temporary allowed mount and rebuild live bwrap sessions preserving cwd."""
+        resolved = str(Path(os.path.expanduser(path)).resolve(strict=False))
+        norm_mode = "rw" if mode == "rw" else "ro"
+        with self._lock:
+            if self._temp_extra_dirs.get(resolved) != "rw" or norm_mode == "rw":
+                self._temp_extra_dirs[resolved] = norm_mode
+        self.refresh_sandbox_mounts()
+
+    def _effective_use_bwrap(self) -> bool:
+        if not self.use_bwrap:
+            return False
+        if self._use_bwrap_provider is not None:
+            try:
+                return bool(self._use_bwrap_provider())
+            except Exception:
+                return self.use_bwrap
+        return self.use_bwrap
+
     def _current_extra_dirs(self) -> tuple[tuple[str, str], ...]:
-        if self._extra_dirs_provider is None:
-            return ()
-        try:
-            return tuple(sorted((str(p), str(m)) for p, m in self._extra_dirs_provider()))
-        except Exception:
-            return ()
+        merged: dict[str, str] = {}
+        if self._extra_dirs_provider is not None:
+            try:
+                for p, m in self._extra_dirs_provider():
+                    ps = str(p)
+                    ms = "rw" if str(m) == "rw" else "ro"
+                    if merged.get(ps) != "rw":
+                        merged[ps] = ms
+            except Exception:
+                pass
+        with self._lock:
+            for p, m in self._temp_extra_dirs.items():
+                if merged.get(p) != "rw":
+                    merged[p] = m
+        return tuple(sorted(merged.items()))
+
+    def _effective_mounted_rules(self) -> list[DirectoryRule]:
+        rules = list(self.policy.config.directories)
+        for p, m in self._current_extra_dirs():
+            rules.append(DirectoryRule(path=p, mode="rw" if m == "rw" else "ro"))
+        return rules
 
     def _reconfigure_sessions(self) -> None:
         extra = list(self._current_extra_dirs())
+        eff_bwrap = self._effective_use_bwrap()
+        eff_net = self._effective_allow_network()
         with self._lock:
             for sid, sess in list(self._sessions.items()):
                 prev_cwd = sess.cwd
@@ -614,46 +967,66 @@ class ConsoleManager:
                     sid,
                     self.policy.config,
                     initial_cwd=prev_cwd,
-                    use_bwrap=self.use_bwrap,
+                    use_bwrap=eff_bwrap,
                     extra_dirs=extra,
+                    allow_network=eff_net,
                 )
 
     def _on_policy_changed(self, _cfg: PolicyConfig) -> None:
+        if _cfg.console.network == "deny":
+            self._temp_network_allowed = False
         # Reconfigure live sessions so mount namespace / network changes take effect immediately
         self._reconfigure_sessions()
 
     def refresh_sandbox_mounts(self) -> None:
-        """Rebuild live console sessions when active sandboxed GUI app directories change."""
+        """Rebuild live console sessions when active sandbox mounts or bwrap mode change."""
         extra_tuple = self._current_extra_dirs()
+        eff_bwrap = self._effective_use_bwrap()
+        eff_net = self._effective_allow_network()
         with self._lock:
             for sid, sess in list(self._sessions.items()):
-                if sess.extra_dirs != extra_tuple:
+                if (
+                    sess.extra_dirs != extra_tuple
+                    or sess.use_bwrap != eff_bwrap
+                    or sess.allow_network != eff_net
+                ):
                     prev_cwd = sess.cwd
                     sess.close()
                     self._sessions[sid] = BwrapPtySession(
                         sid,
                         self.policy.config,
                         initial_cwd=prev_cwd,
-                        use_bwrap=self.use_bwrap,
+                        use_bwrap=eff_bwrap,
                         extra_dirs=list(extra_tuple),
+                        allow_network=eff_net,
                     )
 
     def get_or_create(self, session_id: str = "default") -> BwrapPtySession:
+        sid = _validate_session_id(session_id)
         extra_tuple = self._current_extra_dirs()
+        eff_bwrap = self._effective_use_bwrap()
+        eff_net = self._effective_allow_network()
         with self._lock:
-            sess = self._sessions.get(session_id)
-            if sess is None or not sess.is_alive() or sess.extra_dirs != extra_tuple:
+            sess = self._sessions.get(sid)
+            if (
+                sess is None
+                or not sess.is_alive()
+                or sess.extra_dirs != extra_tuple
+                or sess.use_bwrap != eff_bwrap
+                or sess.allow_network != eff_net
+            ):
                 prev_cwd = sess.cwd if sess is not None else None
                 if sess is not None:
                     sess.close()
                 sess = BwrapPtySession(
-                    session_id,
+                    sid,
                     self.policy.config,
                     initial_cwd=prev_cwd,
-                    use_bwrap=self.use_bwrap,
+                    use_bwrap=eff_bwrap,
                     extra_dirs=list(extra_tuple),
+                    allow_network=eff_net,
                 )
-                self._sessions[session_id] = sess
+                self._sessions[sid] = sess
             return sess
 
     def list_sessions(self) -> list[dict[str, Any]]:
@@ -677,6 +1050,7 @@ class ConsoleManager:
         *,
         approved: bool = False,
     ) -> ExecResult:
+        _validate_session_id(session_id)
         cfg = self.policy.config
         effective_timeout = timeout_ms if timeout_ms and timeout_ms > 0 else cfg.console.default_timeout_ms
 
@@ -685,11 +1059,146 @@ class ConsoleManager:
             self.audit.log("console", "exec", "deny", reason=ev.reason, detail={"session_id": session_id, "command": command})
             raise MutaError(ERR_PERMISSION_DENIED, ev.reason, {"rule": ev.rule_source})
         if ev.decision == "ask" and not approved:
-            self.audit.log("console", "exec", "ask", reason=ev.reason, detail={"session_id": session_id, "command": command})
-            raise MutaError(ERR_APPROVAL_REQUIRED, ev.reason, {"rule": ev.rule_source, "command": command})
+            if self._command_approval_callback is not None:
+                user_ok = self._command_approval_callback(command, ev.reason)
+                if user_ok is True:
+                    self.audit.log("console", "exec", "allow", actor="user", reason="Approved inline", detail={"session_id": session_id, "command": command})
+                elif user_ok is False:
+                    self.audit.log("console", "exec", "deny", actor="user", reason="Denied by user", detail={"session_id": session_id, "command": command})
+                    raise MutaError(ERR_PERMISSION_DENIED, f"Command denied by user: {ev.reason}", {"rule": ev.rule_source, "command": command})
+                else:
+                    self.audit.log("console", "exec", "ask", reason=ev.reason, detail={"session_id": session_id, "command": command})
+                    raise MutaError(ERR_APPROVAL_REQUIRED, ev.reason, {"rule": ev.rule_source, "command": command})
+            else:
+                self.audit.log("console", "exec", "ask", reason=ev.reason, detail={"session_id": session_id, "command": command})
+                raise MutaError(ERR_APPROVAL_REQUIRED, ev.reason, {"rule": ev.rule_source, "command": command})
 
         sess = self.get_or_create(session_id or "default")
+        prompted_paths: set[str] = set()
+
+        def _maybe_approve_paths(candidates: list[tuple[Path, bool]]) -> bool:
+            if not candidates or self._path_approval_callback is None:
+                return False
+            mounted_any = False
+            for host_dir, needs_write in candidates:
+                hstr = str(host_dir)
+                if hstr in prompted_paths:
+                    continue
+                prompted_paths.add(hstr)
+                # Respect explicit `deny` rule in policy.directories without bypassing it silently
+                approved_dir, granted_mode, persist = self._path_approval_callback(
+                    hstr, needs_write, command
+                )
+                if not approved_dir:
+                    self.audit.log(
+                        "console",
+                        "path_approval",
+                        "deny",
+                        detail={"session_id": sess.session_id, "path": hstr, "command": command},
+                    )
+                    raise MutaError(
+                        ERR_PERMISSION_DENIED,
+                        f"Access to disallowed path denied by user: {hstr}",
+                        {"path": hstr},
+                    )
+                norm_mode = "rw" if granted_mode == "rw" else "ro"
+                if persist:
+                    cur = list(self.policy.get_allowed_dirs())
+                    updated = [(p, m) for p, m in cur if str(Path(os.path.expanduser(p)).resolve(strict=False)) != hstr]
+                    updated.append((hstr, norm_mode))
+                    self.policy.set_allowed_dirs(updated)
+                else:
+                    self.add_temp_dir(hstr, norm_mode)
+                mounted_any = True
+            return mounted_any
+
+        def _maybe_approve_network() -> bool:
+            if (
+                self.policy.config.console.network != "ask"
+                or self._temp_network_allowed
+            ):
+                return False
+            if self._network_approval_callback is None:
+                self.audit.log(
+                    "console",
+                    "network_approval",
+                    "ask",
+                    detail={"session_id": sess.session_id, "command": command},
+                )
+                raise MutaError(
+                    ERR_APPROVAL_REQUIRED,
+                    "Console network access requires approval (console.network='ask')",
+                    {"command": command},
+                )
+            approved_net, persist_net = self._network_approval_callback(command)
+            if not approved_net:
+                self.audit.log(
+                    "console",
+                    "network_approval",
+                    "deny",
+                    actor="user",
+                    detail={"session_id": sess.session_id, "command": command},
+                )
+                raise MutaError(
+                    ERR_PERMISSION_DENIED,
+                    "Console network access denied by user",
+                    {"command": command},
+                )
+            self.audit.log(
+                "console",
+                "network_approval",
+                "allow",
+                actor="user",
+                detail={"session_id": sess.session_id, "command": command, "persist": persist_net},
+            )
+            if persist_net:
+                d = self.policy.config.to_dict()
+                d["console"]["network"] = "allow"
+                self.policy.update_from_dict(d)
+            else:
+                self._temp_network_allowed = True
+                self.refresh_sandbox_mounts()
+            return True
+
+        # 1. Pre-execution static path & network checks (§4.2, SEC-11)
+        if self._effective_use_bwrap() and self._path_approval_callback is not None:
+            pre_missing = detect_disallowed_paths_in_command(
+                command, sess.cwd, self._effective_mounted_rules()
+            )
+            if pre_missing and _maybe_approve_paths(pre_missing):
+                sess = self.get_or_create(session_id or "default")
+
+        if (
+            self.policy.config.console.network == "ask"
+            and not self._temp_network_allowed
+            and _command_likely_needs_network(command)
+        ):
+            if _maybe_approve_network():
+                sess = self.get_or_create(session_id or "default")
+
         res = sess.exec_command(command, timeout_ms=effective_timeout)
+
+        # 2. Post-failure disallowed-path / network detection + auto-remount & retry (§4.2)
+        if res.exit_code != 0 and not res.timed_out and self._effective_use_bwrap():
+            retried = False
+            if self._path_approval_callback is not None:
+                post_missing = detect_disallowed_path_from_error(
+                    command, res, self._effective_mounted_rules()
+                )
+                if post_missing and _maybe_approve_paths(post_missing):
+                    sess = self.get_or_create(session_id or "default")
+                    res = sess.exec_command(command, timeout_ms=effective_timeout)
+                    retried = True
+            if (
+                not retried
+                and self.policy.config.console.network == "ask"
+                and not self._temp_network_allowed
+                and _NETWORK_ERR_RE.search(f"{res.stderr}\n{res.stdout}")
+            ):
+                if _maybe_approve_network():
+                    sess = self.get_or_create(session_id or "default")
+                    res = sess.exec_command(command, timeout_ms=effective_timeout)
+
         self.audit.log(
             "console",
             "exec",
@@ -705,9 +1214,68 @@ class ConsoleManager:
         )
         return res
 
-    def send_input(self, session_id: str, data: str) -> None:
-        sess = self.get_or_create(session_id or "default")
+    def send_input(self, session_id: str, data: str, *, approved: bool = False) -> None:
+        sid = _validate_session_id(session_id or "default")
+        ev = self.policy.evaluate("console.exec", {"command": data})
+        if ev.decision == "deny":
+            self.audit.log(
+                "console",
+                "send_input",
+                "deny",
+                reason=ev.reason,
+                detail={"session_id": sid, "data": data[:240]},
+            )
+            raise MutaError(ERR_PERMISSION_DENIED, ev.reason, {"rule": ev.rule_source})
+        if ev.decision == "ask" and not approved:
+            if self._command_approval_callback is not None:
+                user_ok = self._command_approval_callback(data.strip() or repr(data), ev.reason)
+                if user_ok is True:
+                    self.audit.log(
+                        "console",
+                        "send_input",
+                        "allow",
+                        actor="user",
+                        reason="Approved inline",
+                        detail={"session_id": sid, "data": data[:240]},
+                    )
+                elif user_ok is False:
+                    self.audit.log(
+                        "console",
+                        "send_input",
+                        "deny",
+                        actor="user",
+                        reason="Denied by user",
+                        detail={"session_id": sid, "data": data[:240]},
+                    )
+                    raise MutaError(ERR_PERMISSION_DENIED, f"Interactive input denied by user: {ev.reason}")
+                else:
+                    self.audit.log(
+                        "console",
+                        "send_input",
+                        "ask",
+                        reason=ev.reason,
+                        detail={"session_id": sid, "data": data[:240]},
+                    )
+                    raise MutaError(ERR_APPROVAL_REQUIRED, ev.reason, {"rule": ev.rule_source})
+            else:
+                self.audit.log(
+                    "console",
+                    "send_input",
+                    "ask",
+                    reason=ev.reason,
+                    detail={"session_id": sid, "data": data[:240]},
+                )
+                raise MutaError(ERR_APPROVAL_REQUIRED, ev.reason, {"rule": ev.rule_source})
+
+        sess = self.get_or_create(sid)
         sess.send_input(data)
+        self.audit.log(
+            "console",
+            "send_input",
+            "allow",
+            reason=ev.reason,
+            detail={"session_id": sess.session_id, "bytes": len(data.encode("utf-8"))},
+        )
 
     def read_buffer(self, session_id: str, since_seq: int = 0) -> tuple[int, str]:
         with self._lock:

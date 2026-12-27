@@ -171,6 +171,8 @@ class A11yService:
         pid: int | None = None,
         title: str | None = None,
         app_id: str | None = None,
+        geometry: list[int] | None = None,
+        excluded_windows: list[dict[str, Any]] | None = None,
         diff_from: str | None = None,
         max_depth: int = 12,
         max_nodes: int = 250,
@@ -179,7 +181,13 @@ class A11yService:
 
         Returns (snapshot_id, tree_json, truncated).
         """
-        win_acc = self._find_window_accessible(pid=pid, title=title, app_id=app_id)
+        win_acc = self._find_window_accessible(
+            pid=pid,
+            title=title,
+            app_id=app_id,
+            geometry=geometry,
+            excluded_windows=excluded_windows,
+        )
         if win_acc is None:
             # No AT-SPI2 window found -> return vision fallback snapshot cleanly
             return self._store_empty_snapshot(window_id, reason="No matching AT-SPI2 accessible frame")
@@ -497,6 +505,8 @@ class A11yService:
         pid: int | None,
         title: str | None,
         app_id: str | None,
+        geometry: list[int] | None = None,
+        excluded_windows: list[dict[str, Any]] | None = None,
     ) -> Any:
         if not ATSPI_AVAILABLE:
             return None
@@ -504,18 +514,25 @@ class A11yService:
         if desktop is None:
             return None
 
-        best: Any = None
-        best_score = -1
+        target_geom = list(geometry) if (geometry and len(geometry) == 4) else None
+        candidates: list[tuple[int, int, str, list[int], Any]] = []
 
         for i in range(desktop.get_child_count()):
             app = desktop.get_child_at_index(i)
             if app is None:
                 continue
             try:
-                app_pid = app.get_process_id()
+                app_pid = int(app.get_process_id())
                 app_name = (app.get_name() or "").lower()
             except Exception:
                 continue
+
+            # When PID is known, strictly reject unrelated PIDs unless title+geometry match
+            # (prevents cross-window fallback onto an unrelated OWNER_USER instance).
+            pid_match = pid is not None and pid > 0 and app_pid == pid
+            if pid is not None and pid > 0 and not pid_match:
+                if not title:
+                    continue
 
             for j in range(app.get_child_count()):
                 win = app.get_child_at_index(j)
@@ -526,21 +543,60 @@ class A11yService:
                 except Exception:
                     wtitle = ""
 
+                wbounds = _get_extents_screen(win)
                 score = 0
-                if pid is not None and app_pid == pid:
+                if pid_match:
                     score += 10
                 if title and wtitle == title:
-                    score += 8
+                    score += 12
                 elif title and title.lower() in wtitle.lower():
                     score += 4
                 if app_id and app_id.lower().split(".")[-1] in app_name:
                     score += 3
 
-                if score > best_score and score > 0:
-                    best_score = score
-                    best = win
+                if target_geom and (wbounds[2] > 0 and wbounds[3] > 0):
+                    dw = abs(wbounds[2] - int(target_geom[2]))
+                    dh = abs(wbounds[3] - int(target_geom[3]))
+                    if dw <= 64 and dh <= 64:
+                        score += 10
+                        dx = abs(wbounds[0] - int(target_geom[0]))
+                        dy = abs(wbounds[1] - int(target_geom[1]))
+                        if dx <= 64 and dy <= 64 and (wbounds[0] != 0 or wbounds[1] != 0):
+                            score += 4
 
-        return best
+                # Require at least PID match or exact title match (never match on app_id suffix alone)
+                if score >= 10:
+                    candidates.append((score, app_pid, wtitle, wbounds, win))
+
+        if not candidates:
+            return None
+
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        best_score = candidates[0][0]
+        top_matches = [c for c in candidates if c[0] == best_score]
+
+        # If multiple accessible frames tie for the exact same PID/title/size (e.g., two Chrome
+        # windows with identical titles where one is OWNER_USER), fail safely to vision fallback.
+        if len(top_matches) > 1:
+            return None
+
+        _score, best_pid, best_title, best_bounds, best_win = top_matches[0]
+
+        # Guard against colliding with a known non-readable OWNER_USER window sharing the same PID
+        for ex in excluded_windows or []:
+            ex_pid = int(ex.get("pid") or 0)
+            ex_title = str(ex.get("title") or "")
+            if ex_pid > 0 and ex_pid == best_pid and ex_title and ex_title == best_title:
+                ex_geom = ex.get("geometry")
+                if not target_geom or not ex_geom or len(ex_geom) != 4:
+                    return None
+                if (
+                    abs(best_bounds[2] - int(ex_geom[2])) <= 64
+                    and abs(best_bounds[3] - int(ex_geom[3])) <= 64
+                ):
+                    return None
+
+        return best_win
 
 
 def _get_extents_screen(acc: Any) -> list[int]:

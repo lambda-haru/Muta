@@ -89,6 +89,11 @@ for readme_name in ("README.md", "README.ja.md"):
 print(f"Updated all manifests: {old_ver} -> {new_ver} (extension integer version={meta['version']})")
 PY
 
+if [[ -d "$ROOT_DIR/shell-extension/node_modules" ]] && command -v npm >/dev/null 2>&1; then
+  echo "Rebuilding shell-extension/dist/ to keep metadata.json and compiled JS in sync..."
+  npm --prefix "$ROOT_DIR/shell-extension" run build
+fi
+
 if [[ "$DO_TAG" == "--tag" ]]; then
   echo "Creating annotated git tag v$NEW_VER..."
   git -C "$ROOT_DIR" tag -a "v$NEW_VER" -m "Release v$NEW_VER"

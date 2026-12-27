@@ -18,6 +18,7 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 from gi.repository import Adw, Gio, GLib, Gtk  # noqa: E402
 
+from .agent_driver import OPENAI_COMPAT_PRESETS  # noqa: E402
 from .i18n import ResolvedLang, resolve_lang, tr  # noqa: E402
 
 DAEMON_BUS = "org.muta.AiDesktop.Daemon"
@@ -103,6 +104,22 @@ class _DaemonRpc:
         (ok,) = self.call("SetGeminiApiKey", GLib.Variant("(s)", (key,)))
         return bool(ok)
 
+    def get_provider_key_status(self, provider: str) -> bool:
+        (ok,) = self.call("GetProviderApiKeyStatus", GLib.Variant("(s)", (provider,)))
+        return bool(ok)
+
+    def set_provider_key(self, provider: str, key: str) -> bool:
+        (ok,) = self.call("SetProviderApiKey", GLib.Variant("(ss)", (provider, key)))
+        return bool(ok)
+
+    def test_agent_connection(self, driver_name: str) -> dict[str, Any]:
+        (raw,) = self.call(
+            "TestAgentConnection",
+            GLib.Variant("(s)", (driver_name,)),
+            timeout_ms=20000,
+        )
+        return json.loads(raw)
+
 
 class MutaSettingsWindow(Adw.ApplicationWindow):
     """5-category Adwaita Settings window with progressive disclosure and live ja/en i18n."""
@@ -114,7 +131,12 @@ class MutaSettingsWindow(Adw.ApplicationWindow):
         self._rpc = _DaemonRpc()
         self._policy: dict[str, Any] = {}
         self._models_info: dict[str, Any] = {"driver": "agy", "current_model": "", "models": [], "drivers": []}
-        self._gemini_key_configured = False
+        self._provider_keys_configured: dict[str, bool] = {
+            "gemini": False,
+            "anthropic": False,
+            "openai_compat": False,
+        }
+        self._last_test_status: dict[str, tuple[bool, str]] = {}
         self._daemon_online = True
         self._active_page = initial_page if any(c[0] == initial_page for c in _CATEGORIES) else "general"
         self._lang: ResolvedLang = "en"
@@ -156,10 +178,11 @@ class MutaSettingsWindow(Adw.ApplicationWindow):
                 self._models_info = self._rpc.list_agent_models(refresh=False)
             except Exception:
                 pass
-            try:
-                self._gemini_key_configured = self._rpc.get_gemini_key_status()
-            except Exception:
-                self._gemini_key_configured = False
+            for prov in ("gemini", "anthropic", "openai_compat"):
+                try:
+                    self._provider_keys_configured[prov] = self._rpc.get_provider_key_status(prov)
+                except Exception:
+                    self._provider_keys_configured[prov] = False
 
     def select_page(self, page_id: str) -> None:
         if any(c[0] == page_id for c in _CATEGORIES):
@@ -463,31 +486,40 @@ class MutaSettingsWindow(Adw.ApplicationWindow):
         return page
 
     # ------------------------------------------------------------------
-    # Page 2: AI Platform & Models (moved out of Sidebar Chat picker)
+    # Page 2: AI Platform & Models (CLI Agents vs API / Local LLM + Contextual Auth)
     # ------------------------------------------------------------------
     def _build_platform_page(self) -> Adw.PreferencesPage:
         page = Adw.PreferencesPage()
-        active_driver = str(self._models_info.get("driver") or self._policy.get("agent", {}).get("driver") or "agy")
+        agent_cfg = self._policy.setdefault("agent", {})
+        active_driver = str(self._models_info.get("driver") or agent_cfg.get("driver") or "agy")
         drivers = self._models_info.get("drivers") or [
-            {"name": "agy", "label": "Antigravity (agy)", "available": True, "hint": ""},
-            {"name": "codex", "label": "Codex CLI", "available": False, "hint": ""},
-            {"name": "claude", "label": "Claude Code", "available": False, "hint": ""},
-            {"name": "gemini-api", "label": "Gemini API", "available": False, "hint": ""},
-            {"name": "mock", "label": "Mock (Offline)", "available": True, "hint": ""},
+            {"name": "agy", "label": "Antigravity (agy)", "category": "cli", "available": True, "hint": ""},
+            {"name": "codex", "label": "Codex CLI", "category": "cli", "available": False, "hint": ""},
+            {"name": "claude", "label": "Claude Code", "category": "cli", "available": False, "hint": ""},
+            {"name": "gemini-api", "label": "Gemini API", "category": "api", "available": False, "hint": ""},
+            {"name": "claude-api", "label": "Claude API (Anthropic)", "category": "api", "available": False, "hint": ""},
+            {"name": "openai-compat", "label": "OpenAI-Compatible / Local LLM", "category": "api", "available": True, "hint": ""},
+            {"name": "mock", "label": "Mock (Offline)", "category": "mock", "available": True, "hint": ""},
         ]
 
-        grp_drv = Adw.PreferencesGroup(
-            title=self._t("plat.group.active"),
-            description=self._t("plat.group.active.desc"),
-        )
+        cli_drivers = [d for d in drivers if d.get("category") == "cli" or d.get("name") in ("agy", "codex", "claude")]
+        api_drivers = [d for d in drivers if d not in cli_drivers]
+
         first_radio: Gtk.CheckButton | None = None
-        for drv in drivers:
+
+        def _add_driver_row(group: Adw.PreferencesGroup, drv: dict[str, Any]) -> None:
+            nonlocal first_radio
             dname = str(drv["name"])
             dlabel = str(drv.get("label") or dname)
             avail = bool(drv.get("available"))
             hint = str(drv.get("hint") or "")
             row = Adw.ActionRow(title=dlabel)
-            if not avail and hint:
+            if dname == "claude":
+                row.set_subtitle(self._t("plat.claude_cli.note"))
+            elif dname == "openai-compat":
+                cur_url = str(agent_cfg.get("openai_base_url") or drv.get("base_url") or "http://127.0.0.1:8080/v1")
+                row.set_subtitle(cur_url)
+            elif not avail and hint:
                 row.set_subtitle(hint)
 
             radio = Gtk.CheckButton()
@@ -518,10 +550,224 @@ class MutaSettingsWindow(Adw.ApplicationWindow):
             badge.add_css_class("caption")
             badge.add_css_class("success" if avail else "dim-label")
             row.add_suffix(badge)
-            grp_drv.add(row)
-        page.add(grp_drv)
+            group.add(row)
 
-        # Default model for the selected platform
+        # Group 1: CLI Agents
+        grp_cli = Adw.PreferencesGroup(
+            title=self._t("plat.group.cli"),
+            description=self._t("plat.group.cli.desc"),
+        )
+        for drv in cli_drivers:
+            _add_driver_row(grp_cli, drv)
+        page.add(grp_cli)
+
+        # Group 2: API / Local LLM
+        grp_api = Adw.PreferencesGroup(
+            title=self._t("plat.group.api"),
+            description=self._t("plat.group.api.desc"),
+        )
+        for drv in api_drivers:
+            _add_driver_row(grp_api, drv)
+        page.add(grp_api)
+
+        # Group 3: Contextual Connection & Authentication for selected API driver
+        if active_driver in ("gemini-api", "claude-api", "openai-compat"):
+            grp_conn = Adw.PreferencesGroup(
+                title=self._t("plat.group.conn"),
+                description=self._t("plat.group.conn.desc"),
+            )
+
+            def _make_single_api_key_row(provider: str, title_key: str, *, optional: bool = False) -> Adw.PasswordEntryRow:
+                configured = bool(self._provider_keys_configured.get(provider, False))
+                key_row = Adw.PasswordEntryRow(title=self._t(title_key))
+                badge_text = (
+                    self._t("plat.key.saved_badge")
+                    if configured
+                    else (self._t("plat.key.optional_badge") if optional else self._t("plat.key.unset_badge"))
+                )
+                status_badge = Gtk.Label(label=badge_text)
+                status_badge.add_css_class("caption")
+                status_badge.add_css_class("success" if configured else "dim-label")
+                status_badge.set_valign(Gtk.Align.CENTER)
+                key_row.add_suffix(status_badge)
+
+                save_btn = Gtk.Button(label=self._t("plat.gemini_key.save"))
+                save_btn.set_valign(Gtk.Align.CENTER)
+                save_btn.add_css_class("suggested-action")
+
+                def _save_key(_b: Gtk.Button) -> None:
+                    val = key_row.get_text().strip()
+                    if not val or not self._daemon_online:
+                        return
+                    try:
+                        self._rpc.set_provider_key(provider, val)
+                        key_row.set_text("")
+                        self._provider_keys_configured[provider] = True
+                        self._models_info = self._rpc.list_agent_models(refresh=True)
+                        self._show_toast(self._t("status.saved"))
+                        self._rebuild_ui()
+                    except Exception as exc:
+                        self._show_toast(str(exc))
+
+                save_btn.connect("clicked", _save_key)
+                key_row.add_suffix(save_btn)
+
+                if configured:
+                    clear_btn = Gtk.Button(label=self._t("plat.gemini_key.clear"))
+                    clear_btn.set_valign(Gtk.Align.CENTER)
+                    clear_btn.add_css_class("destructive-action")
+
+                    def _clear_key(_b: Gtk.Button) -> None:
+                        if not self._daemon_online:
+                            return
+                        try:
+                            self._rpc.set_provider_key(provider, "")
+                            self._provider_keys_configured[provider] = False
+                            self._models_info = self._rpc.list_agent_models(refresh=False)
+                            self._rebuild_ui()
+                        except Exception as exc:
+                            self._show_toast(str(exc))
+
+                    clear_btn.connect("clicked", _clear_key)
+                    key_row.add_suffix(clear_btn)
+                return key_row
+
+            if active_driver == "gemini-api":
+                grp_conn.add(_make_single_api_key_row("gemini", "plat.gemini_key.title"))
+
+            elif active_driver == "claude-api":
+                url_row = Adw.EntryRow(title=self._t("plat.base_url.title"))
+                url_row.set_text(str(agent_cfg.get("claude_base_url") or "https://api.anthropic.com"))
+                save_url_btn = Gtk.Button(label=self._t("plat.base_url.save"))
+                save_url_btn.set_valign(Gtk.Align.CENTER)
+
+                def _save_claude_url(_w: Any) -> None:
+                    val = url_row.get_text().strip() or "https://api.anthropic.com"
+                    self._policy.setdefault("agent", {})["claude_base_url"] = val
+                    self._save_policy(toast=True)
+                    if self._daemon_online:
+                        try:
+                            self._models_info = self._rpc.list_agent_models(refresh=True)
+                            self._rebuild_ui()
+                        except Exception:
+                            pass
+
+                save_url_btn.connect("clicked", _save_claude_url)
+                url_row.connect("entry-activated", _save_claude_url)
+                url_row.add_suffix(save_url_btn)
+                grp_conn.add(url_row)
+                grp_conn.add(_make_single_api_key_row("anthropic", "plat.anthropic_key.title"))
+
+            elif active_driver == "openai-compat":
+                cur_url = str(agent_cfg.get("openai_base_url") or "http://127.0.0.1:8080/v1").strip()
+                preset_opts: list[tuple[str, str]] = [
+                    (url, label) for _pid, label, url in OPENAI_COMPAT_PRESETS
+                ] + [("__custom__", self._t("plat.preset.custom"))]
+                selected_preset = cur_url if any(u == cur_url for u, _ in preset_opts) else "__custom__"
+
+                def _on_preset(val: str) -> None:
+                    if val == "__custom__":
+                        return
+                    self._policy.setdefault("agent", {})["openai_base_url"] = val
+                    self._save_policy(toast=True)
+                    if self._daemon_online:
+                        try:
+                            self._models_info = self._rpc.list_agent_models(refresh=True)
+                            self._rebuild_ui()
+                        except Exception:
+                            self._rebuild_ui()
+
+                grp_conn.add(
+                    self._make_combo_row(
+                        self._t("plat.preset.title"),
+                        preset_opts,
+                        selected_preset,
+                        _on_preset,
+                    )
+                )
+
+                url_row = Adw.EntryRow(title=self._t("plat.base_url.title"))
+                url_row.set_text(cur_url)
+                save_url_btn = Gtk.Button(label=self._t("plat.base_url.save"))
+                save_url_btn.set_valign(Gtk.Align.CENTER)
+
+                def _save_openai_url(_w: Any) -> None:
+                    val = url_row.get_text().strip() or "http://127.0.0.1:8080/v1"
+                    self._policy.setdefault("agent", {})["openai_base_url"] = val
+                    self._save_policy(toast=True)
+                    if self._daemon_online:
+                        try:
+                            self._models_info = self._rpc.list_agent_models(refresh=True)
+                            self._rebuild_ui()
+                        except Exception:
+                            self._rebuild_ui()
+
+                save_url_btn.connect("clicked", _save_openai_url)
+                url_row.connect("entry-activated", _save_openai_url)
+                url_row.add_suffix(save_url_btn)
+                grp_conn.add(url_row)
+
+                grp_conn.add(_make_single_api_key_row("openai_compat", "plat.openai_key.title", optional=True))
+
+                manual_row = Adw.EntryRow(title=self._t("plat.model.manual"))
+                manual_row.set_text(str(self._models_info.get("current_model") or ""))
+                apply_model_btn = Gtk.Button(label=self._t("plat.model.apply"))
+                apply_model_btn.set_valign(Gtk.Align.CENTER)
+
+                def _apply_manual_model(_w: Any) -> None:
+                    mid = manual_row.get_text().strip()
+                    if not self._daemon_online:
+                        return
+                    try:
+                        self._suppress_external_until += 1
+                        self._rpc.set_agent_model(mid)
+                        self._models_info = self._rpc.list_agent_models(refresh=False)
+                        self._policy.setdefault("agent", {})["model"] = mid
+                        self._show_toast(self._t("status.saved"))
+                        self._rebuild_ui()
+                    except Exception as exc:
+                        self._show_toast(str(exc))
+
+                apply_model_btn.connect("clicked", _apply_manual_model)
+                manual_row.connect("entry-activated", _apply_manual_model)
+                manual_row.add_suffix(apply_model_btn)
+                grp_conn.add(manual_row)
+
+            # Connection Test row
+            test_row = Adw.ActionRow(title=self._t("plat.test.title"))
+            prev_test = self._last_test_status.get(active_driver)
+            if prev_test is not None:
+                ok_flag, msg_txt = prev_test
+                test_row.set_subtitle(msg_txt)
+                test_row.add_css_class("success" if ok_flag else "error")
+
+            test_btn = Gtk.Button(label=self._t("plat.test.btn"))
+            test_btn.set_valign(Gtk.Align.CENTER)
+
+            def _run_test(_b: Gtk.Button, drv_name: str = active_driver) -> None:
+                if not self._daemon_online:
+                    return
+                test_btn.set_sensitive(False)
+                test_row.set_subtitle(self._t("plat.test.running"))
+
+                def _worker() -> None:
+                    try:
+                        res = self._rpc.test_agent_connection(drv_name)
+                        ok = bool(res.get("ok"))
+                        msg = str(res.get("message") or ("OK" if ok else "Failed"))
+                        info = self._rpc.list_agent_models(refresh=False) if ok else None
+                        GLib.idle_add(self._apply_connection_test_result, drv_name, ok, msg, info)
+                    except Exception as exc:
+                        GLib.idle_add(self._apply_connection_test_result, drv_name, False, str(exc), None)
+
+                threading.Thread(target=_worker, daemon=True).start()
+
+            test_btn.connect("clicked", _run_test)
+            test_row.add_suffix(test_btn)
+            grp_conn.add(test_row)
+            page.add(grp_conn)
+
+        # Group 4: Default model & execution timeout
         grp_model = Adw.PreferencesGroup(title=self._t("plat.group.model"))
         models = self._models_info.get("models") or [{"id": "", "label": "Auto (Default)"}]
         cur_model = str(self._models_info.get("current_model") or "")
@@ -560,68 +806,15 @@ class MutaSettingsWindow(Adw.ApplicationWindow):
         refresh_btn.connect("clicked", _refresh_models)
         model_row.add_suffix(refresh_btn)
         grp_model.add(model_row)
-        page.add(grp_model)
-
-        # Progressive Disclosure: Advanced (Gemini API Key & Timeout)
-        grp_adv = Adw.PreferencesGroup()
-        exp = Adw.ExpanderRow(title=self._t("plat.adv.title"), subtitle=self._t("plat.adv.sub"))
-
-        key_row = Adw.PasswordEntryRow(title=self._t("plat.gemini_key.title"))
-        key_status = Gtk.Label(
-            label=self._t("plat.gemini_key.saved") if self._gemini_key_configured else self._t("plat.gemini_key.unset")
-        )
-        key_status.add_css_class("caption")
-        key_status.add_css_class("success" if self._gemini_key_configured else "dim-label")
-
-        save_key_btn = Gtk.Button(label=self._t("plat.gemini_key.save"))
-        save_key_btn.set_valign(Gtk.Align.CENTER)
-        save_key_btn.add_css_class("suggested-action")
-
-        def _save_key(_b: Gtk.Button) -> None:
-            val = key_row.get_text().strip()
-            if not val or not self._daemon_online:
-                return
-            try:
-                self._rpc.set_gemini_key(val)
-                key_row.set_text("")
-                self._gemini_key_configured = True
-                self._models_info = self._rpc.list_agent_models(refresh=False)
-                self._show_toast(self._t("status.saved"))
-                self._rebuild_ui()
-            except Exception as exc:
-                self._show_toast(str(exc))
-
-        save_key_btn.connect("clicked", _save_key)
-        key_row.add_suffix(save_key_btn)
-        if self._gemini_key_configured:
-            clear_btn = Gtk.Button(label=self._t("plat.gemini_key.clear"))
-            clear_btn.set_valign(Gtk.Align.CENTER)
-            clear_btn.add_css_class("destructive-action")
-
-            def _clear_key(_b: Gtk.Button) -> None:
-                if not self._daemon_online:
-                    return
-                self._rpc.set_gemini_key("")
-                self._gemini_key_configured = False
-                self._models_info = self._rpc.list_agent_models(refresh=False)
-                self._rebuild_ui()
-
-            clear_btn.connect("clicked", _clear_key)
-            key_row.add_suffix(clear_btn)
-
-        status_row = Adw.ActionRow(title=self._t("plat.gemini_key.title"))
-        status_row.add_suffix(key_status)
-        exp.add_row(status_row)
-        exp.add_row(key_row)
 
         def _set_timeout(val: int) -> None:
             self._policy.setdefault("agent", {})["timeout_sec"] = val
             self._save_policy()
 
-        exp.add_row(
+        grp_model.add(
             self._make_spin_row(
                 self._t("plat.timeout.title"),
-                int(self._policy.get("agent", {}).get("timeout_sec", 0)),
+                int(agent_cfg.get("timeout_sec", 0)),
                 0,
                 7200,
                 30,
@@ -629,9 +822,18 @@ class MutaSettingsWindow(Adw.ApplicationWindow):
                 subtitle=self._t("plat.timeout.sub"),
             )
         )
-        grp_adv.add(exp)
-        page.add(grp_adv)
+        page.add(grp_model)
         return page
+
+    def _apply_connection_test_result(
+        self, driver_name: str, ok: bool, message: str, info: dict[str, Any] | None
+    ) -> bool:
+        self._last_test_status[driver_name] = (ok, message)
+        if info is not None:
+            self._models_info = info
+        self._show_toast(message)
+        self._rebuild_ui()
+        return False
 
     def _apply_refreshed_models(self, info: dict[str, Any]) -> bool:
         self._models_info = info
@@ -969,6 +1171,27 @@ class MutaSettingsWindow(Adw.ApplicationWindow):
         )
         grp_mask.add(exp)
         page.add(grp_mask)
+
+        # Boost Mode sandbox policy
+        boost = self._policy.setdefault("boost", {})
+        grp_boost = Adw.PreferencesGroup(
+            title=self._t("boost.group.title"),
+            description=self._t("boost.group.desc"),
+        )
+        grp_boost.add(
+            self._make_combo_row(
+                self._t("boost.sandbox.title"),
+                [
+                    ("follow_policy", self._t("boost.sandbox.follow")),
+                    ("home_plus_policy", self._t("boost.sandbox.home")),
+                    ("unrestricted", self._t("boost.sandbox.unrestricted")),
+                ],
+                str(boost.get("sandbox_mode", "follow_policy")),
+                lambda v: (boost.__setitem__("sandbox_mode", v), self._save_policy()),
+                subtitle=self._t("boost.sandbox.sub"),
+            )
+        )
+        page.add(grp_boost)
         return page
 
     # ------------------------------------------------------------------

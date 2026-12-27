@@ -46,8 +46,15 @@ case "$MODE" in
     exec dbus-run-session -- gnome-shell --wayland --devkit
     ;;
   full)
-    DEVKIT_CFG="/tmp/muta-devkit-config"
-    mkdir -p "$DEVKIT_CFG/glib-2.0/settings"
+    RUNTIME_BASE="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+    if [[ ! -d "$RUNTIME_BASE" || ! -w "$RUNTIME_BASE" ]]; then
+      RUNTIME_BASE="$(mktemp -d -t muta-devkit-XXXXXX)"
+      chmod 700 "$RUNTIME_BASE"
+    fi
+    DEVKIT_CFG="$RUNTIME_BASE/muta-devkit-config"
+    mkdir -p -m 700 "$DEVKIT_CFG"
+    chmod 700 "$DEVKIT_CFG"
+    mkdir -p -m 700 "$DEVKIT_CFG/glib-2.0/settings"
     # Preserve host XDG user-dirs so desktop/file-manager paths match the user's real session
     cp -f "$HOME/.config/user-dirs.dirs" "$DEVKIT_CFG/user-dirs.dirs" 2>/dev/null || true
     cp -f "$HOME/.config/user-dirs.locale" "$DEVKIT_CFG/user-dirs.locale" 2>/dev/null || true
@@ -97,7 +104,8 @@ print(repr(exts))
       set -e
       ROOT_DIR="'"$ROOT_DIR"'"
       GIR_REDIRECT_SO="'"$GIR_REDIRECT_SO"'"
-      printf "export DBUS_SESSION_BUS_ADDRESS=%q\n" "$DBUS_SESSION_BUS_ADDRESS" > /tmp/muta-devkit-config/dbus.env
+      DEVKIT_CFG="'"$DEVKIT_CFG"'"
+      (umask 077 && printf "export DBUS_SESSION_BUS_ADDRESS=%q\n" "$DBUS_SESSION_BUS_ADDRESS" > "$DEVKIT_CFG/dbus.env")
       # Run muta-daemon WITHOUT LD_PRELOAD so child processes / bwrap stay clean
       env -u LD_PRELOAD "$ROOT_DIR/.venv/bin/muta-daemon" --policy "$HOME/.config/muta/policy.toml" &
       DAEMON_PID=$!

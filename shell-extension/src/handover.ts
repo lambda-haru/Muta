@@ -14,6 +14,7 @@ export interface SandboxWindowMeta {
   originalWindowId: number;
   originalMetaWindow: any | null;
   sandboxMetaWindow?: any | null;
+  createdByBoost?: boolean;
   lastX: number;
   lastY: number;
   positionSignalId?: number;
@@ -34,6 +35,7 @@ interface PendingSwap {
   targetOwner: AiOwner;
   originalWindowId: number;
   originalMetaWindow: any;
+  createdByBoost?: boolean;
   rect: [number, number, number, number];
 }
 
@@ -272,7 +274,8 @@ export class HandoverManager {
     kind: string,
     targetDir: string,
     dirMode: SandboxDirMode,
-    targetOwner: AiOwner
+    targetOwner: AiOwner,
+    createdByBoost = false
   ): Promise<void> {
     // Hide the original window from the window list BEFORE spawning the sandboxed
     // window so when the sandboxed window maps and ShellApp emits 'windows-changed',
@@ -310,8 +313,31 @@ export class HandoverManager {
       targetOwner,
       originalWindowId: origWin.id,
       originalMetaWindow: origWin.metaWindow,
+      createdByBoost,
       rect: [...origWin.geometry] as [number, number, number, number],
     });
+  }
+
+  reclaimBoostSandboxes(): void {
+    // Cancel any in-flight Boost swaps and unhide their original windows
+    for (const [sid, pending] of Array.from(this._pendingSwaps.entries())) {
+      if (!pending.createdByBoost) continue;
+      this._pendingSwaps.delete(sid);
+      try {
+        pending.originalMetaWindow?.show_in_window_list?.();
+        this._notifyAppWindowsChanged(pending.originalMetaWindow);
+      } catch {
+        // Ignore
+      }
+      this._daemon.closeSandbox(sid).catch(() => {});
+    }
+
+    // Reclaim every active Boost-swapped sandboxed window and restore its parked original
+    for (const [winId, meta] of Array.from(this._sandboxByWinId.entries())) {
+      if (meta.createdByBoost && meta.originalWindowId > 0) {
+        this.reclaimSandboxedWindow(winId, meta.sandboxMetaWindow);
+      }
+    }
   }
 
   async checkBusyForReclaim(windowId: number): Promise<{ busy: boolean; processes: string[] }> {
@@ -443,7 +469,11 @@ export class HandoverManager {
     }
   }
 
-  handleWindowMapped(metaWindow: any, policy: PolicyConfig | null): void {
+  handleWindowMapped(
+    metaWindow: any,
+    policy: PolicyConfig | null,
+    onUnmatchedHostWindow?: (metaWindow: any) => void
+  ): void {
     if (!metaWindow || typeof metaWindow.get_pid !== 'function') return;
     const pid = Number(metaWindow.get_pid());
     const winId = Number(metaWindow.get_id?.() ?? 0);
@@ -457,7 +487,10 @@ export class HandoverManager {
     this._daemon
       .matchWindowPid(pid, aiPids)
       .then((res) => {
-        if (!res.matched) return;
+        if (!res.matched) {
+          onUnmatchedHostWindow?.(metaWindow);
+          return;
+        }
 
         if (res.source === 'sandbox' && res.sandbox) {
           const sb = res.sandbox;
@@ -482,6 +515,13 @@ export class HandoverManager {
             });
 
             this._compositor.setWindowOwner(winId, pending.targetOwner);
+            if (
+              pending.targetOwner === 'OWNER_SHARED' &&
+              this._compositor.isBoostActive() &&
+              this._compositor.isBoostPaused()
+            ) {
+              this._compositor.pauseSharedWindow(winId);
+            }
 
             const meta: SandboxWindowMeta = {
               sandboxId: sb.sandbox_id,
@@ -492,6 +532,7 @@ export class HandoverManager {
               originalWindowId: pending.originalWindowId,
               originalMetaWindow: pending.originalMetaWindow,
               sandboxMetaWindow: metaWindow,
+              createdByBoost: Boolean(pending.createdByBoost),
               lastX: ox,
               lastY: oy,
               positionSignalId: 0,
@@ -525,25 +566,39 @@ export class HandoverManager {
             return;
           }
 
-          // Child window spawned inside an active sandbox (e.g. terminal opened from sandboxed Nautilus)
+          // Window launched directly in a Muta sandbox (e.g. Boost desktop_launch_app for
+          // Nautilus/Ptyxis, or child window opened from an active sandboxed Nautilus)
           const inheritMode = policy?.windows?.inherit_ai_spawned_windows ?? 'sandboxed_only';
-          if (inheritMode === 'sandboxed_only' || inheritMode === 'all_ai_spawned') {
-            this._compositor.setWindowOwner(winId, 'OWNER_AI');
-            this._sandboxByWinId.set(winId, {
+          const isBoostLaunch = this._compositor.isBoostActive() && sb.target_owner === 'OWNER_SHARED';
+          if (isBoostLaunch || inheritMode === 'sandboxed_only' || inheritMode === 'all_ai_spawned') {
+            const owner: AiOwner =
+              sb.target_owner === 'OWNER_SHARED' ? 'OWNER_SHARED' : 'OWNER_AI';
+            this._compositor.setWindowOwner(winId, owner);
+            if (
+              owner === 'OWNER_SHARED' &&
+              this._compositor.isBoostActive() &&
+              this._compositor.isBoostPaused()
+            ) {
+              this._compositor.pauseSharedWindow(winId);
+            }
+            const directMeta: SandboxWindowMeta = {
               sandboxId: sb.sandbox_id,
               kind: sb.kind,
               targetDir: sb.target_dir,
               dirMode: sb.dir_mode,
-              targetOwner: 'OWNER_AI',
+              targetOwner: owner,
               originalWindowId: 0,
               originalMetaWindow: null,
               sandboxMetaWindow: metaWindow,
+              createdByBoost: isBoostLaunch,
               lastX: 0,
               lastY: 0,
               positionSignalId: 0,
               unmanagedSignalId: 0,
               origUnmanagedSignalId: 0,
-            });
+            };
+            this._attachMetaSignals(winId, metaWindow, directMeta);
+            this._sandboxByWinId.set(winId, directMeta);
             this._onChanged();
           }
           return;

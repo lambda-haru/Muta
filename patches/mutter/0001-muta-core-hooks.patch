@@ -12,7 +12,7 @@ index 003bbfc..d55f4e7 100644
  
  struct _MetaDisplayClass
 diff --git a/src/core/display.c b/src/core/display.c
-index 273a583..d4e782e 100644
+index 273a583..394f034 100644
 --- a/src/core/display.c
 +++ b/src/core/display.c
 @@ -48,6 +48,7 @@
@@ -41,7 +41,17 @@ index 273a583..d4e782e 100644
    g_clear_object (&display->bell);
    g_clear_object (&display->startup_notification);
    g_clear_object (&display->workspace_manager);
-@@ -2318,6 +2323,19 @@ meta_display_get_focus_window (MetaDisplay *display)
+@@ -1487,6 +1492,9 @@ meta_display_notify_window_created (MetaDisplay  *display,
+ {
+   COGL_TRACE_BEGIN_SCOPED (MetaDisplayNotifyWindowCreated,
+                            "Meta::Display::notify_window_created()");
++  if (display->ai_seat_manager)
++    meta_ai_seat_manager_on_window_created (display->ai_seat_manager, window);
++
+   g_signal_emit (display, display_signals[WINDOW_CREATED], 0, window);
+ 
+   if (window->wm_state_demands_attention)
+@@ -2318,6 +2326,19 @@ meta_display_get_focus_window (MetaDisplay *display)
    return display->focus_window;
  }
  
@@ -113,7 +123,7 @@ index 75b8807..2a7e12c 100644
    guint has_focus : 1;
  
 diff --git a/src/core/window.c b/src/core/window.c
-index 545b874..6b39b31 100644
+index 545b874..9cdf528 100644
 --- a/src/core/window.c
 +++ b/src/core/window.c
 @@ -60,6 +60,7 @@
@@ -153,7 +163,17 @@ index 545b874..6b39b31 100644
  }
  
  static void
-@@ -2952,6 +2968,9 @@ meta_window_maximize (MetaWindow *window)
+@@ -1534,6 +1550,9 @@ meta_window_unmanage (MetaWindow  *window,
+   meta_topic (META_DEBUG_WINDOW_STATE, "Unmanaging %s", window->desc);
+   window->unmanaging = TRUE;
+ 
++  if (window->display && window->display->ai_seat_manager)
++    meta_ai_seat_manager_on_window_unmanaged (window->display->ai_seat_manager, window);
++
+   reset_pending_auto_maximize (window);
+   g_clear_handle_id (&priv->suspend_timoeut_id, g_source_remove);
+   g_clear_handle_id (&window->close_dialog_timeout_id, g_source_remove);
+@@ -2952,6 +2971,9 @@ meta_window_maximize (MetaWindow *window)
    g_return_if_fail (!window->override_redirect);
    g_return_if_fail (!window->unmanaging);
  
@@ -163,7 +183,7 @@ index 545b874..6b39b31 100644
    meta_window_set_maximize_flags (window, META_MAXIMIZE_BOTH);
  }
  
-@@ -3345,6 +3364,9 @@ void
+@@ -3345,6 +3367,9 @@ void
  meta_window_tile (MetaWindow   *window,
                    MetaTileMode  tile_mode)
  {
@@ -173,7 +193,7 @@ index 545b874..6b39b31 100644
    meta_window_tile_internal (window, tile_mode, NULL);
  }
  
-@@ -3591,6 +3613,9 @@ meta_window_unmaximize (MetaWindow *window)
+@@ -3591,6 +3616,9 @@ meta_window_unmaximize (MetaWindow *window)
    g_return_if_fail (META_IS_WINDOW (window));
    g_return_if_fail (!window->override_redirect);
  
@@ -183,7 +203,7 @@ index 545b874..6b39b31 100644
    meta_window_set_unmaximize_flags (window, META_MAXIMIZE_BOTH);
  }
  
-@@ -3883,6 +3908,16 @@ meta_window_activate_full (MetaWindow     *window,
+@@ -3883,6 +3911,16 @@ meta_window_activate_full (MetaWindow     *window,
  
    unminimize_window_and_all_transient_parents (window);
  
@@ -200,7 +220,7 @@ index 545b874..6b39b31 100644
    if (meta_prefs_get_raise_on_click () ||
        source_indication == META_CLIENT_TYPE_PAGER)
      meta_window_raise (window);
-@@ -4973,6 +5008,10 @@ meta_window_focus (MetaWindow  *window,
+@@ -4973,6 +5011,10 @@ meta_window_focus (MetaWindow  *window,
  
    g_return_if_fail (!window->override_redirect);
  
@@ -211,7 +231,7 @@ index 545b874..6b39b31 100644
    /* This is a oneshot flag */
    window->restore_focus_on_map = FALSE;
  
-@@ -5542,12 +5581,13 @@ meta_window_update_appears_focused (MetaWindow *window)
+@@ -5542,12 +5584,13 @@ meta_window_update_appears_focused (MetaWindow *window)
    if (workspace && workspace != workspace_manager->active_workspace)
      {
        appears_focused =
@@ -228,7 +248,7 @@ index 545b874..6b39b31 100644
      }
  
    if (window->appears_focused == appears_focused)
-@@ -6358,6 +6398,9 @@ meta_window_begin_grab_op (MetaWindow       *window,
+@@ -6358,6 +6401,9 @@ meta_window_begin_grab_op (MetaWindow       *window,
                             guint32           timestamp,
                             graphene_point_t *pos_hint)
  {
@@ -238,7 +258,7 @@ index 545b874..6b39b31 100644
    return meta_compositor_drag_window (window->display->compositor,
                                        window, op,
                                        META_DRAG_WINDOW_FLAG_NONE,
-@@ -7597,6 +7640,10 @@ meta_window_set_transient_for (MetaWindow *window,
+@@ -7597,6 +7643,10 @@ meta_window_set_transient_for (MetaWindow *window,
  
    if (parent && parent->on_all_workspaces)
      meta_window_stick (window);
@@ -249,7 +269,7 @@ index 545b874..6b39b31 100644
  }
  
  void
-@@ -7684,8 +7731,12 @@ meta_window_handle_ungrabbed_event (MetaWindow         *window,
+@@ -7684,8 +7734,12 @@ meta_window_handle_ungrabbed_event (MetaWindow         *window,
  
    /* Don't focus panels--they must explicitly request focus.
     * See bug 160470
@@ -263,7 +283,7 @@ index 545b874..6b39b31 100644
      {
        meta_topic (META_DEBUG_FOCUS,
                    "Focusing %s due to button %u press (display.c)",
-@@ -7734,9 +7785,47 @@ meta_window_handle_ungrabbed_event (MetaWindow         *window,
+@@ -7734,9 +7788,47 @@ meta_window_handle_ungrabbed_event (MetaWindow         *window,
        else
          meta_topic (META_DEBUG_FOCUS,
                      "Not raising window on click due to don't-raise-on-click option");
@@ -311,7 +331,7 @@ index 545b874..6b39b31 100644
        if (window->has_resize_func)
          {
            gboolean north, south;
-@@ -7983,6 +8072,110 @@ meta_window_get_client_type (MetaWindow *window)
+@@ -7983,6 +8075,110 @@ meta_window_get_client_type (MetaWindow *window)
    return window->client_type;
  }
  
@@ -502,6 +522,38 @@ index 761896b..468c2a3 100644
  META_EXPORT
  void meta_window_uninhibit_mapped (MetaWindow *window);
  
+diff --git a/src/wayland/meta-wayland-activation.c b/src/wayland/meta-wayland-activation.c
+index c76eb9f..70c0906 100644
+--- a/src/wayland/meta-wayland-activation.c
++++ b/src/wayland/meta-wayland-activation.c
+@@ -24,7 +24,9 @@
+ #include <glib.h>
+ #include <wayland-server.h>
+ 
++#include "ai/meta-ai-seat-manager-private.h"
+ #include "wayland/meta-wayland-private.h"
++#include "wayland/meta-wayland-surface-private.h"
+ #include "wayland/meta-wayland-versions.h"
+ 
+ #include "xdg-activation-v1-server-protocol.h"
+@@ -352,6 +354,17 @@ maybe_activate (MetaWaylandActivation *activation,
+   if (!sequence)
+     return TRUE;
+ 
++  /* Muta AI child window attribution (§2.4): if the xdg_activation token was issued
++   * by an OWNER_AI / OWNER_SHARED surface, propagate ownership to the activated window.
++   */
++  if (token && token->surface)
++    {
++      MetaAiSeatManager *ai_mgr = meta_display_get_ai_seat_manager (display);
++      MetaWindow *src_win = meta_wayland_surface_get_window (token->surface);
++      if (ai_mgr && src_win && src_win != window)
++        meta_ai_seat_manager_on_xdg_activation (ai_mgr, window, src_win);
++    }
++
+   if ((token && token_can_activate (token)) ||
+       (!token && startup_sequence_is_recent (display, sequence)))
+     {
 diff --git a/src/wayland/meta-wayland-data-device.c b/src/wayland/meta-wayland-data-device.c
 index c2b1f6a..2b428e4 100644
 --- a/src/wayland/meta-wayland-data-device.c
@@ -1265,6 +1317,38 @@ index 458614c..cead656 100644
 +                                                 MetaWaylandSurface    *surface,
 +                                                 const char            *utf8_text,
 +                                                 GError               **error);
+diff --git a/src/wayland/meta-wayland-xdg-foreign.c b/src/wayland/meta-wayland-xdg-foreign.c
+index baa0c5e..d684cd1 100644
+--- a/src/wayland/meta-wayland-xdg-foreign.c
++++ b/src/wayland/meta-wayland-xdg-foreign.c
+@@ -532,3 +532,16 @@ meta_wayland_xdg_foreign_finalize (MetaWaylandCompositor *compositor)
+ {
+   g_clear_pointer (&compositor->foreign, meta_wayland_xdg_foreign_free);
+ }
++
++MetaWaylandSurface *
++meta_wayland_xdg_foreign_lookup_surface (MetaWaylandXdgForeign *foreign,
++                                         const char            *handle)
++{
++  MetaWaylandXdgExported *exported;
++
++  if (!foreign || !handle || !foreign->exported_surfaces)
++    return NULL;
++
++  exported = g_hash_table_lookup (foreign->exported_surfaces, handle);
++  return exported ? exported->surface : NULL;
++}
+diff --git a/src/wayland/meta-wayland-xdg-foreign.h b/src/wayland/meta-wayland-xdg-foreign.h
+index d08ef71..6dbeb15 100644
+--- a/src/wayland/meta-wayland-xdg-foreign.h
++++ b/src/wayland/meta-wayland-xdg-foreign.h
+@@ -29,3 +29,6 @@
+ gboolean meta_wayland_xdg_foreign_init (MetaWaylandCompositor *compositor);
+ 
+ void meta_wayland_xdg_foreign_finalize (MetaWaylandCompositor *compositor);
++
++MetaWaylandSurface * meta_wayland_xdg_foreign_lookup_surface (MetaWaylandXdgForeign *foreign,
++                                                              const char            *handle);
 diff --git a/src/wayland/meta-wayland-xdg-shell.c b/src/wayland/meta-wayland-xdg-shell.c
 index d91b08a..2fd4381 100644
 --- a/src/wayland/meta-wayland-xdg-shell.c

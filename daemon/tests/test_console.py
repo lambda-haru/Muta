@@ -112,3 +112,90 @@ def test_pty_console_exec_persistence_and_policy(tmp_path: Path) -> None:
             assert "ISOLATED" in r_iso.stdout
     finally:
         mgr.close_all()
+
+
+def test_console_disallowed_path_detection_and_approval_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from muta_daemon import console as console_mod
+    from muta_daemon.console import (
+        ExecResult,
+        detect_disallowed_path_from_error,
+        detect_disallowed_paths_in_command,
+    )
+
+    engine = PolicyEngine(tmp_path / "policy.toml")
+    audit = AuditLogger(tmp_path / "audit.jsonl")
+    allowed = tmp_path / "allowed"
+    extra = tmp_path / "extra_dir"
+    allowed.mkdir()
+    extra.mkdir()
+    secret_file = extra / "hello.txt"
+    secret_file.write_text("hi-from-extra\n", encoding="utf-8")
+    engine.set_allowed_dirs([(str(allowed), "rw")])
+    rules = engine.config.directories
+
+    # 0. By default, /tmp scratch paths inside bwrap do NOT falsely prompt for host mount
+    assert detect_disallowed_paths_in_command(f"cat {secret_file}", str(allowed), rules) == []
+
+    # Exclude /tmp from system prefixes so tmp_path simulates a non-system host path (e.g. ~/Documents)
+    monkeypatch.setattr(
+        console_mod,
+        "_SYSTEM_READONLY_PREFIXES",
+        tuple(p for p in console_mod._SYSTEM_READONLY_PREFIXES if p != "/tmp"),
+    )
+
+    # 1. Static pre-check detects disallowed existing host path in command
+    hits = detect_disallowed_paths_in_command(f"cat {secret_file}", str(allowed), rules)
+    assert hits == [(extra.resolve(), False)]
+
+    # Write redirection requests write=True
+    hits_w = detect_disallowed_paths_in_command(f"echo x > {extra}/out.txt", str(allowed), rules)
+    assert hits_w == [(extra.resolve(), True)]
+
+    # Already-allowed paths are NOT flagged
+    assert detect_disallowed_paths_in_command(f"ls {allowed}", str(allowed), rules) == []
+
+    # 2. Post-failure stderr detection extracts host path that exists outside bwrap
+    fake_err = ExecResult(
+        exit_code=1,
+        stdout="",
+        stderr=f"cat: {secret_file}: No such file or directory",
+        cwd=str(allowed),
+        timed_out=False,
+    )
+    err_hits = detect_disallowed_path_from_error(f"cat {secret_file}", fake_err, rules)
+    assert err_hits == [(extra.resolve(), False)]
+
+    # 3. Approval callback grants temporary RO -> remounts & succeeds without persisting to policy
+    if _bwrap_works_here():
+        requests_seen: list[tuple[str, bool, str]] = []
+
+        def _approve_temp(path: str, write: bool, cmd: str) -> tuple[bool, str, bool]:
+            requests_seen.append((path, write, cmd))
+            return True, "ro", False
+
+        mgr = ConsoleManager(engine, audit, use_bwrap=True, path_approval_callback=_approve_temp)
+        try:
+            res = mgr.exec("s_appr", f"cat {secret_file}")
+            assert res.exit_code == 0
+            assert "hi-from-extra" in res.stdout
+            assert len(requests_seen) == 1
+            assert requests_seen[0][0] == str(extra.resolve())
+            assert mgr._temp_extra_dirs.get(str(extra.resolve())) == "ro"
+            assert not any(
+                str(d.normalized_path()) == str(extra.resolve()) for d in engine.config.directories
+            )
+        finally:
+            mgr.close_all()
+
+        # 4. Denied approval raises ERR_PERMISSION_DENIED
+        mgr_deny = ConsoleManager(
+            engine, audit, use_bwrap=True, path_approval_callback=lambda _p, _w, _c: (False, "ro", False)
+        )
+        try:
+            with pytest.raises(MutaError) as exc_info:
+                mgr_deny.exec("s_deny", f"cat {secret_file}")
+            assert exc_info.value.code == ERR_PERMISSION_DENIED
+        finally:
+            mgr_deny.close_all()

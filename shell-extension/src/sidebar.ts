@@ -14,6 +14,7 @@ import { renderMarkdownWidget } from './markdown.js';
 import type {
   AiOwner,
   ApprovalRequest,
+  BoostSandboxMode,
   ChatMessage,
   HandoverMode,
   PolicyConfig,
@@ -63,6 +64,9 @@ export class MutaSidebar {
   private _chatHistBtn: any = null;
   private _chatNewBtn: any = null;
   private _chatTopTitle: any = null;
+  private _consoleTopBar: any = null;
+  private _consoleTopTitle: any = null;
+  private _consoleOpenTermBtn: any = null;
   private _footerBox: any = null;
   private _chatComposerCard: any = null;
   private _chatInputRow: any = null;
@@ -76,6 +80,7 @@ export class MutaSidebar {
   private _chatModelBtn: any = null;
   private _chatEffortBtn: any = null;
   private _chatSendBtn: any = null;
+  private _boostBannerBox: any = null;
   private _approvalBox: any = null;
   private _tabButtons = new Map<SidebarTab, any>();
 
@@ -87,10 +92,25 @@ export class MutaSidebar {
   private _visible = true;
   private _width = 380;
   private _chatUnread = false;
+  private _boostActive = false;
+  private _boostPaused = false;
+  private _boostConfirmPending = false;
+  private _pendingBoostSandboxMode: BoostSandboxMode = 'follow_policy';
+  private _boostSwappingIds = new Set<number>();
+  private _clamshellEnabled = false;
+  private _displayOff = false;
 
   private _policy: PolicyConfig | null = null;
   private _activeDriver = 'agy';
-  private _availableDrivers: string[] = ['agy', 'codex', 'claude', 'gemini-api', 'mock'];
+  private _availableDrivers: string[] = [
+    'agy',
+    'codex',
+    'claude',
+    'gemini-api',
+    'claude-api',
+    'openai-compat',
+    'mock',
+  ];
   private _activeModel = '';
   private _availableModels: Array<{ id: string; label: string; base?: string; effort?: string }> = [
     { id: '', label: 'Auto (Default)', base: 'Auto (Default)', effort: '' },
@@ -142,7 +162,90 @@ export class MutaSidebar {
   }
 
   handleWindowMapped(metaWindow: any): void {
-    this._handover.handleWindowMapped(metaWindow, this._policy);
+    this._handover.handleWindowMapped(metaWindow, this._policy, (unmatchedWin) => {
+      if (!this._compositor.isBoostActive()) return;
+      const mode = this._policy?.boost?.sandbox_mode ?? 'follow_policy';
+      if (mode === 'unrestricted') return;
+      const winId = Number(unmatchedWin.get_id?.() ?? 0);
+      if (!winId || this._boostSwappingIds.has(winId)) return;
+      const wtype = unmatchedWin.get_window_type?.();
+      if (wtype !== Meta.WindowType.NORMAL || unmatchedWin.is_skip_taskbar?.()) return;
+      const appId = unmatchedWin.get_gtk_application_id?.() || unmatchedWin.get_wm_class?.() || '';
+      if (this._compositor.isProtectedApp(appId)) return;
+      const cls = classifyHighPrivilege(appId, this._policy);
+      if (!cls.isHighPrivilege || (cls.kind !== 'nautilus' && cls.kind !== 'terminal')) return;
+
+      // Brief settle so the newly opened window's initial geometry and shell CWD are ready
+      this._boostSwappingIds.add(winId);
+      GLib.timeout_add(GLib.PRIORITY_DEFAULT, 180, () => {
+        this._boostSwappingIds.delete(winId);
+        if (!this._compositor.isBoostActive()) return GLib.SOURCE_REMOVE;
+        const fresh = this._compositor.getManagedWindows().find((w) => w.id === winId);
+        if (fresh && this.shouldDeferBoostWindow(fresh)) {
+          this.handleBoostActivated([fresh]);
+        }
+        return GLib.SOURCE_REMOVE;
+      });
+    });
+  }
+
+  shouldDeferBoostWindow(win: WindowInfo): boolean {
+    const mode = this._policy?.boost?.sandbox_mode ?? 'follow_policy';
+    if (mode === 'unrestricted') return false;
+    if (
+      this._handover.getSandboxMeta(win.id) ||
+      this._handover.isParkedOriginal(win.id) ||
+      this._boostSwappingIds.has(win.id)
+    ) {
+      return false;
+    }
+    const cls = classifyHighPrivilege(win.appId, this._policy);
+    return cls.isHighPrivilege && (cls.kind === 'nautilus' || cls.kind === 'terminal');
+  }
+
+  handleBoostActivated(deferredWindows: WindowInfo[]): void {
+    const mode = this._policy?.boost?.sandbox_mode ?? 'follow_policy';
+    if (mode === 'unrestricted') return;
+
+    const firstAllowedDir =
+      this._policy?.directories?.find((d) => d.mode === 'rw' || d.mode === 'ro')?.path || '/tmp';
+    const fallbackDir = mode === 'home_plus_policy' ? GLib.get_home_dir() : firstAllowedDir;
+    const defaultDirMode: SandboxDirMode =
+      mode === 'home_plus_policy' ? 'rw' : (this._policy?.windows?.sandbox_default_dir_mode ?? 'rw');
+
+    for (const w of deferredWindows) {
+      if (
+        this._handover.getSandboxMeta(w.id) ||
+        this._handover.isParkedOriginal(w.id) ||
+        this._boostSwappingIds.has(w.id)
+      ) {
+        continue;
+      }
+      const cls = classifyHighPrivilege(w.appId, this._policy);
+      if (!cls.isHighPrivilege || (cls.kind !== 'nautilus' && cls.kind !== 'terminal')) {
+        continue;
+      }
+      const kind = cls.kind;
+      this._boostSwappingIds.add(w.id);
+      this._daemon
+        .detectWindowDirectory(w.id, w.pid ?? 0, w.appId, w.title)
+        .then((info) => {
+          if (!this._compositor.isBoostActive()) return;
+          const targetDir = info.confident && info.path ? info.path : fallbackDir;
+          return this._handover.launchSandboxedSwap(w, kind, targetDir, defaultDirMode, 'OWNER_SHARED', true);
+        })
+        .catch((err) => {
+          logError(err, `Muta: Boost auto-sandbox swap failed for ${w.appId}`);
+        })
+        .finally(() => {
+          this._boostSwappingIds.delete(w.id);
+        });
+    }
+  }
+
+  handleBoostDeactivated(): void {
+    this._boostSwappingIds.clear();
+    this._handover.reclaimBoostSandboxes();
   }
 
   setIndicatorActor(actor: any): void {
@@ -173,12 +276,15 @@ export class MutaSidebar {
 
     this._buildHeader();
     this._buildQuickMenu();
+    this._boostBannerBox = new St.BoxLayout({ vertical: true, visible: false, x_expand: true });
+    this._root.add_child(this._boostBannerBox);
     this._buildTabs();
 
     this._approvalBox = new St.BoxLayout({ vertical: true, style_class: 'muta-section' });
     this._root.add_child(this._approvalBox);
 
     this._buildChatTopBar();
+    this._buildConsoleTopBar();
 
     this._bodyScroll = new St.ScrollView({
       x_expand: true,
@@ -345,7 +451,8 @@ export class MutaSidebar {
         !this._root ||
         this._hasFocusedTextInput() ||
         this._approvals.length > 0 ||
-        this._pendingHandover !== null
+        this._pendingHandover !== null ||
+        this._boostConfirmPending
       ) {
         return;
       }
@@ -366,7 +473,7 @@ export class MutaSidebar {
       if (this._quickMenuOpen) {
         this._closeQuickMenu();
       }
-      if (!this._visible || this._pushMode || this._pinned || this._approvals.length > 0 || this._pendingHandover !== null) {
+      if (!this._visible || this._pushMode || this._pinned || this._approvals.length > 0 || this._pendingHandover !== null || this._boostConfirmPending) {
         return;
       }
       const [px, py] = global.get_pointer();
@@ -651,7 +758,8 @@ export class MutaSidebar {
         (this._quickMenuOpen && this._isPointInsideActor(this._quickMenuBox, px, py)) ||
         this._hasFocusedTextInput() ||
         this._approvals.length > 0 ||
-        this._pendingHandover !== null
+        this._pendingHandover !== null ||
+        this._boostConfirmPending
       ) {
         return GLib.SOURCE_REMOVE;
       }
@@ -688,6 +796,12 @@ export class MutaSidebar {
     if (this._consoleRunBtn && !this._consoleRunBtn.is_destroyed?.()) {
       this._consoleRunBtn.label = this._t('con.run');
     }
+    if (this._consoleTopTitle && !this._consoleTopTitle.is_destroyed?.()) {
+      this._consoleTopTitle.text = this._t('con.title');
+    }
+    if (this._consoleOpenTermBtn && !this._consoleOpenTermBtn.is_destroyed?.()) {
+      this._consoleOpenTermBtn.label = this._t('con.open_term');
+    }
     if (this._chatNewBtn && !this._chatNewBtn.is_destroyed?.()) {
       this._chatNewBtn.label = `+ ${this._t('chat.new')}`;
     }
@@ -707,11 +821,140 @@ export class MutaSidebar {
     this._daemon.updatePolicy(updated).catch((e) => logError(e, 'Muta: update UI policy failed'));
   }
 
+  setBoostState(active: boolean, paused: boolean): void {
+    this._boostActive = active;
+    this._boostPaused = paused;
+    if (!active) {
+      this._boostConfirmPending = false;
+    }
+    this._renderBoostBanner();
+    this._renderQuickMenu();
+    this._renderApprovals();
+  }
+
+  setPowerState(clamshell: boolean, displayOff: boolean): void {
+    this._clamshellEnabled = clamshell;
+    this._displayOff = displayOff;
+    this._renderQuickMenu();
+  }
+
+  private _renderBoostBanner(): void {
+    if (!this._boostBannerBox || this._boostBannerBox.is_destroyed?.()) return;
+    this._boostBannerBox.destroy_all_children();
+    this._boostBannerBox.visible = this._boostActive;
+    if (!this._boostActive) return;
+
+    const card = new St.BoxLayout({
+      vertical: true,
+      style_class: this._boostPaused ? 'muta-boost-banner muta-boost-banner-paused' : 'muta-boost-banner',
+      x_expand: true,
+    });
+    const mode: BoostSandboxMode = this._policy?.boost?.sandbox_mode ?? 'follow_policy';
+    const modeRow = new St.BoxLayout({ style_class: 'muta-tabs', x_expand: true });
+    const modes: BoostSandboxMode[] = ['follow_policy', 'home_plus_policy', 'unrestricted'];
+    for (const m of modes) {
+      const active = m === mode;
+      const mBtn = new St.Button({
+        label: this._t(`boost.sandbox.short.${m}`),
+        style_class: active
+          ? m === 'unrestricted'
+            ? 'muta-btn muta-btn-warn'
+            : 'muta-btn muta-btn-active'
+          : 'muta-btn',
+        x_expand: true,
+      });
+      mBtn.connect('clicked', () => {
+        if (!this._policy || m === mode) return;
+        const prevMode = mode;
+        const updated: PolicyConfig = JSON.parse(JSON.stringify(this._policy));
+        updated.boost = { sandbox_mode: m };
+        this._policy = updated;
+        this._renderBoostBanner();
+        this._daemon
+          .updatePolicy(updated)
+          .then(() => {
+            if (!this._compositor.isBoostActive()) return;
+            if (prevMode !== 'unrestricted' && m === 'unrestricted') {
+              // Leaving sandboxed Boost -> restore original host Nautilus/terminals and share them directly
+              this.handleBoostDeactivated();
+              GLib.timeout_add(GLib.PRIORITY_DEFAULT, 120, () => {
+                if (!this._compositor.isBoostActive()) return GLib.SOURCE_REMOVE;
+                for (const w of this._compositor.getManagedWindows()) {
+                  if (!this._compositor.isBoostExcludedApp(w.appId) && w.owner === 'OWNER_USER') {
+                    this._compositor.setWindowOwner(w.id, 'OWNER_SHARED');
+                    if (this._compositor.isBoostPaused()) {
+                      this._compositor.pauseSharedWindow(w.id);
+                    }
+                  }
+                }
+                return GLib.SOURCE_REMOVE;
+              });
+            } else if (prevMode === 'unrestricted' && m !== 'unrestricted') {
+              // Entering sandboxed Boost -> auto-swap open host Nautilus/terminals into bwrap sandboxes
+              const toSwap: WindowInfo[] = [];
+              for (const w of this._compositor.getManagedWindows()) {
+                if (this.shouldDeferBoostWindow(w)) {
+                  this._compositor.setWindowOwner(w.id, 'OWNER_USER');
+                  toSwap.push(w);
+                }
+              }
+              if (toSwap.length > 0) {
+                this.handleBoostActivated(toSwap);
+              }
+            }
+          })
+          .catch((e) => logError(e, 'Muta: update boost sandbox_mode failed'));
+      });
+      modeRow.add_child(mBtn);
+    }
+    card.add_child(
+      new St.Label({
+        text: this._boostPaused ? this._t('boost.banner.paused') : this._t('boost.banner.active'),
+        style_class: 'muta-boost-banner-title',
+        x_expand: true,
+      })
+    );
+    card.add_child(modeRow);
+    const btnRow = new St.BoxLayout({ style_class: 'muta-tabs', x_expand: true });
+    const pauseResumeBtn = new St.Button({
+      label: this._boostPaused ? this._t('boost.btn.resume') : this._t('boost.btn.pause'),
+      style_class: this._boostPaused ? 'muta-btn muta-btn-active' : 'muta-btn',
+      x_expand: true,
+    });
+    pauseResumeBtn.connect('clicked', () => {
+      if (this._boostPaused) {
+        this._compositor.resumeBoost();
+      } else {
+        this._compositor.pauseBoost();
+      }
+    });
+    const stopBtn = new St.Button({
+      label: this._t('boost.btn.stop'),
+      style_class: 'muta-btn muta-btn-kill',
+      x_expand: true,
+    });
+    stopBtn.connect('clicked', () => {
+      this._compositor.setBoostMode(false);
+      Main.notify('Muta Boost', this._t('boost.notify.off'));
+    });
+    btnRow.add_child(pauseResumeBtn);
+    btnRow.add_child(stopBtn);
+    card.add_child(btnRow);
+    this._boostBannerBox.add_child(card);
+  }
+
   setPolicy(policy: PolicyConfig): void {
     const prevDriver = this._policy?.agent?.driver ?? this._activeDriver;
     this._policy = policy;
     this._compositor.setReadScopeAll(policy.windows.ai_read_scope === 'all_windows');
     this._compositor.setSharedAutoResumeSec(policy.windows.shared_auto_resume_sec ?? 0);
+    this._compositor.setSharedPassthroughApps(policy.windows.shared_passthrough_apps ?? []);
+    this._compositor.setInheritMode(policy.windows.inherit_ai_spawned_windows ?? 'sandboxed_only');
+    this._compositor.setDeniedReadAppPatterns(
+      (policy.windows.app_read_rules ?? [])
+        .filter((r) => r.decision === 'deny')
+        .map((r) => r.app_id_pattern)
+    );
 
     let geomChanged = false;
     let chromeChanged = false;
@@ -763,6 +1006,7 @@ export class MutaSidebar {
     }
 
     this._updateHeaderLabels();
+    this._renderBoostBanner();
     this._renderQuickMenu();
     this._renderApprovals();
     this.render();
@@ -925,6 +1169,9 @@ export class MutaSidebar {
 
     if (this._chatTopBar) {
       this._chatTopBar.visible = this._activeTab === 'chat';
+    }
+    if (this._consoleTopBar) {
+      this._consoleTopBar.visible = this._activeTab === 'console';
     }
     if (this._footerBox) {
       this._footerBox.visible = this._activeTab === 'chat' && !this._historyOpen;
@@ -1747,6 +1994,57 @@ export class MutaSidebar {
       const next = order[(order.indexOf(curProf) + 1) % order.length];
       this._daemon.setPolicyProfile(next).catch((e) => logError(e, 'Muta: set profile failed'));
     });
+
+    addRow(
+      this._t('quick.boost'),
+      this._boostActive ? this._t('quick.boost.on') : this._t('quick.boost.off'),
+      this._boostActive,
+      () => {
+        this._closeQuickMenu();
+        if (this._boostActive) {
+          this._compositor.setBoostMode(false);
+          Main.notify('Muta Boost', this._t('boost.notify.off'));
+        } else {
+          this._pendingBoostSandboxMode = this._policy?.boost?.sandbox_mode ?? 'follow_policy';
+          this._boostConfirmPending = true;
+          this._renderApprovals();
+          this.showOverlay();
+        }
+      }
+    );
+
+    addRow(
+      this._t('quick.clamshell'),
+      this._clamshellEnabled ? this._t('quick.clamshell.on') : this._t('quick.clamshell.off'),
+      this._clamshellEnabled,
+      () => {
+        const next = !this._clamshellEnabled;
+        this._daemon
+          .setClamshellMode(next)
+          .then(() => {
+            this._clamshellEnabled = next;
+            this._renderQuickMenu();
+          })
+          .catch((e) => logError(e, 'Muta: setClamshellMode failed'));
+      }
+    );
+
+    addRow(
+      this._t('quick.display_off'),
+      this._displayOff ? this._t('quick.display_off.wake') : this._t('quick.display_off.btn'),
+      this._displayOff,
+      () => {
+        const next = !this._displayOff;
+        this._closeQuickMenu();
+        this._daemon
+          .setDisplayPowerSave(next)
+          .then(() => {
+            this._displayOff = next;
+            this._renderQuickMenu();
+          })
+          .catch((e) => logError(e, 'Muta: setDisplayPowerSave failed'));
+      }
+    );
   }
 
   private _updateHeaderLabels(): void {
@@ -1809,6 +2107,112 @@ export class MutaSidebar {
     if (!this._approvalBox) return;
     this._approvalBox.destroy_all_children();
 
+    // Render Boost Mode confirmation card if requested
+    if (this._boostConfirmPending) {
+      const bcard = new St.BoxLayout({
+        vertical: true,
+        style_class: 'muta-card-boost-confirm',
+        x_expand: true,
+      });
+      bcard.add_child(
+        new St.Label({
+          text: this._t('boost.confirm.title'),
+          style_class: 'muta-boost-banner-title',
+          x_expand: true,
+        })
+      );
+      const bdesc = new St.Label({
+        text: this._t('boost.confirm.desc'),
+        style_class: 'muta-handover-sub',
+        x_expand: true,
+      });
+      bdesc.clutter_text.line_wrap = true;
+      bdesc.clutter_text.line_wrap_mode = 2;
+      bdesc.clutter_text.ellipsize = 0;
+      bcard.add_child(bdesc);
+
+      const selMode = this._pendingBoostSandboxMode;
+      bcard.add_child(
+        new St.Label({
+          text: this._t('boost.confirm.sandbox_label'),
+          style_class: 'muta-boost-banner-sub',
+          x_expand: true,
+        })
+      );
+
+      const modeRow = new St.BoxLayout({ style_class: 'muta-tabs', x_expand: true });
+      const modes: BoostSandboxMode[] = ['follow_policy', 'home_plus_policy', 'unrestricted'];
+      for (const m of modes) {
+        const isSel = m === selMode;
+        const mBtn = new St.Button({
+          label: this._t(`boost.sandbox.short.${m}`),
+          style_class: isSel
+            ? m === 'unrestricted'
+              ? 'muta-btn muta-btn-warn'
+              : 'muta-btn muta-btn-active'
+            : 'muta-btn',
+          x_expand: true,
+        });
+        mBtn.connect('clicked', () => {
+          this._pendingBoostSandboxMode = m;
+          this._renderApprovals();
+        });
+        modeRow.add_child(mBtn);
+      }
+      bcard.add_child(modeRow);
+
+      const hintLbl = new St.Label({
+        text: this._t(`boost.sandbox.hint.${selMode}`),
+        style_class: selMode === 'unrestricted' ? 'muta-handover-warn' : 'muta-boost-banner-sub',
+        x_expand: true,
+      });
+      hintLbl.clutter_text.line_wrap = true;
+      hintLbl.clutter_text.line_wrap_mode = 2;
+      hintLbl.clutter_text.ellipsize = 0;
+      bcard.add_child(hintLbl);
+
+      const brow = new St.BoxLayout({ style_class: 'muta-tabs', x_expand: true });
+      const startBtn = new St.Button({
+        label: this._t('boost.confirm.enable'),
+        style_class: 'muta-btn muta-btn-boost',
+        x_expand: true,
+      });
+      startBtn.connect('clicked', () => {
+        const chosenMode = this._pendingBoostSandboxMode;
+        this._boostConfirmPending = false;
+        this._renderApprovals();
+
+        const enableBoost = () => {
+          this._compositor.setBoostMode(true);
+          Main.notify('Muta Boost', this._t('boost.notify.on'));
+        };
+
+        if (this._policy && (this._policy.boost?.sandbox_mode ?? 'follow_policy') !== chosenMode) {
+          const updated: PolicyConfig = JSON.parse(JSON.stringify(this._policy));
+          updated.boost = { sandbox_mode: chosenMode };
+          this._policy = updated;
+          this._daemon
+            .updatePolicy(updated)
+            .catch((e) => logError(e, 'Muta: update boost sandbox_mode failed'))
+            .finally(enableBoost);
+        } else {
+          enableBoost();
+        }
+      });
+      const cancelBtn = new St.Button({
+        label: this._t('boost.confirm.cancel'),
+        style_class: 'muta-btn',
+      });
+      cancelBtn.connect('clicked', () => {
+        this._boostConfirmPending = false;
+        this._renderApprovals();
+      });
+      brow.add_child(startBtn);
+      brow.add_child(cancelBtn);
+      bcard.add_child(brow);
+      this._approvalBox.add_child(bcard);
+    }
+
     // Render high-privilege handover / busy reclaim confirmation card if active
     if (this._pendingHandover) {
       this._renderHandoverPromptCard(this._pendingHandover);
@@ -1816,19 +2220,13 @@ export class MutaSidebar {
 
     for (const req of this._approvals) {
       const card = new St.BoxLayout({ vertical: true, style_class: 'muta-card-approval' });
-      card.add_child(new St.Label({ text: `[${req.category}] ${req.summary}` }));
+      const titleLbl = new St.Label({ text: `[${req.category}] ${req.summary}` });
+      titleLbl.clutter_text.line_wrap = true;
+      titleLbl.clutter_text.line_wrap_mode = 2;
+      titleLbl.clutter_text.ellipsize = 0;
+      card.add_child(titleLbl);
 
-      const actions = new St.BoxLayout({ style_class: 'muta-tabs' });
-      const approveBtn = new St.Button({
-        label: req.detail.action_approve || 'Approve',
-        style_class: 'muta-btn muta-btn-active',
-      });
-      const denyBtn = new St.Button({
-        label: req.detail.action_deny || 'Deny',
-        style_class: 'muta-btn',
-      });
-
-      const resolve = (ok: boolean) => {
+      const resolve = (ok: boolean, opts: Record<string, string> = {}) => {
         this._approvals = this._approvals.filter((r) => r.reqId !== req.reqId);
         this._renderApprovals();
         if (req.reqId === '__disconnect__') {
@@ -1836,15 +2234,84 @@ export class MutaSidebar {
           if (ok) {
             for (const w of this._compositor.getManagedWindows()) {
               if (w.owner !== 'OWNER_USER') {
-                this._compositor.setWindowOwner(w.id, 'OWNER_USER');
+                if (this._handover.getSandboxMeta(w.id)) {
+                  this._handover.reclaimSandboxedWindow(w.id, w.metaWindow);
+                } else {
+                  this._compositor.setWindowOwner(w.id, 'OWNER_USER');
+                }
               }
             }
           }
           return;
         }
-        this._compositor.emitApprovalResolved(req.reqId, ok);
-        this._daemon.resolveApproval(req.reqId, ok).catch(() => {});
+        // Single resolution path via Daemon RPC (avoids duplicate audit log entries)
+        this._daemon.resolveApproval(req.reqId, ok, opts).catch(() => {
+          this._compositor.emitApprovalResolved(req.reqId, ok, opts);
+        });
       };
+
+      if (req.category === 'console.path') {
+        if (req.detail.path) {
+          card.add_child(
+            new St.Label({
+              text: req.detail.path,
+              style_class: 'muta-sandbox-path',
+              x_expand: true,
+            })
+          );
+        }
+        const row1 = new St.BoxLayout({ style_class: 'muta-tabs', x_expand: true });
+        const roTemp = new St.Button({
+          label: this._t('appr.path.ro_temp'),
+          style_class: 'muta-btn muta-btn-active',
+          x_expand: true,
+        });
+        roTemp.connect('clicked', () => resolve(true, { mode: 'ro', persist: 'false' }));
+        const rwTemp = new St.Button({
+          label: this._t('appr.path.rw_temp'),
+          style_class: 'muta-btn muta-btn-warn',
+          x_expand: true,
+        });
+        rwTemp.connect('clicked', () => resolve(true, { mode: 'rw', persist: 'false' }));
+        row1.add_child(roTemp);
+        row1.add_child(rwTemp);
+        card.add_child(row1);
+
+        const row2 = new St.BoxLayout({ style_class: 'muta-tabs', x_expand: true });
+        const roPerm = new St.Button({
+          label: this._t('appr.path.ro_persist'),
+          style_class: 'muta-btn',
+          x_expand: true,
+        });
+        roPerm.connect('clicked', () => resolve(true, { mode: 'ro', persist: 'true' }));
+        const rwPerm = new St.Button({
+          label: this._t('appr.path.rw_persist'),
+          style_class: 'muta-btn',
+          x_expand: true,
+        });
+        rwPerm.connect('clicked', () => resolve(true, { mode: 'rw', persist: 'true' }));
+        const denyBtn = new St.Button({
+          label: this._t('appr.deny'),
+          style_class: 'muta-btn',
+        });
+        denyBtn.connect('clicked', () => resolve(false));
+        row2.add_child(roPerm);
+        row2.add_child(rwPerm);
+        row2.add_child(denyBtn);
+        card.add_child(row2);
+        this._approvalBox.add_child(card);
+        continue;
+      }
+
+      const actions = new St.BoxLayout({ style_class: 'muta-tabs' });
+      const approveBtn = new St.Button({
+        label: req.detail.action_approve || this._t('appr.approve'),
+        style_class: 'muta-btn muta-btn-active',
+      });
+      const denyBtn = new St.Button({
+        label: req.detail.action_deny || this._t('appr.deny'),
+        style_class: 'muta-btn',
+      });
 
       approveBtn.connect('clicked', () => resolve(true));
       denyBtn.connect('clicked', () => resolve(false));
@@ -2053,6 +2520,18 @@ export class MutaSidebar {
 
   requestWindowOwnerChange(w: WindowInfo, targetOwner: AiOwner): void {
     this._requestWindowOwnerChange(w, targetOwner);
+  }
+
+  cycleWindowOwnerViaHandover(): void {
+    const target = this._compositor.getTargetWindowForShortcut();
+    if (!target || this._compositor.isProtectedApp(target.appId)) return;
+    const next: AiOwner =
+      target.owner === 'OWNER_USER'
+        ? 'OWNER_AI'
+        : target.owner === 'OWNER_AI'
+          ? 'OWNER_SHARED'
+          : 'OWNER_USER';
+    this._requestWindowOwnerChange(target, next);
   }
 
   private _requestWindowOwnerChange(w: WindowInfo, targetOwner: AiOwner): void {
@@ -2344,7 +2823,7 @@ export class MutaSidebar {
       });
       rBtn.connect('clicked', () => this._compositor.setWindowReadable(w.id, !w.readable));
       controls.add_child(rBtn);
-    } else if (w.owner === 'OWNER_SHARED' && w.paused) {
+    } else if ((w.owner === 'OWNER_SHARED' || w.owner === 'OWNER_AI') && w.paused) {
       const resumeBtn = new St.Button({ label: 'Resume AI', style_class: 'muta-btn muta-btn-active' });
       resumeBtn.connect('clicked', () => this._compositor.resumeSharedWindow(w.id));
       controls.add_child(resumeBtn);
@@ -2354,25 +2833,36 @@ export class MutaSidebar {
     return card;
   }
 
-  private _renderConsoleTab(): void {
-    const header = new St.BoxLayout({ style_class: 'muta-tabs' });
-    header.add_child(
-      new St.Label({ text: this._t('con.title'), style_class: 'muta-section-title', x_expand: true })
-    );
-    const openTermBtn = new St.Button({
+  private _buildConsoleTopBar(): void {
+    this._consoleTopBar = new St.BoxLayout({
+      style_class: 'muta-chat-topbar',
+      visible: false,
+      x_expand: true,
+    });
+    this._consoleTopTitle = new St.Label({
+      text: this._t('con.title'),
+      style_class: 'muta-section-title',
+      x_expand: true,
+      y_align: Clutter.ActorAlign.CENTER,
+    });
+    this._consoleOpenTermBtn = new St.Button({
       label: this._t('con.open_term'),
       style_class: 'muta-btn muta-btn-active',
+      y_align: Clutter.ActorAlign.CENTER,
     });
-    openTermBtn.connect('clicked', () => {
+    this._consoleOpenTermBtn.connect('clicked', () => {
       this._daemon.consoleOpenExternalTerminal('default').catch((e) => {
         this._consoleLog += `\n[error] ${e}\n`;
         this._consoleScrollPending = true;
         this.render();
       });
     });
-    header.add_child(openTermBtn);
-    this._bodyBox.add_child(header);
+    this._consoleTopBar.add_child(this._consoleTopTitle);
+    this._consoleTopBar.add_child(this._consoleOpenTermBtn);
+    this._root.add_child(this._consoleTopBar);
+  }
 
+  private _renderConsoleTab(): void {
     const logBox = new St.BoxLayout({
       vertical: true,
       style_class: 'muta-console-log',
@@ -2765,6 +3255,14 @@ export class MutaSidebar {
         this._policy = null;
         this._updateHeaderLabels();
       });
+    this._daemon
+      .getPowerState()
+      .then((st) => this.setPowerState(st.clamshell, st.displayOff))
+      .catch(() => {});
+    this._daemon
+      .getBoostState()
+      .then((st) => this.setBoostState(st.active, st.paused))
+      .catch(() => {});
     this._loadAgentModels(false);
     this._loadActiveChatThread();
     this._refreshChatThreads();

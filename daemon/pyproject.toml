@@ -1,6 +1,6 @@
 [project]
 name = "muta-daemon"
-version = "0.2.2"
+version = "0.3.0"
 description = "Layer 3 system daemon for Muta AI Desktop (policy, bwrap PTY console, AT-SPI2, D-Bus)"
 requires-python = ">=3.11"
 dependencies = [
@@ -11,6 +11,7 @@ dependencies = [
 muta-daemon = "muta_daemon.main:main"
 muta-attach = "muta_daemon.attach:main"
 muta-settings = "muta_daemon.settings_app:main"
+muta-filechooser-portal = "muta_daemon.file_chooser_portal:main"
 
 [build-system]
 requires = ["hatchling"]

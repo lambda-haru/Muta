@@ -120,6 +120,64 @@
   background-color: #ef4444;
 }
 
+.muta-boost-banner {
+  background-color: rgba(124, 58, 237, 0.28);
+  border: 1px solid rgba(167, 139, 250, 0.8);
+  border-radius: 8px;
+  padding: 8px 9px;
+  spacing: 5px;
+}
+
+.muta-boost-banner-paused {
+  background-color: rgba(217, 119, 6, 0.25);
+  border-color: rgba(251, 191, 36, 0.85);
+}
+
+.muta-boost-banner-title {
+  font-weight: 700;
+  font-size: 0.96em;
+  color: #f3e8ff;
+}
+
+.muta-boost-banner-sub {
+  font-size: 0.84em;
+  color: #cbd5e1;
+}
+
+.muta-card-boost-confirm {
+  background-color: rgba(124, 58, 237, 0.2);
+  border: 1px solid rgba(167, 139, 250, 0.78);
+  border-radius: 10px;
+  padding: 9px 10px;
+  spacing: 6px;
+}
+
+.muta-btn-boost {
+  background-color: rgba(139, 92, 246, 0.65);
+  border: 1px solid #c4b5fd;
+  font-weight: 700;
+  color: #ffffff;
+}
+
+.muta-btn-boost:hover {
+  background-color: rgba(139, 92, 246, 0.85);
+}
+
+.muta-indicator-boost {
+  color: #c4b5fd;
+  font-weight: 700;
+}
+
+.muta-indicator-boost-paused {
+  color: #fcd34d;
+  font-weight: 700;
+}
+
+.muta-indicator-clamshell {
+  color: #7dd3fc;
+  font-weight: 700;
+}
+
 .muta-tabs {
   spacing: 4px;
 }

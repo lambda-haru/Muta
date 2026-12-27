@@ -49,6 +49,43 @@ def test_file_chooser_uri_filtering(tmp_path: Path) -> None:
     conf = generate_muta_portals_conf()
     assert "org.freedesktop.impl.portal.FileChooser=muta;" in conf
 
+    # Boost home_plus_policy allows non-sensitive $HOME files while still blocking sensitive dirs
+    from muta_daemon.file_chooser_portal import (
+        build_restricted_picker_bwrap_argv,
+        generate_muta_portal_descriptor,
+    )
+
+    d = policy.config.to_dict()
+    d["boost"] = {"sandbox_mode": "home_plus_policy"}
+    policy.update_from_dict(d)
+    home = Path.home().resolve()
+    home_file_uri = f"file://{home}/boost_note.txt"
+    ssh_uri = f"file://{home}/.ssh/id_ed25519"
+    allowed_b, rejected_b = filter_uris_for_owner(
+        [home_file_uri, ssh_uri], "OWNER_SHARED", policy, write=True, boost_active=True
+    )
+    assert allowed_b == [home_file_uri]
+    assert rejected_b == [ssh_uri]
+
+    # Portal descriptor & restricted picker bwrap argv
+    desc = generate_muta_portal_descriptor()
+    assert "DBusName=org.freedesktop.impl.portal.desktop.muta" in desc
+    assert "UseIn=Muta;" in desc
+
+    argv = build_restricted_picker_bwrap_argv(policy.config, ["python3", "-m", "picker"], write=False)
+    assert "--unshare-net" in argv or argv[0] == "python3"
+    if argv[0] != "python3":
+        assert str(ws.resolve()) in argv
+        assert str(secret.resolve()) in argv
+        idx_sec = argv.index(str(secret.resolve()))
+        assert argv[idx_sec - 1] == "--tmpfs"
+
+    # BoostPolicy roundtrip & preservation across set_profile()
+    policy.set_profile("strict")
+    assert policy.config.boost.sandbox_mode == "home_plus_policy"
+    reloaded = PolicyEngine(tmp_path / "policy.toml")
+    assert reloaded.config.boost.sandbox_mode == "home_plus_policy"
+
 
 def test_watchdog_lease_and_timeout_triggers_reset(tmp_path: Path) -> None:
     audit = AuditLogger(tmp_path / "audit.jsonl")

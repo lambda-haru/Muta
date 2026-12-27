@@ -10,6 +10,11 @@ declare module 'gi://Gio' {
   export default Gio;
 }
 
+declare module 'gi://GdkPixbuf' {
+  const GdkPixbuf: any;
+  export default GdkPixbuf;
+}
+
 declare module 'gi://GObject' {
   const GObject: any;
   export default GObject;
@@ -58,6 +63,7 @@ declare module 'resource:///org/gnome/shell/ui/main.js' {
   export const wm: any;
   export const overview: any;
   export const sessionMode: any;
+  export const modalCount: number;
   export function notify(title: string, body: string): void;
 }
 

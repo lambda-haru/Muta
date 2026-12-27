@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import json
-from typing import Any
+import os
+from typing import Any, Callable
 
 from gi.repository import Gio, GLib
 
@@ -108,6 +109,40 @@ class MutaDBusBridge:
             GLib.Variant("(sa{sv})", (action, vctx)),
         )
         return str(decision), str(reason)
+
+    def log_gui_audit(
+        self,
+        action: str,
+        window_id: int,
+        decision: str,
+        detail: dict[str, Any] | None = None,
+    ) -> None:
+        try:
+            self._call(
+                DAEMON_BUS,
+                DAEMON_PATH,
+                DAEMON_IFACE,
+                "LogGuiAudit",
+                GLib.Variant(
+                    "(stss)",
+                    (action, int(window_id), decision, json.dumps(detail or {}, ensure_ascii=False)),
+                ),
+                timeout_ms=3000,
+            )
+        except Exception:
+            pass
+
+    def get_window_by_id(self, window_id: int) -> dict[str, Any] | None:
+        if not self.compositor_available():
+            return None
+        try:
+            (wins,) = self._call(COMPOSITOR_BUS, COMPOSITOR_PATH, COMPOSITOR_IFACE, "ListWindows", timeout_ms=5000)
+            for w in wins:
+                if int(w.get("id", -1)) == int(window_id):
+                    return dict(w)
+        except Exception:
+            pass
+        return None
 
     def get_a11y_snapshot(
         self,
@@ -263,6 +298,155 @@ class MutaDBusBridge:
             timeout_ms=timeout_ms + 5000,
         )
         return {"approved": bool(approved), "options": json.loads(opts_json or "{}")}
+
+    def get_boost_state(self) -> dict[str, Any]:
+        active, paused, sandbox_mode = self._call(
+            DAEMON_BUS,
+            DAEMON_PATH,
+            DAEMON_IFACE,
+            "GetBoostState",
+            timeout_ms=5000,
+        )
+        return {
+            "active": bool(active),
+            "paused": bool(paused),
+            "sandbox_mode": str(sandbox_mode),
+        }
+
+    def launch_app(
+        self,
+        app_id: str = "",
+        command: str = "",
+        working_dir: str = "",
+        wayland_display: str = "",
+    ) -> dict[str, Any]:
+        wl = wayland_display or os.environ.get("WAYLAND_DISPLAY", "")
+        (raw,) = self._call(
+            DAEMON_BUS,
+            DAEMON_PATH,
+            DAEMON_IFACE,
+            "LaunchApp",
+            GLib.Variant("(ssss)", (app_id or "", command or "", working_dir or "", wl)),
+            timeout_ms=15000,
+        )
+        return json.loads(raw)
+
+    def capture_screen(self, monitor_index: int = -1) -> tuple[bytes, list[dict[str, int]]]:
+        png_bytes, rects_json = self._call(
+            COMPOSITOR_BUS,
+            COMPOSITOR_PATH,
+            COMPOSITOR_IFACE,
+            "CaptureScreen",
+            GLib.Variant("(i)", (int(monitor_index),)),
+            timeout_ms=15000,
+        )
+        rects = json.loads(str(rects_json) or "[]")
+        return bytes(png_bytes), rects if isinstance(rects, list) else []
+
+    def manage_window(
+        self, window_id: int, action: str, params: dict[str, Any] | None = None
+    ) -> bool:
+        vparams = {k: _to_variant(v) for k, v in (params or {}).items() if v is not None}
+        (ok,) = self._call(
+            COMPOSITOR_BUS,
+            COMPOSITOR_PATH,
+            COMPOSITOR_IFACE,
+            "ManageWindow",
+            GLib.Variant("(tsa{sv})", (int(window_id), str(action), vparams)),
+            timeout_ms=10000,
+        )
+        return bool(ok)
+
+    def trigger_global_shortcut(self, keys: list[str]) -> bool:
+        (ok,) = self._call(
+            COMPOSITOR_BUS,
+            COMPOSITOR_PATH,
+            COMPOSITOR_IFACE,
+            "TriggerGlobalShortcut",
+            GLib.Variant("(as)", ([str(k) for k in keys],)),
+            timeout_ms=10000,
+        )
+        return bool(ok)
+
+    def subscribe_resource_signals(self, on_uris_updated: Callable[[list[str]], None]) -> list[int]:
+        """Subscribe to Layer 2 & Layer 3 D-Bus signals and map them to MCP resource URIs."""
+        conn = self._conn_sync()
+        sub_ids: list[int] = []
+
+        def _on_window_state(_c: Any, _s: str, _p: str, _i: str, _sig: str, params: GLib.Variant) -> None:
+            try:
+                wid = int(params.unpack()[0])
+                on_uris_updated(["desktop://windows", f"desktop://window/{wid}/state"])
+            except Exception:
+                on_uris_updated(["desktop://windows"])
+
+        def _on_user_intervened(_c: Any, _s: str, _p: str, _i: str, _sig: str, params: GLib.Variant) -> None:
+            try:
+                wid = int(params.unpack()[0])
+                on_uris_updated(["desktop://windows", f"desktop://window/{wid}/state"])
+            except Exception:
+                on_uris_updated(["desktop://windows"])
+
+        def _on_policy(_c: Any, _s: str, _p: str, _i: str, _sig: str, _params: GLib.Variant) -> None:
+            on_uris_updated(["desktop://policy/current", "desktop://policy/dirs"])
+
+        def _on_boost(_c: Any, _s: str, _p: str, _i: str, _sig: str, _params: GLib.Variant) -> None:
+            on_uris_updated(["desktop://boost", "desktop://windows"])
+
+        sub_ids.append(
+            conn.signal_subscribe(
+                COMPOSITOR_BUS,
+                COMPOSITOR_IFACE,
+                "WindowStateChanged",
+                COMPOSITOR_PATH,
+                None,
+                Gio.DBusSignalFlags.NONE,
+                _on_window_state,
+            )
+        )
+        sub_ids.append(
+            conn.signal_subscribe(
+                COMPOSITOR_BUS,
+                COMPOSITOR_IFACE,
+                "UserIntervened",
+                COMPOSITOR_PATH,
+                None,
+                Gio.DBusSignalFlags.NONE,
+                _on_user_intervened,
+            )
+        )
+        sub_ids.append(
+            conn.signal_subscribe(
+                DAEMON_BUS,
+                DAEMON_IFACE,
+                "PolicyChanged",
+                DAEMON_PATH,
+                None,
+                Gio.DBusSignalFlags.NONE,
+                _on_policy,
+            )
+        )
+        sub_ids.append(
+            conn.signal_subscribe(
+                DAEMON_BUS,
+                DAEMON_IFACE,
+                "BoostStateChanged",
+                DAEMON_PATH,
+                None,
+                Gio.DBusSignalFlags.NONE,
+                _on_boost,
+            )
+        )
+        return sub_ids
+
+    def unsubscribe_signals(self, sub_ids: list[int]) -> None:
+        if self._conn is None:
+            return
+        for sid in sub_ids:
+            try:
+                self._conn.signal_unsubscribe(sid)
+            except Exception:
+                pass
 
     # --- Compositor methods (Layer 2) ---
     def compositor_available(self) -> bool:

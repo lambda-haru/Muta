@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -11,12 +13,17 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from gi.repository import Gio, GLib
 
 from .a11y import A11yService
-from .agent_driver import AgentDriverRegistry
+from .agent_driver import (
+    AgentDriverRegistry,
+    has_provider_api_key,
+    normalize_api_provider,
+    set_provider_api_key,
+)
 from .audit import AuditLogger
 from .capture import CaptureService, FallbackMockCaptureBackend, RawFrame
 from .chat_store import ChatStore
@@ -28,7 +35,7 @@ from .errors import (
     ERR_PERMISSION_DENIED,
     MutaError,
 )
-from .policy import PolicyEngine, is_hard_protected_app
+from .policy import PolicyEngine, format_shortcut_keys, is_hard_protected_app
 from .power import PowerManager
 from .sandbox_app import SandboxAppManager
 from .watchdog import AgentWatchdog
@@ -57,6 +64,12 @@ DAEMON_INTROSPECTION_XML = f"""
       <arg type='a{{sv}}' name='context' direction='in'/>
       <arg type='s' name='decision' direction='out'/>
       <arg type='s' name='reason' direction='out'/>
+    </method>
+    <method name='LogGuiAudit'>
+      <arg type='s' name='action' direction='in'/>
+      <arg type='t' name='window_id' direction='in'/>
+      <arg type='s' name='decision' direction='in'/>
+      <arg type='s' name='detail_json' direction='in'/>
     </method>
     <method name='GetAllowedDirs'>
       <arg type='a(ss)' name='dirs' direction='out'/>
@@ -220,6 +233,19 @@ DAEMON_INTROSPECTION_XML = f"""
       <arg type='s' name='api_key' direction='in'/>
       <arg type='b' name='ok' direction='out'/>
     </method>
+    <method name='GetProviderApiKeyStatus'>
+      <arg type='s' name='provider' direction='in'/>
+      <arg type='b' name='configured' direction='out'/>
+    </method>
+    <method name='SetProviderApiKey'>
+      <arg type='s' name='provider' direction='in'/>
+      <arg type='s' name='api_key' direction='in'/>
+      <arg type='b' name='ok' direction='out'/>
+    </method>
+    <method name='TestAgentConnection'>
+      <arg type='s' name='driver_name' direction='in'/>
+      <arg type='s' name='result_json' direction='out'/>
+    </method>
     <method name='RequestApproval'>
       <arg type='s' name='category' direction='in'/>
       <arg type='s' name='summary' direction='in'/>
@@ -245,6 +271,27 @@ DAEMON_INTROSPECTION_XML = f"""
     <method name='SetDisplayPowerSave'>
       <arg type='b' name='off' direction='in'/>
     </method>
+    <method name='GetPowerState'>
+      <arg type='b' name='clamshell' direction='out'/>
+      <arg type='b' name='display_off' direction='out'/>
+    </method>
+    <method name='GetBoostState'>
+      <arg type='b' name='active' direction='out'/>
+      <arg type='b' name='paused' direction='out'/>
+      <arg type='s' name='sandbox_mode' direction='out'/>
+    </method>
+    <method name='SetBoostState'>
+      <arg type='b' name='active' direction='in'/>
+      <arg type='b' name='paused' direction='in'/>
+      <arg type='b' name='ok' direction='out'/>
+    </method>
+    <method name='LaunchApp'>
+      <arg type='s' name='app_id' direction='in'/>
+      <arg type='s' name='command' direction='in'/>
+      <arg type='s' name='working_dir' direction='in'/>
+      <arg type='s' name='wayland_display' direction='in'/>
+      <arg type='s' name='result_json' direction='out'/>
+    </method>
     <method name='RegisterAgent'>
       <arg type='s' name='agent_name' direction='in'/>
       <arg type='s' name='lease_id' direction='out'/>
@@ -260,6 +307,15 @@ DAEMON_INTROSPECTION_XML = f"""
       <arg type='s' name='role'/>
       <arg type='s' name='text'/>
       <arg type='s' name='meta_json'/>
+    </signal>
+    <signal name='BoostStateChanged'>
+      <arg type='b' name='active'/>
+      <arg type='b' name='paused'/>
+      <arg type='s' name='sandbox_mode'/>
+    </signal>
+    <signal name='PowerStateChanged'>
+      <arg type='b' name='clamshell'/>
+      <arg type='b' name='display_off'/>
     </signal>
   </interface>
 </node>
@@ -292,6 +348,73 @@ class _AutoCaptureBackend:
         return self._fallback.capture(window_id, crop=crop)
 
 
+_TRUSTED_UI_BUS_NAMES: tuple[str, ...] = (
+    COMPOSITOR_BUS_NAME,
+    "org.gnome.Shell",
+    "org.muta.AiDesktop.Settings",
+    DAEMON_BUS_NAME,
+)
+
+# Management/privileged D-Bus methods restricted to verified GNOME Shell / muta-settings callers (SEC-10).
+_PRIVILEGED_DBUS_METHODS: frozenset[str] = frozenset({
+    "UpdatePolicy",
+    "SetPolicyProfile",
+    "SetAllowedDirs",
+    "ResolveApproval",
+    "SetBoostState",
+    "SetGeminiApiKey",
+    "SetProviderApiKey",
+    "OpenSettings",
+    "SetAgentDriver",
+    "SetAgentModel",
+    "TestAgentConnection",
+    "SetClamshellMode",
+    "SetDisplayPowerSave",
+    "ConsoleOpenExternalTerminal",
+    "LaunchSandboxedApp",
+    "CloseSandbox",
+    "SubmitChat",
+    "StopChat",
+    "ResetChatSession",
+    "CreateChatThread",
+    "SelectChatThread",
+    "DeleteChatThread",
+})
+
+_XKB_KEY_MAP: dict[str, int] = {
+    "return": 0xFF0D, "enter": 0xFF0D, "tab": 0xFF09, "escape": 0xFF1B, "esc": 0xFF1B,
+    "backspace": 0xFF08, "delete": 0xFFFF, "space": 0x0020,
+    "up": 0xFF52, "down": 0xFF54, "left": 0xFF51, "right": 0xFF53,
+    "home": 0xFF50, "end": 0xFF57, "page_up": 0xFF55, "page_down": 0xFF56,
+    "control_l": 0xFFE3, "control_r": 0xFFE4, "ctrl": 0xFFE3, "control": 0xFFE3,
+    "shift_l": 0xFFE1, "shift_r": 0xFFE2, "shift": 0xFFE1,
+    "alt_l": 0xFFE9, "alt_r": 0xFFEA, "alt": 0xFFE9,
+    "super_l": 0xFFEB, "super_r": 0xFFEC, "super": 0xFFEB, "meta_l": 0xFFE7,
+    "f1": 0xFFBE, "f2": 0xFFBF, "f3": 0xFFC0, "f4": 0xFFC1,
+    "f5": 0xFFC2, "f6": 0xFFC3, "f7": 0xFFC4, "f8": 0xFFC5,
+    "f9": 0xFFC6, "f10": 0xFFC7, "f11": 0xFFC8, "f12": 0xFFC9,
+}
+
+
+def _resolve_xkb_keyval(key: Any) -> int:
+    if isinstance(key, int):
+        return key
+    s = str(key or "").strip()
+    if not s:
+        return 0
+    low = s.lower()
+    if low in _XKB_KEY_MAP:
+        return _XKB_KEY_MAP[low]
+    if low.startswith("0x"):
+        try:
+            return int(low, 16)
+        except ValueError:
+            pass
+    if len(s) == 1:
+        return ord(s)
+    return ord(s[0])
+
+
 class MutaDaemonService:
     """Core Layer 3 daemon object exposed over Session D-Bus."""
 
@@ -302,6 +425,7 @@ class MutaDaemonService:
         audit: AuditLogger | None = None,
         chat_store_path: Path | None = None,
         use_bwrap: bool = True,
+        enforce_dbus_caller_auth: bool = True,
     ) -> None:
         self.policy = policy or PolicyEngine()
         self.audit = audit or AuditLogger()
@@ -314,8 +438,15 @@ class MutaDaemonService:
             a11y=self.a11y,
             on_mounts_changed=self.console.refresh_sandbox_mounts,
         )
-        self.console.set_extra_dirs_provider(self.sandbox_apps.active_mounts)
-        self.agents = AgentDriverRegistry()
+        self._boost_active = False
+        self._boost_paused = False
+        self._enforce_dbus_caller_auth = enforce_dbus_caller_auth
+        self.console.set_extra_dirs_provider(self._console_extra_dirs)
+        self.console.set_use_bwrap_provider(self._console_use_bwrap)
+        self.console.set_path_approval_callback(self._approve_console_path)
+        self.console.set_command_approval_callback(self._approve_console_command)
+        self.console.set_network_approval_callback(self._approve_console_network)
+        self.agents = AgentDriverRegistry(use_bwrap=use_bwrap)
         self.compositor = CompositorClient()
         self.capture = CaptureService(
             _AutoCaptureBackend(lambda: self.compositor, FallbackMockCaptureBackend())
@@ -332,15 +463,408 @@ class MutaDaemonService:
 
         self.policy.add_listener(self._emit_policy_changed)
         self.policy.add_listener(self._sync_agent_from_policy)
-        # Apply any persisted agent driver/model/timeout from policy.toml
+        # Apply any persisted agent driver/model/base_url/timeout from policy.toml
         self._sync_agent_from_policy(self.policy.config)
-        # Wire native Muta tool executor for direct API drivers (e.g. gemini-api)
-        gemini_drv = self.agents._drivers.get("gemini-api")
-        if hasattr(gemini_drv, "set_tool_executor"):
-            gemini_drv.set_tool_executor(self._execute_agent_tool)
+        # Wire native Muta tool executor for all direct API drivers
+        for api_name in ("gemini-api", "claude-api", "openai-compat"):
+            drv = self.agents.get(api_name)
+            if drv is not None and hasattr(drv, "set_tool_executor"):
+                drv.set_tool_executor(self._execute_agent_tool)
+
+    def _console_extra_dirs(self) -> list[tuple[str, str]]:
+        mounts = list(self.sandbox_apps.active_mounts())
+        if self._boost_active and self.policy.config.boost.sandbox_mode == "home_plus_policy":
+            mounts.append((str(Path.home().resolve()), "rw"))
+        return mounts
+
+    def _console_use_bwrap(self) -> bool:
+        if self._boost_active and self.policy.config.boost.sandbox_mode == "unrestricted":
+            return False
+        return True
+
+    def _request_approval_sync(
+        self,
+        category: str,
+        summary: str,
+        detail: dict[str, Any],
+        timeout_ms: int = 60000,
+    ) -> tuple[bool, dict[str, Any]]:
+        req_id = f"req_{uuid.uuid4().hex[:10]}"
+        pending = PendingApproval(req_id)
+        with self._approval_lock:
+            self._pending_approvals[req_id] = pending
+        self.audit.log("approval", "requested", "ask", detail={"req_id": req_id, "category": category, "summary": summary})
+        if self.compositor.is_available():
+            self.compositor.show_approval_request(req_id, category, summary, detail)
+        wait_sec = max(1.0, (timeout_ms or 60000) / 1000.0)
+        pending.event.wait(timeout=wait_sec)
+        with self._approval_lock:
+            self._pending_approvals.pop(req_id, None)
+        return pending.approved, pending.options
+
+    def _approve_console_path(
+        self, host_path: str, needs_write: bool, command: str
+    ) -> tuple[bool, str, bool]:
+        if not self.compositor.is_available():
+            return False, "ro", False
+        mode_hint = "rw" if needs_write else "ro"
+        summary = f"Allow console access ({mode_hint.upper()}) to {host_path}?"
+        detail = {
+            "path": host_path,
+            "requested_mode": mode_hint,
+            "command": command[:240],
+        }
+        approved, opts = self._request_approval_sync("console.path", summary, detail, timeout_ms=60000)
+        granted_mode = str(opts.get("mode") or mode_hint).lower()
+        if granted_mode not in ("ro", "rw"):
+            granted_mode = mode_hint
+        persist = str(opts.get("persist", "")).lower() in ("1", "true", "yes")
+        return approved, granted_mode, persist
+
+    def _approve_console_command(self, command: str, reason: str) -> bool | None:
+        if not self.compositor.is_available():
+            return None
+        approved, _opts = self._request_approval_sync(
+            "console.exec",
+            f"Run command: {command} ({reason})",
+            {"command": command, "reason": reason},
+            timeout_ms=60000,
+        )
+        return approved
+
+    def _approve_console_network(self, command: str) -> tuple[bool, bool]:
+        if not self.compositor.is_available():
+            return False, False
+        approved, opts = self._request_approval_sync(
+            "console.network",
+            f"Allow console network access for: {command[:120]}",
+            {"command": command[:240]},
+            timeout_ms=60000,
+        )
+        persist = str(opts.get("persist", "")).lower() in ("1", "true", "yes")
+        return approved, persist
+
+    def _verify_trusted_ui_caller(self, sender: str, method: str) -> None:
+        """Enforce D-Bus caller authentication for privileged management methods (SEC-10)."""
+        if not self._enforce_dbus_caller_auth:
+            return
+        if not sender or self._conn is None:
+            self.audit.log("dbus_auth", method, "deny", actor="unknown", detail={"reason": "missing_sender"})
+            raise MutaError(
+                ERR_PERMISSION_DENIED,
+                f"ERR_PERMISSION_DENIED: D-Bus method '{method}' requires a verified Muta UI caller",
+            )
+
+        # 1. Check whether sender owns a trusted Muta UI / Shell bus name
+        for well_known in _TRUSTED_UI_BUS_NAMES:
+            try:
+                res = self._conn.call_sync(
+                    "org.freedesktop.DBus",
+                    "/org/freedesktop/DBus",
+                    "org.freedesktop.DBus",
+                    "GetNameOwner",
+                    GLib.Variant("(s)", (well_known,)),
+                    GLib.VariantType("(s)"),
+                    Gio.DBusCallFlags.NONE,
+                    1000,
+                    None,
+                )
+                if res is not None and str(res.unpack()[0]) == sender:
+                    return
+            except Exception:
+                continue
+
+        # 2. Fallback: verify peer PID & executable (/proc/<pid>/cmdline & /exe) belong to
+        #    this user's gnome-shell, muta-settings, or the daemon itself (never a sandboxed agent).
+        try:
+            pid_res = self._conn.call_sync(
+                "org.freedesktop.DBus",
+                "/org/freedesktop/DBus",
+                "org.freedesktop.DBus",
+                "GetConnectionUnixProcessID",
+                GLib.Variant("(s)", (sender,)),
+                GLib.VariantType("(u)"),
+                Gio.DBusCallFlags.NONE,
+                1000,
+                None,
+            )
+            peer_pid = int(pid_res.unpack()[0])
+            if peer_pid == os.getpid():
+                return
+
+            uid_res = self._conn.call_sync(
+                "org.freedesktop.DBus",
+                "/org/freedesktop/DBus",
+                "org.freedesktop.DBus",
+                "GetConnectionUnixUser",
+                GLib.Variant("(s)", (sender,)),
+                GLib.VariantType("(u)"),
+                Gio.DBusCallFlags.NONE,
+                1000,
+                None,
+            )
+            if int(uid_res.unpack()[0]) != os.getuid():
+                raise PermissionError("UID mismatch")
+
+            proc_dir = Path(f"/proc/{peer_pid}")
+            env_bytes = b""
+            try:
+                env_bytes = (proc_dir / "environ").read_bytes()
+            except OSError:
+                pass
+            if b"MUTA_SANDBOXED_AGENT=" in env_bytes:
+                raise PermissionError("Sandboxed agent caller")
+
+            exe_path = os.path.realpath(str(proc_dir / "exe"))
+            exe_name = Path(exe_path).name
+            cmdline_parts = [
+                p.decode("utf-8", errors="replace")
+                for p in (proc_dir / "cmdline").read_bytes().split(b"\x00")
+                if p
+            ]
+            if exe_name == "gnome-shell":
+                return
+            if any(
+                Path(arg).name == "muta-settings" or arg == "muta_daemon.settings_app"
+                for arg in cmdline_parts
+            ):
+                return
+        except Exception:
+            pass
+
+        self.audit.log("dbus_auth", method, "deny", actor="unknown", detail={"sender": sender})
+        raise MutaError(
+            ERR_PERMISSION_DENIED,
+            f"ERR_PERMISSION_DENIED: D-Bus method '{method}' is restricted to Muta Shell / Settings UI",
+        )
+
+    def _emit_boost_state_changed(self) -> None:
+        if self._conn is None:
+            return
+        try:
+            self._conn.emit_signal(
+                None,
+                DAEMON_OBJ_PATH,
+                DAEMON_IFACE,
+                "BoostStateChanged",
+                GLib.Variant(
+                    "(bbs)",
+                    (self._boost_active, self._boost_paused, self.policy.config.boost.sandbox_mode),
+                ),
+            )
+        except Exception:
+            pass
+
+    def _emit_power_state_changed(self) -> None:
+        if self._conn is None:
+            return
+        try:
+            self._conn.emit_signal(
+                None,
+                DAEMON_OBJ_PATH,
+                DAEMON_IFACE,
+                "PowerStateChanged",
+                GLib.Variant("(bb)", (self.power._clamshell_enabled, self.power._display_off)),
+            )
+        except Exception:
+            pass
+
+    def _launch_app_for_boost(
+        self,
+        app_id: str,
+        command: str,
+        working_dir: str,
+        wayland_display: str,
+    ) -> dict[str, Any]:
+        if not self._boost_active:
+            raise MutaError("ERR_PERMISSION_DENIED", "desktop_launch_app requires Boost mode")
+        if self._boost_paused:
+            raise MutaError("ERR_PAUSED_BY_USER", "Boost mode is currently paused by user intervention")
+        if app_id and is_hard_protected_app(app_id):
+            raise MutaError("ERR_PERMISSION_DENIED", f"Protected app cannot be launched by AI: {app_id}")
+
+        cmd_argv: list[str] = []
+        resolved_app = app_id.strip()
+        if resolved_app:
+            try:
+                desktop_id = resolved_app if resolved_app.endswith(".desktop") else f"{resolved_app}.desktop"
+                app_info = Gio.DesktopAppInfo.new(desktop_id)
+                if app_info is not None:
+                    cmdline = app_info.get_commandline() or ""
+                    import shlex
+
+                    parts = [p for p in shlex.split(cmdline) if not re.match(r"^%[a-zA-Z]$", p)]
+                    if parts:
+                        cmd_argv = parts
+            except Exception:
+                pass
+            if not cmd_argv:
+                found = shutil.which(resolved_app)
+                if found:
+                    cmd_argv = [found]
+        if not cmd_argv and command.strip():
+            import shlex
+
+            cmd_argv = shlex.split(command.strip())
+        if not cmd_argv:
+            raise MutaError("ERR_INVALID_ARGUMENT", "Specify a valid app_id or command to launch")
+        if any(is_hard_protected_app(tok) for tok in cmd_argv):
+            raise MutaError("ERR_PERMISSION_DENIED", "Protected app cannot be launched by AI")
+
+        sbx_mode = self.policy.config.boost.sandbox_mode
+        cwd = os.path.expanduser(working_dir.strip()) if working_dir.strip() else ""
+        if cwd and not Path(cwd).is_dir():
+            cwd = ""
+
+        # Build the exact same host desktop environment as user-opened applications
+        # (including live WAYLAND_DISPLAY / DISPLAY / XAUTHORITY / IME env vars)
+        # so AI-launched windows behave identically to user-opened Shared/User windows
+        # (full fcitx5/IBus/Wayland IME, themes, portals, seamless reclaim to User).
+        env = os.environ.copy()
+        try:
+            res_env = subprocess.run(
+                ["systemctl", "--user", "show-environment"],
+                capture_output=True,
+                text=True,
+                timeout=2,
+            )
+            if res_env.returncode == 0:
+                for line in res_env.stdout.splitlines():
+                    if "=" in line:
+                        k, v = line.split("=", 1)
+                        if k and k not in ("LD_PRELOAD", "LD_LIBRARY_PATH", "GI_TYPELIB_PATH", "GSETTINGS_BACKEND"):
+                            env[k] = v
+        except Exception:
+            pass
+        for var in ("LD_PRELOAD", "LD_LIBRARY_PATH", "GI_TYPELIB_PATH", "GSETTINGS_BACKEND"):
+            env.pop(var, None)
+        wl = wayland_display.strip() or env.get("WAYLAND_DISPLAY", "")
+        if wl:
+            env["WAYLAND_DISPLAY"] = wl
+
+        # Under Boost follow_policy / home_plus_policy, high-privilege apps (Nautilus & terminals)
+        # are launched inside bwrap via SandboxAppManager so they respect the active Boost sandbox
+        # policy (and remain tracked in `ListSandboxes` / `MatchWindowPid`). All other GUI apps
+        # (and everything under `unrestricted`) launch natively on the host desktop session.
+        from .sandbox_app import _host_dbus_has_owner, classify_high_privilege_app
+
+        exe_name = Path(cmd_argv[0]).name.lower() if cmd_argv else ""
+        _, app_kind = classify_high_privilege_app(resolved_app or exe_name, self.policy.config)
+        if sbx_mode != "unrestricted" and app_kind in ("nautilus", "terminal"):
+            if sbx_mode == "home_plus_policy":
+                sbx_dir = cwd or str(Path.home().resolve())
+                sbx_dir_mode: Literal["rw", "ro"] = "rw"
+                inc_home = True
+            else:
+                inc_home = False
+                if cwd:
+                    ev = self.policy.evaluate("console.path", {"path": cwd, "write": False})
+                    if ev.decision != "allow":
+                        raise MutaError(
+                            "ERR_PERMISSION_DENIED",
+                            f"Working directory '{cwd}' is not allowed under boost.sandbox_mode=follow_policy",
+                        )
+                    sbx_dir = cwd
+                    ev_w = self.policy.evaluate("console.path", {"path": cwd, "write": True})
+                    sbx_dir_mode = "rw" if ev_w.decision == "allow" else "ro"
+                else:
+                    first_allowed = next(
+                        (d for d in self.policy.config.directories if d.mode in ("rw", "ro")),
+                        None,
+                    )
+                    if first_allowed is not None:
+                        sbx_dir = str(first_allowed.normalized_path())
+                        sbx_dir_mode = "rw" if first_allowed.mode == "rw" else "ro"
+                    else:
+                        sbx_dir = "/tmp"
+                        sbx_dir_mode = "rw"
+
+            inst = self.sandbox_apps.launch_sandboxed_app(
+                kind=app_kind,
+                target_dir=sbx_dir,
+                dir_mode=sbx_dir_mode,
+                target_owner="OWNER_SHARED",
+                original_window_id=0,
+                wayland_display=wl,
+                include_policy_dirs=True,
+                include_home_rw=inc_home,
+            )
+            self.audit.log(
+                "boost",
+                "launch_app",
+                "allow",
+                detail={
+                    "argv": cmd_argv,
+                    "pid": inst["bwrap_pid"],
+                    "sandbox_mode": sbx_mode,
+                    "sandbox_id": inst["sandbox_id"],
+                    "target_dir": inst["target_dir"],
+                    "launch_mode": "sandboxed_high_privilege",
+                },
+            )
+            return {
+                "ok": True,
+                "pid": inst["bwrap_pid"],
+                "argv": cmd_argv,
+                "sandbox_mode": sbx_mode,
+                "sandbox_id": inst["sandbox_id"],
+                "target_dir": inst["target_dir"],
+                "launch_mode": "sandboxed_high_privilege",
+            }
+
+        # Ensure XMODIFIERS matches the live IME daemon (e.g. fcitx5 started after systemd --user)
+        if _host_dbus_has_owner("org.fcitx.Fcitx5"):
+            env["XMODIFIERS"] = "@im=fcitx"
+
+        # Ensure single-instance apps (Ptyxis, Nautilus) open a fresh visible window
+        launch_argv = list(cmd_argv)
+        if exe_name == "ptyxis" or "ptyxis" in resolved_app.lower():
+            if "--new-window" not in launch_argv:
+                launch_argv.append("--new-window")
+            if cwd and "-d" not in launch_argv and "--working-directory" not in launch_argv:
+                launch_argv.extend(["-d", cwd])
+        elif exe_name == "nautilus" or "nautilus" in resolved_app.lower():
+            if "--new-window" not in launch_argv:
+                launch_argv.append("--new-window")
+            if cwd and len(launch_argv) == 2:
+                launch_argv.append(cwd)
+
+        proc = subprocess.Popen(
+            launch_argv,
+            cwd=cwd or str(Path.home()),
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        self.audit.log(
+            "boost",
+            "launch_app",
+            "allow",
+            detail={"argv": launch_argv, "pid": proc.pid, "sandbox_mode": sbx_mode, "launch_mode": "native_desktop"},
+        )
+        return {
+            "ok": True,
+            "pid": proc.pid,
+            "argv": launch_argv,
+            "sandbox_mode": sbx_mode,
+            "launch_mode": "native_desktop",
+        }
 
     def _sync_agent_from_policy(self, cfg: Any) -> None:
         try:
+            openai_drv = self.agents.get("openai-compat")
+            if openai_drv is not None and hasattr(openai_drv, "set_base_url"):
+                url = str(getattr(cfg.agent, "openai_base_url", "") or "").strip()
+                if url:
+                    openai_drv.set_base_url(url)
+            claude_drv = self.agents.get("claude-api")
+            if claude_drv is not None and hasattr(claude_drv, "set_base_url"):
+                url = str(getattr(cfg.agent, "claude_base_url", "") or "").strip()
+                if url:
+                    claude_drv.set_base_url(url)
+
             drv_name = (cfg.agent.driver or "").strip()
             if drv_name and drv_name in self.agents._drivers and drv_name != self.agents.active_name:
                 self.agents.set_active(drv_name)
@@ -383,95 +907,444 @@ class MutaDaemonService:
         self.audit.log("settings", "open", "allow", actor="user", detail={"page": page})
         return True
 
-    def _execute_agent_tool(self, name: str, args: dict[str, Any]) -> Any:
-        """Direct in-process tool execution for API-based drivers (e.g. GeminiApiDriver)."""
-        if name == "desktop_list_windows":
-            wins = self.compositor.list_windows() if self.compositor.is_available() else self.a11y.list_atspi_windows()
-            if self.sandbox_apps.list_instances():
-                for w in wins:
-                    wpid = int(w.get("pid") or 0)
-                    if wpid > 0:
-                        m = self.sandbox_apps.match_pid(wpid)
-                        if m.get("matched") and m.get("source") == "sandbox":
-                            sbx = m["sandbox"]
-                            w["sandbox_dir"] = sbx["target_dir"]
-                            w["sandbox_mode"] = sbx["dir_mode"]
-                            w["sandbox_id"] = sbx["sandbox_id"]
-                            w["console_mounted"] = True
-            return wins
-        if name == "desktop_get_a11y_tree":
-            wid = int(args["window_id"])
-            win_meta = self.compositor.get_window_by_id(wid) if self.compositor.is_available() else None
-            if self.compositor.is_available() and win_meta is None:
-                return {"error": "ERR_PERMISSION_DENIED: window not readable"}
-            _, tree_json, _ = self.a11y.get_snapshot(
-                wid,
-                pid=int(win_meta["pid"]) if win_meta and win_meta.get("pid") else None,
-                title=str(win_meta["title"]) if win_meta and win_meta.get("title") else None,
-                app_id=str(win_meta["app_id"]) if win_meta and win_meta.get("app_id") else None,
+    def _enforce_window_read_policy(
+        self, window_id: int, app_id: str, owner: str, readable: bool, *, action_label: str
+    ) -> None:
+        ev = self.policy.evaluate(
+            "window.read",
+            {"app_id": app_id, "owner": owner, "readable": readable},
+        )
+        if ev.decision == "deny":
+            self.audit.log(
+                "gui",
+                action_label,
+                "deny",
+                detail={"window_id": window_id, "app_id": app_id, "reason": ev.reason},
             )
-            return json.loads(tree_json)
-        if name == "desktop_click_ref":
-            wid = int(args["window_id"])
-            sid = str(args["snapshot_id"])
-            ref = str(args["ref"])
-            act = str(args.get("action") or "click")
-            btn = int(args.get("button", 1))
-            if self.compositor.is_available():
-                win_meta = self.compositor.get_window_by_id(wid)
-                if not win_meta or win_meta.get("owner") == "OWNER_USER":
-                    return {"error": "ERR_PERMISSION_DENIED"}
-                if win_meta.get("owner") == "OWNER_SHARED" and win_meta.get("paused"):
-                    return {"error": "ERR_PAUSED_BY_USER"}
-            if btn == 1 or act != "click":
-                handled = self.a11y.invoke_action(wid, sid, ref, act, "")
-                if handled:
-                    return {"handled": True, "method": "atspi", "action": act}
-                if act != "click":
-                    return {"handled": False, "method": "atspi_action_failed", "action": act}
-            x, y, w, h = self.a11y.get_ref_bounds(wid, sid, ref)
-            cx, cy = x + w / 2.0, y + h / 2.0
-            self.compositor._call("InjectPointerMove", GLib.Variant("(tdd)", (wid, cx, cy)))
-            self.compositor._call("InjectPointerButton", GLib.Variant("(tub)", (wid, btn, True)))
-            self.compositor._call("InjectPointerButton", GLib.Variant("(tub)", (wid, btn, False)))
-            return {"handled": True, "method": "seat1_pointer_fallback", "x": cx, "y": cy, "button": btn}
-        if name == "desktop_pointer_action":
-            wid = int(args["window_id"])
-            act = str(args.get("action", "click"))
-            x, y = float(args["x"]), float(args["y"])
-            btn = int(args.get("button", 1))
-            self.compositor._call("InjectPointerMove", GLib.Variant("(tdd)", (wid, x, y)))
-            if act == "click":
+            raise MutaError(ERR_PERMISSION_DENIED, f"ERR_PERMISSION_DENIED: {ev.reason}")
+        if ev.decision == "ask":
+            if not self.compositor.is_available():
+                self.audit.log(
+                    "gui",
+                    action_label,
+                    "ask",
+                    detail={"window_id": window_id, "app_id": app_id, "reason": ev.reason},
+                )
+                raise MutaError(ERR_PERMISSION_DENIED, f"ERR_APPROVAL_REQUIRED: {ev.reason}")
+            approved, _ = self._request_approval_sync(
+                "window.read",
+                f"Allow AI to read window '{app_id or window_id}'? ({ev.reason})",
+                {"window_id": window_id, "app_id": app_id, "reason": ev.reason},
+            )
+            if not approved:
+                self.audit.log(
+                    "gui",
+                    action_label,
+                    "deny",
+                    detail={"window_id": window_id, "app_id": app_id, "reason": "User denied"},
+                )
+                raise MutaError(ERR_PERMISSION_DENIED, "ERR_PERMISSION_DENIED: User denied window read")
+
+    def _enforce_gui_input_policy(
+        self,
+        window_id: int,
+        app_id: str,
+        *,
+        owner: str = "OWNER_AI",
+        paused: bool = False,
+        action_label: str,
+        keys: list[Any] | None = None,
+    ) -> None:
+        ctx: dict[str, Any] = {"app_id": app_id, "owner": owner, "paused": paused}
+        if keys:
+            sc = format_shortcut_keys(keys)
+            ctx["keys"] = sc
+            ctx["shortcut"] = sc
+        ev = self.policy.evaluate("gui.input", ctx)
+        if ev.decision == "deny":
+            self.audit.log(
+                "gui",
+                action_label,
+                "deny",
+                detail={"window_id": window_id, "app_id": app_id, "reason": ev.reason, **ctx},
+            )
+            raise MutaError(ev.error_code or ERR_PERMISSION_DENIED, f"{ev.error_code or ERR_PERMISSION_DENIED}: {ev.reason}")
+        if ev.decision == "ask":
+            if not self.compositor.is_available():
+                self.audit.log(
+                    "gui",
+                    action_label,
+                    "ask",
+                    detail={"window_id": window_id, "app_id": app_id, "reason": ev.reason, **ctx},
+                )
+                raise MutaError(ERR_PERMISSION_DENIED, f"ERR_APPROVAL_REQUIRED: {ev.reason}")
+            summary = (
+                f"Allow shortcut {ctx['shortcut']} on {app_id or window_id}?"
+                if "shortcut" in ctx
+                else f"Allow AI GUI input ({action_label}) on {app_id or window_id}?"
+            )
+            approved, _ = self._request_approval_sync(
+                "gui.input",
+                summary,
+                {"window_id": window_id, "app_id": app_id, "reason": ev.reason, **ctx},
+            )
+            if not approved:
+                self.audit.log(
+                    "gui",
+                    action_label,
+                    "deny",
+                    detail={"window_id": window_id, "app_id": app_id, "reason": "User denied", **ctx},
+                )
+                raise MutaError(ERR_PERMISSION_DENIED, "ERR_PERMISSION_DENIED: User denied GUI input")
+
+    def _check_agent_input_target(
+        self, wid: int, *, action_label: str, keys: list[Any] | None = None
+    ) -> dict[str, Any] | None:
+        win_meta: dict[str, Any] | None = None
+        app_id = ""
+        owner = "OWNER_AI"
+        paused = False
+        if self.compositor.is_available():
+            win_meta = self.compositor.get_window_by_id(wid)
+            owner = str(win_meta.get("owner") or "OWNER_USER") if win_meta else "OWNER_USER"
+            paused = bool(win_meta.get("paused", False)) if win_meta else False
+            app_id = str(win_meta.get("app_id") or "") if win_meta else ""
+        self._enforce_gui_input_policy(
+            wid, app_id, owner=owner, paused=paused, action_label=action_label, keys=keys
+        )
+        return win_meta
+
+    def _execute_agent_tool(self, name: str, args: dict[str, Any]) -> Any:
+        """Direct in-process tool execution for API-based drivers with full policy & audit enforcement."""
+        try:
+            if name == "desktop_list_windows":
+                if self.compositor.is_available():
+                    wins = [
+                        w
+                        for w in self.compositor.list_windows()
+                        if not is_hard_protected_app(str(w.get("app_id") or ""))
+                        and self.policy.evaluate(
+                            "window.read",
+                            {
+                                "app_id": str(w.get("app_id") or ""),
+                                "owner": str(w.get("owner") or "OWNER_USER"),
+                                "readable": bool(w.get("readable", False)),
+                            },
+                        ).decision != "deny"
+                    ]
+                else:
+                    wins = self._filtered_a11y_windows()
+                if self.sandbox_apps.list_instances():
+                    for w in wins:
+                        wpid = int(w.get("pid") or 0)
+                        if wpid > 0:
+                            m = self.sandbox_apps.match_pid(wpid)
+                            if m.get("matched") and m.get("source") == "sandbox":
+                                sbx = m["sandbox"]
+                                w["sandbox_dir"] = sbx["target_dir"]
+                                w["sandbox_mode"] = sbx["dir_mode"]
+                                w["sandbox_id"] = sbx["sandbox_id"]
+                                w["console_mounted"] = True
+                return wins
+
+            if name == "desktop_get_a11y_tree":
+                wid = int(args["window_id"])
+                win_meta = self.compositor.get_window_by_id(wid) if self.compositor.is_available() else None
+                if self.compositor.is_available() and win_meta is None:
+                    raise MutaError(ERR_PERMISSION_DENIED, "window not readable")
+                app_id = str(win_meta.get("app_id") or "") if win_meta else ""
+                owner = str(win_meta.get("owner") or "OWNER_AI") if win_meta else "OWNER_AI"
+                readable = bool(win_meta.get("readable", True)) if win_meta else True
+                self._enforce_window_read_policy(wid, app_id, owner, readable, action_label="get_a11y_tree")
+                geom = win_meta.get("geometry") if win_meta else None
+                _, tree_json, _ = self.a11y.get_snapshot(
+                    wid,
+                    pid=int(win_meta["pid"]) if win_meta and win_meta.get("pid") else None,
+                    title=str(win_meta["title"]) if win_meta and win_meta.get("title") else None,
+                    app_id=app_id or None,
+                    geometry=[int(v) for v in geom] if isinstance(geom, (list, tuple)) and len(geom) == 4 else None,
+                    diff_from=str(args["diff_from"]) if args.get("diff_from") else None,
+                    max_depth=int(args.get("max_depth", 12)),
+                    max_nodes=int(args.get("max_nodes", 250)),
+                )
+                self.audit.log("gui", "get_a11y_tree", "allow", detail={"window_id": wid, "app_id": app_id})
+                return json.loads(tree_json)
+
+            if name in ("desktop_capture_window", "desktop_zoom_region"):
+                wid = int(args["window_id"])
+                win_meta = self.compositor.get_window_by_id(wid) if self.compositor.is_available() else None
+                if self.compositor.is_available() and win_meta is None:
+                    raise MutaError(ERR_PERMISSION_DENIED, "window not readable")
+                app_id = str(win_meta.get("app_id") or "") if win_meta else ""
+                owner = str(win_meta.get("owner") or "OWNER_AI") if win_meta else "OWNER_AI"
+                readable = bool(win_meta.get("readable", True)) if win_meta else True
+                self._enforce_window_read_policy(wid, app_id, owner, readable, action_label=name)
+                logical_size = None
+                geom = win_meta.get("geometry") if win_meta else None
+                if isinstance(geom, (list, tuple)) and len(geom) == 4 and int(geom[2]) > 0 and int(geom[3]) > 0:
+                    logical_size = (int(geom[2]), int(geom[3]))
+                if name == "desktop_zoom_region":
+                    crop = {
+                        "x": int(args["x"]),
+                        "y": int(args["y"]),
+                        "width": int(args["width"]),
+                        "height": int(args["height"]),
+                        "format": "png",
+                    }
+                    payload = self.capture.capture_png_b64(
+                        wid, crop=crop, overlay_som=False, logical_size=logical_size
+                    )
+                else:
+                    overlay_som = bool(args.get("overlay_som", False))
+                    snap = self.a11y.get_latest_snapshot(wid) if overlay_som else None
+                    payload = self.capture.capture_png_b64(
+                        wid,
+                        crop={"format": "jpeg"},
+                        overlay_som=overlay_som,
+                        snapshot=snap,
+                        logical_size=logical_size,
+                    )
+                self.audit.log("gui", name, "allow", detail={"window_id": wid, "app_id": app_id})
+                return payload
+
+            if name == "desktop_capture_screen":
+                if not self._boost_active:
+                    raise MutaError(ERR_PERMISSION_DENIED, "desktop_capture_screen requires Boost mode")
+                if self._boost_paused:
+                    raise MutaError(ERR_PAUSED_BY_USER, "Boost mode is paused by user intervention")
+                monitor_idx = int(args.get("monitor_index", -1))
+                png_bytes, rects = self.compositor.capture_screen(monitor_idx)
+                self.audit.log(
+                    "gui",
+                    "capture_screen",
+                    "allow",
+                    detail={"monitor_index": monitor_idx, "redacted_rects": len(rects)},
+                )
+                return {
+                    "mime_type": "image/png",
+                    "data_base64": base64.b64encode(png_bytes).decode("ascii"),
+                    "redacted_rects": len(rects),
+                }
+
+            if name == "desktop_click_ref":
+                wid = int(args["window_id"])
+                sid = str(args["snapshot_id"])
+                ref = str(args["ref"])
+                act = str(args.get("action") or "click")
+                btn = int(args.get("button", 1))
+                self._check_agent_input_target(wid, action_label=f"click_ref.{act}")
+                if btn == 1 or act != "click":
+                    handled = self.a11y.invoke_action(wid, sid, ref, act, "")
+                    if handled:
+                        self.audit.log("gui", f"click_ref.{act}", "allow", detail={"window_id": wid, "ref": ref})
+                        return {"handled": True, "method": "atspi", "action": act}
+                    if act != "click":
+                        return {"handled": False, "method": "atspi_action_failed", "action": act}
+                x, y, w, h = self.a11y.get_ref_bounds(wid, sid, ref)
+                cx, cy = x + w / 2.0, y + h / 2.0
+                self.compositor._call("InjectPointerMove", GLib.Variant("(tdd)", (wid, cx, cy)))
                 self.compositor._call("InjectPointerButton", GLib.Variant("(tub)", (wid, btn, True)))
                 self.compositor._call("InjectPointerButton", GLib.Variant("(tub)", (wid, btn, False)))
-            elif act == "double_click":
-                for _ in range(2):
+                self.audit.log("gui", "click_ref.pointer", "allow", detail={"window_id": wid, "ref": ref, "button": btn})
+                return {"handled": True, "method": "seat1_pointer_fallback", "x": cx, "y": cy, "button": btn}
+
+            if name == "desktop_pointer_action":
+                wid = int(args["window_id"])
+                act = str(args.get("action", "click"))
+                x, y = float(args["x"]), float(args["y"])
+                btn = int(args.get("button", 1))
+                self._check_agent_input_target(wid, action_label=f"pointer.{act}")
+                self.compositor._call("InjectPointerMove", GLib.Variant("(tdd)", (wid, x, y)))
+                if act == "click":
                     self.compositor._call("InjectPointerButton", GLib.Variant("(tub)", (wid, btn, True)))
                     self.compositor._call("InjectPointerButton", GLib.Variant("(tub)", (wid, btn, False)))
-            return {"ok": True}
-        if name == "desktop_type_text":
-            wid = int(args["window_id"])
-            self.compositor._call("CommitText", GLib.Variant("(ts)", (wid, str(args["text"]))))
-            return {"ok": True}
-        if name == "desktop_key_event":
-            wid = int(args["window_id"])
-            key_map = {
-                "return": 0xFF0D, "enter": 0xFF0D, "tab": 0xFF09, "escape": 0xFF1B,
-                "backspace": 0xFF08, "space": 0x0020, "control_l": 0xFFE3, "shift_l": 0xFFE1, "alt_l": 0xFFE9,
-            }
-            kvs = [
-                int(k) if isinstance(k, int) else key_map.get(str(k).lower(), ord(str(k)[0]) if str(k) else 0)
-                for k in args.get("keys", [])
-            ]
-            for kv in kvs:
-                self.compositor._call("InjectKeyEvent", GLib.Variant("(tub)", (wid, kv, True)))
-            for kv in reversed(kvs):
-                self.compositor._call("InjectKeyEvent", GLib.Variant("(tub)", (wid, kv, False)))
-            return {"ok": True}
-        if name == "console_exec":
-            res = self.console.exec("default", str(args["command"]))
-            return {"exit_code": res.exit_code, "stdout": res.stdout, "stderr": res.stderr, "cwd": res.cwd}
-        return {"error": f"Unknown tool: {name}"}
+                elif act == "double_click":
+                    for _ in range(2):
+                        self.compositor._call("InjectPointerButton", GLib.Variant("(tub)", (wid, btn, True)))
+                        self.compositor._call("InjectPointerButton", GLib.Variant("(tub)", (wid, btn, False)))
+                elif act == "scroll":
+                    dx = float(args.get("scroll_dx", 0.0))
+                    dy = float(args.get("scroll_dy", 0.0))
+                    self.compositor._call("InjectPointerScroll", GLib.Variant("(tdd)", (wid, dx, dy)))
+                self.audit.log("gui", f"pointer.{act}", "allow", detail={"window_id": wid, "x": x, "y": y})
+                return {"ok": True}
+
+            if name == "desktop_type_text":
+                wid = int(args["window_id"])
+                txt = str(args["text"])
+                self._check_agent_input_target(wid, action_label="type_text")
+                self.compositor._call("CommitText", GLib.Variant("(ts)", (wid, txt)))
+                self.audit.log("gui", "type_text", "allow", detail={"window_id": wid, "length": len(txt)})
+                return {"ok": True}
+
+            if name == "desktop_key_event":
+                wid = int(args["window_id"])
+                keys = list(args.get("keys") or [])
+                self._check_agent_input_target(wid, action_label="key_event", keys=keys)
+                kvs = [_resolve_xkb_keyval(k) for k in keys]
+                for kv in kvs:
+                    self.compositor._call("InjectKeyEvent", GLib.Variant("(tub)", (wid, kv, True)))
+                for kv in reversed(kvs):
+                    self.compositor._call("InjectKeyEvent", GLib.Variant("(tub)", (wid, kv, False)))
+                self.audit.log("gui", "key_event", "allow", detail={"window_id": wid, "keys": [str(k) for k in keys]})
+                return {"ok": True}
+
+            if name == "desktop_batch_actions":
+                wid = int(args["window_id"])
+                steps = list(args.get("actions") or [])
+                self._check_agent_input_target(wid, action_label="batch_actions")
+                executed = 0
+                for step in steps:
+                    if not isinstance(step, dict):
+                        continue
+                    op = str(step.get("type") or "").strip().lower()
+                    if op == "sleep_ms":
+                        time.sleep(min(max(int(step.get("ms", 0)), 0), 5000) / 1000.0)
+                    elif op == "key":
+                        keys = list(step.get("keys") or [])
+                        self._check_agent_input_target(wid, action_label="batch.key", keys=keys)
+                        kvs = [_resolve_xkb_keyval(k) for k in keys]
+                        for kv in kvs:
+                            self.compositor._call("InjectKeyEvent", GLib.Variant("(tub)", (wid, kv, True)))
+                        for kv in reversed(kvs):
+                            self.compositor._call("InjectKeyEvent", GLib.Variant("(tub)", (wid, kv, False)))
+                    elif op == "type_text":
+                        self.compositor._call("CommitText", GLib.Variant("(ts)", (wid, str(step.get("text", "")))))
+                    elif op in ("click", "double_click", "move", "scroll"):
+                        x, y = float(step.get("x", 0)), float(step.get("y", 0))
+                        btn = int(step.get("button", 1))
+                        self.compositor._call("InjectPointerMove", GLib.Variant("(tdd)", (wid, x, y)))
+                        if op == "click":
+                            self.compositor._call("InjectPointerButton", GLib.Variant("(tub)", (wid, btn, True)))
+                            self.compositor._call("InjectPointerButton", GLib.Variant("(tub)", (wid, btn, False)))
+                        elif op == "double_click":
+                            for _ in range(2):
+                                self.compositor._call("InjectPointerButton", GLib.Variant("(tub)", (wid, btn, True)))
+                                self.compositor._call("InjectPointerButton", GLib.Variant("(tub)", (wid, btn, False)))
+                        elif op == "scroll":
+                            self.compositor._call(
+                                "InjectPointerScroll",
+                                GLib.Variant("(tdd)", (wid, float(step.get("scroll_dx", 0)), float(step.get("scroll_dy", 0)))),
+                            )
+                    else:
+                        return {"error": f"Unknown batch action: {op}", "executed": executed}
+                    executed += 1
+                self.audit.log("gui", "batch_actions", "allow", detail={"window_id": wid, "executed": executed})
+                return {"ok": True, "executed": executed}
+
+            if name == "desktop_clipboard":
+                mode = str(args.get("mode") or "read").strip().lower()
+                act = "gui.clipboard_write" if mode == "write" else "gui.clipboard_read"
+                ev = self.policy.evaluate(act, {})
+                if ev.decision == "deny":
+                    self.audit.log("gui", act, "deny", detail={"reason": ev.reason})
+                    raise MutaError(ERR_PERMISSION_DENIED, ev.reason)
+                if ev.decision == "ask":
+                    approved, _ = self._request_approval_sync(act, f"Allow AI {act}?", {"mode": mode})
+                    if not approved:
+                        self.audit.log("gui", act, "deny", detail={"reason": "User denied"})
+                        raise MutaError(ERR_PERMISSION_DENIED, "User denied clipboard access")
+                if mode == "write":
+                    txt = str(args.get("text") or "")
+                    self.compositor.set_clipboard("text/plain;charset=utf-8", txt.encode("utf-8"))
+                    self.audit.log("gui", act, "allow", detail={"bytes": len(txt.encode("utf-8"))})
+                    return {"ok": True}
+                data = self.compositor.get_clipboard("text/plain;charset=utf-8")
+                self.audit.log("gui", act, "allow", detail={"bytes": len(data)})
+                return {"text": data.decode("utf-8", errors="replace")}
+
+            if name == "console_exec":
+                sid = str(args.get("session_id") or "default")
+                timeout_ms = int(args.get("timeout_ms") or 0) or None
+                res = self.console.exec(sid, str(args["command"]), timeout_ms=timeout_ms)
+                return {
+                    "exit_code": res.exit_code,
+                    "stdout": res.stdout,
+                    "stderr": res.stderr,
+                    "cwd": res.cwd,
+                    "timed_out": res.timed_out,
+                }
+
+            if name == "console_interactive":
+                mode = str(args.get("mode") or "read").strip().lower()
+                sid = str(args.get("session_id") or "default")
+                if mode == "send":
+                    self.console.send_input(sid, str(args.get("input_text") or ""))
+                    return {"ok": True}
+                if mode == "list":
+                    return {"sessions": self.console.list_sessions()}
+                next_seq, text_out = self.console.read_buffer(sid, int(args.get("since_seq", 0)))
+                return {"next_seq": next_seq, "text": text_out}
+
+            if name == "desktop_launch_app":
+                return self._launch_app_for_boost(
+                    app_id=str(args.get("app_id") or ""),
+                    command=str(args.get("command") or ""),
+                    working_dir=str(args.get("working_dir") or ""),
+                    wayland_display="",
+                )
+
+            if name == "desktop_window_manage":
+                if not self._boost_active:
+                    raise MutaError(ERR_PERMISSION_DENIED, "desktop_window_manage requires Boost mode")
+                if self._boost_paused:
+                    raise MutaError(ERR_PAUSED_BY_USER, "Boost mode is paused by user intervention")
+                wid = int(args.get("window_id") or 0)
+                act = str(args.get("action") or "")
+                vparams: dict[str, GLib.Variant] = {}
+                for k in ("x", "y", "width", "height", "workspace_index"):
+                    if k in args and args[k] is not None:
+                        vparams[k] = GLib.Variant("x", int(args[k]))
+                (ok,) = self.compositor._call("ManageWindow", GLib.Variant("(tsa{sv})", (wid, act, vparams)))
+                self.audit.log("boost", f"window_manage.{act}", "allow", detail={"window_id": wid})
+                return {"ok": bool(ok)}
+
+            if name == "desktop_global_shortcut":
+                keys = [str(k) for k in (args.get("keys") or [])]
+                shortcut_str = format_shortcut_keys(keys)
+                ev = self.policy.evaluate("gui.shortcut", {"shortcut": shortcut_str})
+                if ev.decision == "deny":
+                    self.audit.log("gui", "global_shortcut", "deny", detail={"shortcut": shortcut_str, "reason": ev.reason})
+                    raise MutaError(ERR_PERMISSION_DENIED, ev.reason)
+                if ev.decision == "ask":
+                    ok_appr, _ = self._request_approval_sync(
+                        "gui.shortcut", f"Allow global shortcut {shortcut_str}?", {"shortcut": shortcut_str}
+                    )
+                    if not ok_appr:
+                        self.audit.log("gui", "global_shortcut", "deny", detail={"shortcut": shortcut_str, "reason": "User denied"})
+                        raise MutaError(ERR_PERMISSION_DENIED, "User denied shortcut")
+                (ok,) = self.compositor._call("TriggerGlobalShortcut", GLib.Variant("(as)", (keys,)))
+                self.audit.log("gui", "global_shortcut", "allow", detail={"shortcut": shortcut_str})
+                return {"ok": bool(ok)}
+
+            return {"error": f"Unknown tool: {name}"}
+        except MutaError as exc:
+            return {"error_code": exc.code, "error": exc.message}
+
+    def _filtered_a11y_windows(self) -> list[dict[str, Any]]:
+        """List AT-SPI2 windows filtered by hard-protected apps, read policy, and compositor visibility."""
+        raw = self.a11y.list_atspi_windows()
+        comp_pids: set[int] | None = None
+        if self.compositor.is_available():
+            comp_wins = self.compositor.list_windows()
+            comp_pids = {int(w.get("pid") or 0) for w in comp_wins if int(w.get("pid") or 0) > 0}
+        out: list[dict[str, Any]] = []
+        for w in raw:
+            app_id = str(w.get("app_id") or "")
+            if is_hard_protected_app(app_id):
+                continue
+            ev = self.policy.evaluate(
+                "window.read",
+                {"app_id": app_id, "owner": "OWNER_USER", "readable": True},
+            )
+            if ev.decision == "deny":
+                continue
+            if comp_pids is not None:
+                wpid = int(w.get("pid") or 0)
+                if wpid <= 0 or wpid not in comp_pids:
+                    continue
+            out.append(w)
+        return out
 
     def _on_prepare_for_sleep(self, going_to_sleep: bool) -> None:
         if going_to_sleep:
@@ -496,6 +1369,7 @@ class MutaDaemonService:
         )
 
     def stop(self) -> None:
+        self.agents.shutdown()
         self.power.stop()
         self.watchdog.stop()
         self.sandbox_apps.close_all()
@@ -547,6 +1421,12 @@ class MutaDaemonService:
         )
 
     def _emit_policy_changed(self, cfg: Any) -> None:
+        if self._boost_active:
+            try:
+                self.console.refresh_sandbox_mounts()
+            except Exception:
+                pass
+            self._emit_boost_state_changed()
         if self._conn is None:
             return
         payload = json.dumps(cfg.to_dict(), ensure_ascii=False)
@@ -587,12 +1467,14 @@ class MutaDaemonService:
         self._resolve_approval(str(req_id), bool(approved), dict(options))
 
     def _resolve_approval(self, req_id: str, approved: bool, options: dict[str, Any]) -> None:
+        # Pop atomically so duplicate RPC + signal deliveries only resolve and log once (FUNC-11)
         with self._approval_lock:
-            pending = self._pending_approvals.get(req_id)
-        if pending is not None:
-            pending.approved = approved
-            pending.options = options
-            pending.event.set()
+            pending = self._pending_approvals.pop(req_id, None)
+        if pending is None:
+            return
+        pending.approved = approved
+        pending.options = options
+        pending.event.set()
         self.audit.log(
             "approval",
             "resolved",
@@ -614,10 +1496,13 @@ class MutaDaemonService:
         # Dispatch potentially blocking calls on worker threads so GLib MainLoop stays responsive
         blocking_methods = {
             "ConsoleExec",
+            "ConsoleSendInput",
             "RequestApproval",
             "GetA11ySnapshot",
+            "InvokeA11yAction",
             "CaptureWindowPng",
             "ListAgentModels",
+            "TestAgentConnection",
             "DetectWindowDirectory",
         }
         if method_name in blocking_methods:
@@ -645,6 +1530,9 @@ class MutaDaemonService:
             invocation.return_dbus_error("org.muta.AiDesktop.Error.INTERNAL", str(exc))
 
     def _dispatch(self, method: str, args: tuple[Any, ...], sender: str) -> GLib.Variant | None:
+        if method in _PRIVILEGED_DBUS_METHODS:
+            self._verify_trusted_ui_caller(sender, method)
+
         if method == "GetPolicy":
             return GLib.Variant("(s)", (json.dumps(self.policy.config.to_dict(), ensure_ascii=False),))
 
@@ -664,6 +1552,19 @@ class MutaDaemonService:
             ev = self.policy.evaluate(action, ctx)
             return GLib.Variant("(ss)", (ev.decision, ev.reason))
 
+        if method == "LogGuiAudit":
+            action, window_id, decision, detail_json = str(args[0]), int(args[1]), str(args[2]), str(args[3])
+            try:
+                detail = json.loads(detail_json) if detail_json else {}
+            except Exception:
+                detail = {"raw": detail_json[:200]}
+            if not isinstance(detail, dict):
+                detail = {"value": detail}
+            detail["window_id"] = window_id
+            norm_dec = decision if decision in ("allow", "ask", "deny") else "allow"
+            self.audit.log("gui", action, norm_dec, detail=detail)  # type: ignore[arg-type]
+            return None
+
         if method == "GetAllowedDirs":
             dirs = self.policy.get_allowed_dirs()
             return GLib.Variant("(a(ss))", (dirs,))
@@ -680,17 +1581,16 @@ class MutaDaemonService:
             pid = int(opts["pid"]) if "pid" in opts else None
             title = str(opts["title"]) if "title" in opts else None
             app_id = str(opts["app_id"]) if "app_id" in opts else None
+            geometry: list[int] | None = None
+            owner = "OWNER_AI"
+            readable = True
             if self.compositor.is_available():
                 win_meta = self.compositor.get_window_by_id(window_id)
                 if win_meta is None:
+                    self.audit.log("gui", "get_a11y_snapshot", "deny", detail={"window_id": window_id, "reason": "not_readable"})
                     raise MutaError(
                         ERR_PERMISSION_DENIED,
                         f"Window {window_id} is not readable by AI (OWNER_USER and not flagged readable)",
-                    )
-                if is_hard_protected_app(str(win_meta.get("app_id") or "")):
-                    raise MutaError(
-                        ERR_PERMISSION_DENIED,
-                        "ERR_PERMISSION_DENIED: Muta Settings window is unconditionally protected",
                     )
                 if pid is None and win_meta.get("pid"):
                     pid = int(win_meta["pid"])
@@ -698,25 +1598,40 @@ class MutaDaemonService:
                     title = str(win_meta["title"])
                 if app_id is None and win_meta.get("app_id"):
                     app_id = str(win_meta["app_id"])
+                owner = str(win_meta.get("owner") or "OWNER_USER")
+                readable = bool(win_meta.get("readable", False))
+                raw_geom = win_meta.get("geometry")
+                if isinstance(raw_geom, (list, tuple)) and len(raw_geom) == 4:
+                    geometry = [int(v) for v in raw_geom]
+            self._enforce_window_read_policy(
+                window_id, app_id or "", owner, readable, action_label="get_a11y_snapshot"
+            )
             snap_id, tree_json, truncated = self.a11y.get_snapshot(
                 window_id,
                 pid=pid,
                 title=title,
                 app_id=app_id,
+                geometry=geometry,
                 diff_from=str(opts["diff_from"]) if opts.get("diff_from") else None,
                 max_depth=int(opts.get("max_depth", 12)),
                 max_nodes=int(opts.get("max_nodes", 250)),
             )
+            self.audit.log("gui", "get_a11y_snapshot", "allow", detail={"window_id": window_id, "app_id": app_id or ""})
             return GLib.Variant("(ssb)", (snap_id, tree_json, truncated))
 
         if method == "InvokeA11yAction":
             window_id, snap_id, ref_id, action, value = args
             wid = int(window_id)
+            app_id = ""
+            owner = "OWNER_AI"
+            paused = False
             if self.compositor.is_available():
                 win_meta = self.compositor.get_window_by_id(wid)
                 owner = str(win_meta.get("owner", "OWNER_USER")) if win_meta else "OWNER_USER"
                 paused = bool(win_meta.get("paused", False)) if win_meta else False
+                app_id = str(win_meta.get("app_id") or "") if win_meta else ""
                 if owner == "OWNER_USER":
+                    self.audit.log("gui", f"a11y.{action}", "deny", detail={"window_id": wid, "reason": "OWNER_USER"})
                     raise MutaError(
                         ERR_PERMISSION_DENIED,
                         "ERR_PERMISSION_DENIED: AT-SPI2 action blocked on OWNER_USER window",
@@ -726,7 +1641,16 @@ class MutaDaemonService:
                         ERR_PAUSED_BY_USER,
                         "ERR_PAUSED_BY_USER: OWNER_SHARED window is paused by user intervention",
                     )
+            self._enforce_gui_input_policy(
+                wid, app_id, owner=owner, paused=paused, action_label=f"a11y.{action}"
+            )
             handled = self.a11y.invoke_action(wid, str(snap_id), str(ref_id), str(action), str(value))
+            self.audit.log(
+                "gui",
+                f"a11y.{action}",
+                "allow",
+                detail={"window_id": wid, "ref": str(ref_id), "app_id": app_id, "handled": handled},
+            )
             return GLib.Variant("(b)", (handled,))
 
         if method == "GetA11yRefBounds":
@@ -735,15 +1659,48 @@ class MutaDaemonService:
             return GLib.Variant("(iiii)", (int(bounds[0]), int(bounds[1]), int(bounds[2]), int(bounds[3])))
 
         if method == "ListA11yWindows":
-            wins = self.a11y.list_atspi_windows()
+            wins = self._filtered_a11y_windows()
             return GLib.Variant("(s)", (json.dumps(wins, ensure_ascii=False),))
 
         if method == "CaptureWindowPng":
             window_id = int(args[0])
             overlay_som = bool(args[1])
             crop = dict(args[2]) or None
+            logical_size: tuple[int, int] | None = None
+            app_id = ""
+            if self.compositor.is_available():
+                win_meta = self.compositor.get_window_by_id(window_id)
+                if win_meta is None:
+                    self.audit.log("gui", "capture_window", "deny", detail={"window_id": window_id, "reason": "not_readable"})
+                    raise MutaError(
+                        ERR_PERMISSION_DENIED,
+                        f"Window {window_id} is not readable by AI",
+                    )
+                app_id = str(win_meta.get("app_id") or "")
+                self._enforce_window_read_policy(
+                    window_id,
+                    app_id,
+                    str(win_meta.get("owner") or "OWNER_USER"),
+                    bool(win_meta.get("readable", False)),
+                    action_label="capture_window",
+                )
+                raw_geom = win_meta.get("geometry")
+                if isinstance(raw_geom, (list, tuple)) and len(raw_geom) == 4 and int(raw_geom[2]) > 0 and int(raw_geom[3]) > 0:
+                    logical_size = (int(raw_geom[2]), int(raw_geom[3]))
             snap = self.a11y.get_latest_snapshot(window_id) if overlay_som else None
-            payload = self.capture.capture_png_b64(window_id, crop=crop, overlay_som=overlay_som, snapshot=snap)
+            payload = self.capture.capture_png_b64(
+                window_id,
+                crop=crop,
+                overlay_som=overlay_som,
+                snapshot=snap,
+                logical_size=logical_size,
+            )
+            self.audit.log(
+                "gui",
+                "capture_window",
+                "allow",
+                detail={"window_id": window_id, "app_id": app_id, "overlay_som": overlay_som, "cropped": bool(crop)},
+            )
             return GLib.Variant("(s)", (json.dumps(payload, ensure_ascii=False),))
 
         if method == "ConsoleExec":
@@ -786,6 +1743,8 @@ class MutaDaemonService:
                 str(args[5]),
             )
             mode_val = "ro" if dir_mode == "ro" else "rw"
+            inc_policy = self._boost_active and self.policy.config.boost.sandbox_mode != "unrestricted"
+            inc_home = self._boost_active and self.policy.config.boost.sandbox_mode == "home_plus_policy"
             inst = self.sandbox_apps.launch_sandboxed_app(
                 kind=kind,
                 target_dir=target_dir,
@@ -793,6 +1752,8 @@ class MutaDaemonService:
                 target_owner=target_owner,
                 original_window_id=orig_wid,
                 wayland_display=wl_disp,
+                include_policy_dirs=inc_policy,
+                include_home_rw=inc_home,
             )
             return GLib.Variant("(s)", (json.dumps(inst, ensure_ascii=False),))
 
@@ -931,40 +1892,51 @@ class MutaDaemonService:
             return GLib.Variant("(b)", (ok,))
 
         if method == "GetGeminiApiKeyStatus":
-            key_file = Path.home() / ".config" / "muta" / "gemini_api_key"
-            configured = bool(os.environ.get("GEMINI_API_KEY", "").strip()) or (
-                key_file.is_file() and bool(key_file.read_text(encoding="utf-8", errors="ignore").strip())
-            )
-            return GLib.Variant("(b)", (configured,))
+            return GLib.Variant("(b)", (has_provider_api_key("gemini"),))
 
         if method == "SetGeminiApiKey":
             key_val = str(args[0]).strip()
-            key_file = Path.home() / ".config" / "muta" / "gemini_api_key"
-            if not key_val:
-                if key_file.exists():
-                    key_file.unlink()
-            else:
-                key_file.parent.mkdir(parents=True, exist_ok=True)
-                key_file.write_text(key_val + "\n", encoding="utf-8")
-                os.chmod(key_file, 0o600)
+            set_provider_api_key("gemini", key_val)
             self.agents.invalidate_model_cache("gemini-api")
-            self.audit.log("settings", "set_gemini_api_key", "allow", actor="user", detail={"cleared": not bool(key_val)})
+            self.audit.log("settings", "set_provider_api_key", "allow", actor="user", detail={"provider": "gemini", "cleared": not bool(key_val)})
             return GLib.Variant("(b)", (True,))
+
+        if method == "GetProviderApiKeyStatus":
+            provider = normalize_api_provider(str(args[0]))
+            return GLib.Variant("(b)", (has_provider_api_key(provider),))
+
+        if method == "SetProviderApiKey":
+            provider = normalize_api_provider(str(args[0]))
+            key_val = str(args[1]).strip()
+            set_provider_api_key(provider, key_val)
+            for target_drv in {
+                "gemini": ("gemini-api",),
+                "anthropic": ("claude-api", "claude"),
+                "openai_compat": ("openai-compat",),
+            }.get(provider, ()):
+                self.agents.invalidate_model_cache(target_drv)
+            self.audit.log(
+                "settings",
+                "set_provider_api_key",
+                "allow",
+                actor="user",
+                detail={"provider": provider, "cleared": not bool(key_val)},
+            )
+            return GLib.Variant("(b)", (True,))
+
+        if method == "TestAgentConnection":
+            drv_name = str(args[0]).strip()
+            drv = self.agents.get(drv_name) if drv_name else self.agents.active()
+            if drv is None:
+                res = {"ok": False, "models_count": 0, "message": f"Unknown driver: {drv_name}"}
+            else:
+                res = drv.test_connection()
+            return GLib.Variant("(s)", (json.dumps(res, ensure_ascii=False),))
 
         if method == "RequestApproval":
             category, summary, detail, timeout_ms = str(args[0]), str(args[1]), dict(args[2]), int(args[3])
-            req_id = f"req_{uuid.uuid4().hex[:10]}"
-            pending = PendingApproval(req_id)
-            with self._approval_lock:
-                self._pending_approvals[req_id] = pending
-            self.audit.log("approval", "requested", "ask", detail={"req_id": req_id, "category": category, "summary": summary})
-            if self.compositor.is_available():
-                self.compositor.show_approval_request(req_id, category, summary, detail)
-            wait_sec = max(1.0, (timeout_ms or 60000) / 1000.0)
-            pending.event.wait(timeout=wait_sec)
-            with self._approval_lock:
-                self._pending_approvals.pop(req_id, None)
-            return GLib.Variant("(bs)", (pending.approved, json.dumps(pending.options, ensure_ascii=False)))
+            approved, opts = self._request_approval_sync(category, summary, detail, timeout_ms=timeout_ms)
+            return GLib.Variant("(bs)", (approved, json.dumps(opts, ensure_ascii=False)))
 
         if method == "ResolveApproval":
             req_id, approved, opts_json = str(args[0]), bool(args[1]), str(args[2])
@@ -978,11 +1950,47 @@ class MutaDaemonService:
 
         if method == "SetClamshellMode":
             self.power.set_clamshell_mode(bool(args[0]))
+            self._emit_power_state_changed()
             return None
 
         if method == "SetDisplayPowerSave":
             self.power.set_display_power_save(bool(args[0]))
+            self._emit_power_state_changed()
             return None
+
+        if method == "GetPowerState":
+            return GLib.Variant("(bb)", (self.power._clamshell_enabled, self.power._display_off))
+
+        if method == "GetBoostState":
+            return GLib.Variant(
+                "(bbs)",
+                (self._boost_active, self._boost_paused, self.policy.config.boost.sandbox_mode),
+            )
+
+        if method == "SetBoostState":
+            active, paused = bool(args[0]), bool(args[1])
+            self._boost_active = active
+            self._boost_paused = paused if active else False
+            self.console.refresh_sandbox_mounts()
+            self.audit.log(
+                "boost",
+                "set_state",
+                "allow",
+                actor="user",
+                detail={
+                    "active": self._boost_active,
+                    "paused": self._boost_paused,
+                    "sandbox_mode": self.policy.config.boost.sandbox_mode,
+                },
+            )
+            self._emit_boost_state_changed()
+            return GLib.Variant("(b)", (True,))
+
+        if method == "LaunchApp":
+            res = self._launch_app_for_boost(
+                str(args[0]), str(args[1]), str(args[2]), str(args[3])
+            )
+            return GLib.Variant("(s)", (json.dumps(res, ensure_ascii=False),))
 
         if method == "RegisterAgent":
             lease_id = self.watchdog.register(str(args[0]), sender)

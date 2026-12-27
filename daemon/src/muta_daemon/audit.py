@@ -9,6 +9,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from .policy import append_private_line
+
 
 def default_audit_path() -> Path:
     state_home = os.environ.get("XDG_STATE_HOME")
@@ -44,9 +46,7 @@ class AuditLogger:
         }
         line = json.dumps(entry, ensure_ascii=False)
         with self._lock:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            with self.path.open("a", encoding="utf-8") as fp:
-                fp.write(line + "\n")
+            append_private_line(self.path, line + "\n")
         return entry
 
     def tail(self, limit: int = 50) -> list[dict[str, Any]]:

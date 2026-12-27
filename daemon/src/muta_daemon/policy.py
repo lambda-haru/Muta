@@ -26,6 +26,7 @@ ProfileName = Literal["strict", "balanced", "autonomous"]
 ReadScope = Literal["flagged_only", "all_windows"]
 UiLanguage = Literal["auto", "ja", "en"]
 SidebarMode = Literal["overlay", "push"]
+BoostSandboxMode = Literal["follow_policy", "home_plus_policy", "unrestricted"]
 
 VALID_DECISIONS = {"allow", "ask", "deny"}
 VALID_DIR_MODES = {"rw", "ro", "deny"}
@@ -36,12 +37,148 @@ VALID_PROFILES = {"strict", "balanced", "autonomous"}
 VALID_READ_SCOPES = {"flagged_only", "all_windows"}
 VALID_UI_LANGUAGES = {"auto", "ja", "en"}
 VALID_SIDEBAR_MODES = {"overlay", "push"}
+VALID_BOOST_SANDBOX_MODES = {"follow_policy", "home_plus_policy", "unrestricted"}
 
 # Applications unconditionally excluded from AI read and input (cannot be overridden by profile)
 HARD_PROTECTED_APPS: tuple[str, ...] = (
     "org.muta.aidesktop.settings*",
     "*muta-settings*",
+    "*gcr-prompter*",
+    "*polkit*authentication-agent*",
 )
+
+# Sensitive relative paths that are files (vs directories) under $HOME
+_SENSITIVE_HOME_FILES: frozenset[str] = frozenset({
+    ".bashrc",
+    ".bash_profile",
+    ".profile",
+    ".zshrc",
+    ".zprofile",
+    ".netrc",
+    ".git-credentials",
+    ".npmrc",
+    ".pypirc",
+})
+
+_DIR_MODE_SORT_ORDER: dict[str, int] = {"rw": 0, "ro": 1, "deny": 2}
+
+
+def write_private_text(path: Path, text: str) -> None:
+    """Atomically write text to `path` with parent 0700 and file 0600 permissions."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(path.parent, 0o700)
+    except OSError:
+        pass
+    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fp:
+            fp.write(text)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    os.replace(tmp, path)
+
+
+def append_private_line(path: Path, line: str) -> None:
+    """Append a single line to `path`, ensuring parent 0700 and file 0600 permissions."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(path.parent, 0o700)
+    except OSError:
+        pass
+    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+    except OSError:
+        pass
+    with os.fdopen(fd, "a", encoding="utf-8") as fp:
+        fp.write(line)
+
+
+def mask_privilege_escalation_binaries(args: list[str]) -> None:
+    """Mask setuid / privilege-escalation binaries inside bwrap namespaces."""
+    import shutil
+
+    seen: set[str] = set()
+    for bin_name in ("sudo", "pkexec", "su"):
+        found = shutil.which(bin_name)
+        if not found:
+            continue
+        real = str(Path(found).resolve())
+        if real not in seen and Path(real).exists():
+            seen.add(real)
+            args.extend(["--ro-bind", "/dev/null", real])
+
+
+def append_bwrap_directory_mounts(
+    args: list[str],
+    rules: list["DirectoryRule"],
+    *,
+    home_dir: Path,
+    mask_sensitive: bool,
+    sensitive_home_dirs: list[str],
+    allow_write: bool = True,
+) -> tuple[str | None, bool]:
+    """Append depth/mode-sorted bwrap bind/tmpfs mounts + $HOME sensitive masking.
+
+    Returns (first_allowed_dir, home_covered).
+    """
+    sorted_rules = sorted(
+        rules,
+        key=lambda r: (len(r.normalized_path().parts), _DIR_MODE_SORT_ORDER.get(r.mode, 9)),
+    )
+    first_allowed_dir: str | None = None
+    home_covered = False
+    home_resolved = home_dir.resolve()
+
+    for rule in sorted_rules:
+        resolved = rule.normalized_path()
+        target = str(resolved)
+        if rule.mode == "deny":
+            if resolved.is_file() or resolved.is_symlink():
+                args.extend(["--ro-bind", "/dev/null", target])
+            elif resolved.exists():
+                args.extend(["--tmpfs", target, "--remount-ro", target])
+        elif resolved.exists():
+            if first_allowed_dir is None:
+                first_allowed_dir = target
+            flag = "--bind" if (rule.mode == "rw" and allow_write) else "--ro-bind"
+            args.extend([flag, target, target])
+            try:
+                home_resolved.relative_to(resolved)
+                home_covered = True
+            except ValueError:
+                pass
+
+    if home_covered and mask_sensitive:
+        seen_masked: set[str] = set()
+        for rel in sensitive_home_dirs:
+            rel_clean = rel.strip().lstrip("/")
+            if not rel_clean:
+                continue
+            sp = (home_resolved / rel_clean).resolve(strict=False)
+            sp_str = str(sp)
+            if sp_str in seen_masked:
+                continue
+            seen_masked.add(sp_str)
+            if sp.exists() or sp.is_symlink():
+                if sp.is_file() or sp.is_symlink():
+                    args.extend(["--ro-bind", "/dev/null", sp_str])
+                elif sp.is_dir():
+                    args.extend(["--tmpfs", sp_str, "--remount-ro", sp_str])
+            elif sp.parent.is_dir():
+                # Block creation of not-yet-existing sensitive files/dirs inside RW $HOME
+                if rel_clean in _SENSITIVE_HOME_FILES or Path(rel_clean).name in _SENSITIVE_HOME_FILES:
+                    args.extend(["--ro-bind", "/dev/null", sp_str])
+                else:
+                    args.extend(["--tmpfs", sp_str, "--remount-ro", sp_str])
+
+    return first_allowed_dir, home_covered
 
 
 def is_hard_protected_app(app_id: str) -> bool:
@@ -68,12 +205,34 @@ def _default_high_privilege_apps() -> list[str]:
 
 def _default_sensitive_home_dirs() -> list[str]:
     return [
+        # Credentials & secret stores
         ".ssh",
         ".gnupg",
         ".aws",
         ".local/share/keyrings",
         ".config/muta",
         ".gemini",
+        ".claude",
+        ".codex",
+        ".config/gcloud",
+        ".kube",
+        ".docker",
+        ".netrc",
+        ".git-credentials",
+        ".npmrc",
+        ".pypirc",
+        # Session persistence / host-escape vectors when $HOME is mounted RW
+        ".bashrc",
+        ".bash_profile",
+        ".profile",
+        ".zshrc",
+        ".zprofile",
+        ".config/systemd",
+        ".local/share/dbus-1",
+        ".config/autostart",
+        ".local/share/gnome-shell",
+        ".local/bin",
+        ".config/xdg-desktop-portal",
     ]
 
 
@@ -171,9 +330,17 @@ def _default_password_manager_rules() -> list[AppRule]:
 
 def _default_balanced_command_rules() -> list[PatternRule]:
     return [
-        PatternRule(r"(^|[;&|]\s*)sudo\b", "ask", "Privilege escalation requires approval"),
-        PatternRule(r"rm\s+-[a-zA-Z]*r[a-zA-Z]*f[a-zA-Z]*\s+/(?:\s|$)", "deny", "Refusing recursive delete of root"),
-        PatternRule(r"mkfs\b|dd\s+if=.*of=/dev/", "deny", "Destructive disk operation blocked"),
+        PatternRule(
+            r"(?:^|[;&|(`\s])(?:(?:/usr)?/bin/)?\\?(?:sudo|pkexec|su)\b",
+            "ask",
+            "Privilege escalation requires approval",
+        ),
+        PatternRule(
+            r"\brm\b[^\n;|&]*(?:(?:-[a-zA-Z]*r[a-zA-Z]*f|-[a-zA-Z]*f[a-zA-Z]*r|--recursive[^\n;|&]*--force|--force[^\n;|&]*--recursive|-r\s+-f|-f\s+-r)[^\n;|&]*\s+/+(?:\*|\s|$|;|&))",
+            "deny",
+            "Refusing recursive delete of root",
+        ),
+        PatternRule(r"\bmkfs\b|\bdd\s+[^\n;|&]*of=/dev/", "deny", "Destructive disk operation blocked"),
     ]
 
 
@@ -191,6 +358,13 @@ class AgentPolicy:
     driver: str = ""
     model: str = ""
     timeout_sec: int = 0
+    openai_base_url: str = "http://127.0.0.1:8080/v1"
+    claude_base_url: str = "https://api.anthropic.com"
+
+
+@dataclass
+class BoostPolicy:
+    sandbox_mode: BoostSandboxMode = "follow_policy"
 
 
 @dataclass
@@ -198,6 +372,7 @@ class PolicyConfig:
     profile: ProfileName = "balanced"
     ui: UiPolicy = field(default_factory=UiPolicy)
     agent: AgentPolicy = field(default_factory=AgentPolicy)
+    boost: BoostPolicy = field(default_factory=BoostPolicy)
     directories: list[DirectoryRule] = field(default_factory=list)
     console: ConsolePolicy = field(default_factory=ConsolePolicy)
     windows: WindowPolicy = field(default_factory=WindowPolicy)
@@ -319,6 +494,11 @@ class PolicyConfig:
                 "driver": self.agent.driver,
                 "model": self.agent.model,
                 "timeout_sec": self.agent.timeout_sec,
+                "openai_base_url": self.agent.openai_base_url,
+                "claude_base_url": self.agent.claude_base_url,
+            },
+            "boost": {
+                "sandbox_mode": self.boost.sandbox_mode,
             },
             "directories": [asdict(d) for d in self.directories],
             "console": {
@@ -386,6 +566,22 @@ class PolicyConfig:
                 base.agent.model = str(a["model"]).strip()
             if "timeout_sec" in a:
                 base.agent.timeout_sec = max(0, int(a["timeout_sec"]))
+            if "openai_base_url" in a:
+                val = str(a["openai_base_url"]).strip()
+                if val:
+                    base.agent.openai_base_url = val
+            if "claude_base_url" in a:
+                val = str(a["claude_base_url"]).strip()
+                if val:
+                    base.agent.claude_base_url = val
+
+        if "boost" in data and isinstance(data["boost"], dict):
+            b = data["boost"]
+            if "sandbox_mode" in b:
+                bm = str(b["sandbox_mode"]).strip()
+                if bm not in VALID_BOOST_SANDBOX_MODES:
+                    raise ValueError(f"Invalid boost.sandbox_mode: {bm}")
+                base.boost.sandbox_mode = bm  # type: ignore[assignment]
 
         if "directories" in data:
             dirs: list[DirectoryRule] = []
@@ -511,6 +707,11 @@ class PolicyConfig:
             f"driver = {_toml_str(self.agent.driver)}",
             f"model = {_toml_str(self.agent.model)}",
             f"timeout_sec = {self.agent.timeout_sec}",
+            f"openai_base_url = {_toml_str(self.agent.openai_base_url)}",
+            f"claude_base_url = {_toml_str(self.agent.claude_base_url)}",
+            "",
+            "[boost]",
+            f"sandbox_mode = {_toml_str(self.boost.sandbox_mode)}",
             "",
             "[console]",
             f"network = {_toml_str(self.console.network)}",
@@ -594,7 +795,75 @@ def _toml_list(vals: list[str]) -> str:
 
 
 def _normalize_shortcut(s: str) -> str:
-    return re.sub(r"\s+", "", s).lower()
+    raw = re.sub(r"\s+", "", s).lower()
+    if not raw:
+        return ""
+    # Normalize both `<Ctrl><Alt>Delete` and `Control_L+Alt_L+Delete` into canonical `<alt><ctrl>delete`
+    mod_aliases = {
+        "ctrl": "<ctrl>",
+        "control": "<ctrl>",
+        "control_l": "<ctrl>",
+        "control_r": "<ctrl>",
+        "alt": "<alt>",
+        "alt_l": "<alt>",
+        "alt_r": "<alt>",
+        "shift": "<shift>",
+        "shift_l": "<shift>",
+        "shift_r": "<shift>",
+        "super": "<super>",
+        "super_l": "<super>",
+        "super_r": "<super>",
+        "meta": "<super>",
+    }
+    tokens: list[str] = []
+    if "<" in raw and ">" in raw:
+        parts = [p for p in re.split(r"(<[^>]+>)", raw) if p]
+        for p in parts:
+            if p.startswith("<") and p.endswith(">"):
+                inner = p[1:-1]
+                tokens.append(mod_aliases.get(inner, f"<{inner}>"))
+            else:
+                tokens.append(p)
+    else:
+        for p in [x for x in raw.split("+") if x]:
+            tokens.append(mod_aliases.get(p, p))
+    mods = sorted(t for t in tokens if t.startswith("<") and t.endswith(">"))
+    keys = [t for t in tokens if not (t.startswith("<") and t.endswith(">"))]
+    return "".join(mods) + "+".join(keys)
+
+
+def format_shortcut_keys(keys: list[Any]) -> str:
+    """Format a key sequence (names or XKB keyvals) into a normalized shortcut string."""
+    keyval_names = {
+        0xFFE3: "Control_L",
+        0xFFE4: "Control_R",
+        0xFFE9: "Alt_L",
+        0xFFEA: "Alt_R",
+        0xFFE1: "Shift_L",
+        0xFFE2: "Shift_R",
+        0xFFEB: "Super_L",
+        0xFFEC: "Super_R",
+        0xFFE7: "Meta",
+        0xFFFF: "Delete",
+        0xFF0D: "Return",
+        0xFF1B: "Escape",
+        0xFF09: "Tab",
+        **{0xFFBD + i: f"F{i}" for i in range(1, 13)},
+    }
+    parts: list[str] = []
+    for k in keys:
+        if isinstance(k, int):
+            if k in keyval_names:
+                parts.append(keyval_names[k])
+            elif 32 <= k <= 126:
+                parts.append(chr(k))
+            else:
+                parts.append(hex(k))
+        else:
+            s = str(k).strip()
+            if s:
+                parts.append(s)
+    return "+".join(parts)
 
 
 class PolicyEngine:
@@ -652,10 +921,7 @@ class PolicyEngine:
         self._mtime = self.path.stat().st_mtime
 
     def _save_locked(self) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.path.with_suffix(".toml.tmp")
-        tmp.write_text(self._config.to_toml(), encoding="utf-8")
-        tmp.replace(self.path)
+        write_private_text(self.path, self._config.to_toml())
         self._mtime = self.path.stat().st_mtime
 
     def update_from_dict(self, data: dict[str, Any]) -> PolicyConfig:
@@ -679,11 +945,15 @@ class PolicyEngine:
                 driver=self._config.agent.driver,
                 model=self._config.agent.model,
                 timeout_sec=self._config.agent.timeout_sec,
+                openai_base_url=self._config.agent.openai_base_url,
+                claude_base_url=self._config.agent.claude_base_url,
             )
+            old_boost = BoostPolicy(sandbox_mode=self._config.boost.sandbox_mode)
             self._config = PolicyConfig.for_profile(profile)
             self._config.directories = old_dirs
             self._config.ui = old_ui
             self._config.agent = old_agent
+            self._config.boost = old_boost
             self._save_locked()
             self._notify_listeners()
             return self._config
@@ -717,6 +987,8 @@ class PolicyEngine:
             return self._eval_window_read(cfg, ctx)
         if action == "gui.input":
             return self._eval_gui_input(cfg, ctx)
+        if action == "gui.shortcut":
+            return self._eval_gui_shortcut(cfg, ctx)
         if action == "gui.clipboard_read":
             return PolicyEvaluation(cfg.gui.clipboard_read, "Clipboard read policy", "gui.clipboard_read")
         if action == "gui.clipboard_write":
@@ -724,10 +996,30 @@ class PolicyEngine:
 
         return PolicyEvaluation("ask", f"Unknown action '{action}' requires approval", "fallback")
 
+    def _eval_gui_shortcut(self, cfg: PolicyConfig, ctx: dict[str, Any]) -> PolicyEvaluation:
+        raw_keys = str(ctx.get("keys") or ctx.get("shortcut") or "")
+        if raw_keys:
+            norm = _normalize_shortcut(raw_keys)
+            for sc in cfg.gui.sensitive_shortcuts:
+                if _normalize_shortcut(sc) == norm:
+                    return PolicyEvaluation(
+                        decision=cfg.gui.sensitive_shortcut_decision,
+                        reason=f"Sensitive shortcut '{sc}' matched",
+                        rule_source=f"gui.sensitive_shortcuts:{sc}",
+                        error_code="ERR_PERMISSION_DENIED"
+                        if cfg.gui.sensitive_shortcut_decision == "deny"
+                        else None,
+                    )
+        return PolicyEvaluation(
+            decision=cfg.gui.default_input,
+            reason="Global shortcut policy",
+            rule_source="gui.default_input",
+        )
+
     def _eval_console_exec(self, cfg: PolicyConfig, ctx: dict[str, Any]) -> PolicyEvaluation:
         command = str(ctx.get("command", ""))
         for rule in cfg.console.command_rules:
-            if re.search(rule.pattern, command):
+            if re.search(rule.pattern, command, re.MULTILINE):
                 return PolicyEvaluation(
                     decision=rule.decision,
                     reason=rule.reason or f"Matched command rule: {rule.pattern}",
@@ -824,7 +1116,7 @@ class PolicyEngine:
         paused = bool(ctx.get("paused", False))
         app_id = str(ctx.get("app_id", ""))
         is_password_field = bool(ctx.get("is_password_field", False))
-        keys = str(ctx.get("keys", ""))
+        keys = str(ctx.get("keys") or ctx.get("shortcut") or "")
 
         # Unconditional security boundaries enforced regardless of profile
         if is_hard_protected_app(app_id):
