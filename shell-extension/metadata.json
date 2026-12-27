@@ -6,6 +6,6 @@
     "50"
   ],
   "settings-schema": "org.gnome.shell.extensions.muta",
-  "version": 8,
-  "version-name": "0.3.2"
+  "version": 9,
+  "version-name": "0.3.3"
 }

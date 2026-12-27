@@ -19,6 +19,7 @@
 #include "ai/meta-ai-wayland-seat.h"
 
 #include <linux/input-event-codes.h>
+#include <math.h>
 #include <string.h>
 #include <wayland-server.h>
 #include <xkbcommon/xkbcommon-keysyms.h>
@@ -521,22 +522,68 @@ meta_ai_wayland_seat_pointer_move (MetaAiWaylandSeat  *ai_seat,
   return TRUE;
 }
 
+static void
+compute_wheel_axis (double   notches,
+                    int32_t *out_discrete,
+                    int32_t *out_value120,
+                    double  *out_pixels)
+{
+  double clamped;
+  int32_t disc;
+  int32_t v120;
+
+  if (notches == 0.0 || !isfinite (notches))
+    {
+      *out_discrete = 0;
+      *out_value120 = 0;
+      *out_pixels = 0.0;
+      return;
+    }
+
+  clamped = CLAMP (notches, -20.0, 20.0);
+  disc = (int32_t) llround (clamped);
+  if (disc == 0)
+    disc = clamped > 0.0 ? 1 : -1;
+
+  v120 = (int32_t) llround (clamped * 120.0);
+  if (v120 > -30 && v120 < 30)
+    v120 = clamped > 0.0 ? 30 : -30;
+
+  /* Wayland standard wheel step: 15.0 logical pixels per full notch (120 units) */
+  *out_discrete = disc;
+  *out_value120 = v120;
+  *out_pixels = ((double) v120 / 120.0) * 15.0;
+}
+
 gboolean
-meta_ai_wayland_seat_pointer_button (MetaAiWaylandSeat  *ai_seat,
-                                     MetaWaylandSurface *surface,
-                                     uint32_t            button,
-                                     gboolean            pressed)
+meta_ai_wayland_seat_has_pressed_buttons (MetaAiWaylandSeat *ai_seat)
+{
+  return ai_seat != NULL &&
+         ai_seat->pressed_buttons != NULL &&
+         ai_seat->pressed_buttons->len > 0;
+}
+
+gboolean
+meta_ai_wayland_seat_pointer_button_at (MetaAiWaylandSeat  *ai_seat,
+                                        MetaWaylandSurface *surface,
+                                        double              rel_x,
+                                        double              rel_y,
+                                        uint32_t            button,
+                                        gboolean            pressed)
 {
   struct wl_client *client;
   struct wl_list *list;
   struct wl_resource *res;
   uint32_t linux_btn;
   uint32_t serial;
+  uint32_t t;
 
   if (!ai_seat || !surface || !surface->resource)
     return FALSE;
 
-  ensure_pointer_focus (ai_seat, surface, ai_seat->last_x, ai_seat->last_y);
+  ai_seat->last_x = rel_x;
+  ai_seat->last_y = rel_y;
+  ensure_pointer_focus (ai_seat, surface, rel_x, rel_y);
   client = wl_resource_get_client (surface->resource);
   list = resolve_pointer_resources (ai_seat, client);
   if (!list)
@@ -544,6 +591,7 @@ meta_ai_wayland_seat_pointer_button (MetaAiWaylandSeat  *ai_seat,
 
   linux_btn = button_to_linux_code (button);
   serial = wl_display_next_serial (ai_seat->compositor->wayland_display);
+  t = now_ms ();
 
   if (pressed)
     {
@@ -567,11 +615,120 @@ meta_ai_wayland_seat_pointer_button (MetaAiWaylandSeat  *ai_seat,
         }
     }
 
+  /* Emit motion in its own wl_pointer.frame FIRST, then button in a second frame
+   * within the same wl_display_flush_clients() burst.
+   * XWayland buffers wl_pointer.motion until wl_pointer.frame while pointer_handle_button()
+   * queues X11 ButtonPress/Release immediately; if motion and button share one frame,
+   * ButtonPress lands at the *previous* cursor coordinate instead of (rel_x, rel_y).
+   */
   wl_resource_for_each (res, list)
     {
-      wl_pointer_send_button (res, serial, now_ms (), linux_btn,
+      wl_pointer_send_motion (res, t,
+                              wl_fixed_from_double (rel_x),
+                              wl_fixed_from_double (rel_y));
+    }
+  send_pointer_frame_list (list);
+
+  wl_resource_for_each (res, list)
+    {
+      wl_pointer_send_button (res, serial, t, linux_btn,
                               pressed ? WL_POINTER_BUTTON_STATE_PRESSED
                                       : WL_POINTER_BUTTON_STATE_RELEASED);
+    }
+  send_pointer_frame_list (list);
+  wl_display_flush_clients (ai_seat->compositor->wayland_display);
+  return TRUE;
+}
+
+gboolean
+meta_ai_wayland_seat_pointer_button (MetaAiWaylandSeat  *ai_seat,
+                                     MetaWaylandSurface *surface,
+                                     uint32_t            button,
+                                     gboolean            pressed)
+{
+  if (!ai_seat)
+    return FALSE;
+
+  return meta_ai_wayland_seat_pointer_button_at (ai_seat, surface,
+                                                 ai_seat->last_x,
+                                                 ai_seat->last_y,
+                                                 button, pressed);
+}
+
+gboolean
+meta_ai_wayland_seat_pointer_scroll_at (MetaAiWaylandSeat  *ai_seat,
+                                        MetaWaylandSurface *surface,
+                                        double              rel_x,
+                                        double              rel_y,
+                                        double              dx,
+                                        double              dy)
+{
+  struct wl_client *client;
+  struct wl_list *list;
+  struct wl_resource *res;
+  int32_t dx_disc = 0, dx_v120 = 0;
+  int32_t dy_disc = 0, dy_v120 = 0;
+  double dx_px = 0.0, dy_px = 0.0;
+  uint32_t t;
+
+  if (!ai_seat || !surface || !surface->resource)
+    return FALSE;
+
+  ai_seat->last_x = rel_x;
+  ai_seat->last_y = rel_y;
+  ensure_pointer_focus (ai_seat, surface, rel_x, rel_y);
+  client = wl_resource_get_client (surface->resource);
+  list = resolve_pointer_resources (ai_seat, client);
+  if (!list)
+    return FALSE;
+
+  compute_wheel_axis (dx, &dx_disc, &dx_v120, &dx_px);
+  compute_wheel_axis (dy, &dy_disc, &dy_v120, &dy_px);
+
+  t = now_ms ();
+
+  /* Frame 1: commit pointer position first so XWayland moves the cursor before scrolling */
+  wl_resource_for_each (res, list)
+    {
+      wl_pointer_send_motion (res, t,
+                              wl_fixed_from_double (rel_x),
+                              wl_fixed_from_double (rel_y));
+    }
+  send_pointer_frame_list (list);
+
+  if (dx_disc == 0 && dy_disc == 0)
+    {
+      wl_display_flush_clients (ai_seat->compositor->wayland_display);
+      return TRUE;
+    }
+
+  /* Frame 2: emit wheel axis events at the committed coordinate */
+  wl_resource_for_each (res, list)
+    {
+      int ver = wl_resource_get_version (res);
+
+      if (ver >= WL_POINTER_AXIS_SOURCE_SINCE_VERSION)
+        wl_pointer_send_axis_source (res, WL_POINTER_AXIS_SOURCE_WHEEL);
+
+      if (dy_disc != 0)
+        {
+          if (ver >= WL_POINTER_AXIS_VALUE120_SINCE_VERSION)
+            wl_pointer_send_axis_value120 (res, WL_POINTER_AXIS_VERTICAL_SCROLL, dy_v120);
+          else if (ver >= WL_POINTER_AXIS_DISCRETE_SINCE_VERSION)
+            wl_pointer_send_axis_discrete (res, WL_POINTER_AXIS_VERTICAL_SCROLL, dy_disc);
+          wl_pointer_send_axis (res, t, WL_POINTER_AXIS_VERTICAL_SCROLL,
+                                wl_fixed_from_double (dy_px));
+        }
+
+      if (dx_disc != 0)
+        {
+          if (ver >= WL_POINTER_AXIS_VALUE120_SINCE_VERSION)
+            wl_pointer_send_axis_value120 (res, WL_POINTER_AXIS_HORIZONTAL_SCROLL, dx_v120);
+          else if (ver >= WL_POINTER_AXIS_DISCRETE_SINCE_VERSION)
+            wl_pointer_send_axis_discrete (res, WL_POINTER_AXIS_HORIZONTAL_SCROLL, dx_disc);
+          wl_pointer_send_axis (res, t, WL_POINTER_AXIS_HORIZONTAL_SCROLL,
+                                wl_fixed_from_double (dx_px));
+        }
     }
   send_pointer_frame_list (list);
   wl_display_flush_clients (ai_seat->compositor->wayland_display);
@@ -584,33 +741,13 @@ meta_ai_wayland_seat_pointer_scroll (MetaAiWaylandSeat  *ai_seat,
                                      double              dx,
                                      double              dy)
 {
-  struct wl_client *client;
-  struct wl_list *list;
-  struct wl_resource *res;
-  uint32_t t;
-
-  if (!ai_seat || !surface || !surface->resource)
+  if (!ai_seat)
     return FALSE;
 
-  ensure_pointer_focus (ai_seat, surface, ai_seat->last_x, ai_seat->last_y);
-  client = wl_resource_get_client (surface->resource);
-  list = resolve_pointer_resources (ai_seat, client);
-  if (!list)
-    return FALSE;
-
-  t = now_ms ();
-  wl_resource_for_each (res, list)
-    {
-      if (dy != 0.0)
-        wl_pointer_send_axis (res, t, WL_POINTER_AXIS_VERTICAL_SCROLL,
-                              wl_fixed_from_double (dy));
-      if (dx != 0.0)
-        wl_pointer_send_axis (res, t, WL_POINTER_AXIS_HORIZONTAL_SCROLL,
-                              wl_fixed_from_double (dx));
-    }
-  send_pointer_frame_list (list);
-  wl_display_flush_clients (ai_seat->compositor->wayland_display);
-  return TRUE;
+  return meta_ai_wayland_seat_pointer_scroll_at (ai_seat, surface,
+                                                 ai_seat->last_x,
+                                                 ai_seat->last_y,
+                                                 dx, dy);
 }
 
 static gboolean

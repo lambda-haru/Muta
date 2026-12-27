@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.3] - 2026-12-27
+
+### Added
+- **Atomic Pointer Click / Drag / ScrollAt APIs across Layers 1–4 (`patches/mutter/`, `shell-extension/src/compositorDbus.ts`, `daemon/`, `mcp-server/`)**:
+  - Added Layer 1 C helpers `meta_ai_seat_manager_inject_pointer_button_at()` and `meta_ai_seat_manager_inject_pointer_scroll_at()` delivering back-to-back `motion + frame` followed by `button/axis + frame` in a single `wl_display_flush_clients()` burst (zero interleave gap while respecting XWayland's frame-buffered `wl_pointer.motion` semantics).
+  - Added Layer 2 async D-Bus methods `InjectPointerClick`, `InjectPointerDrag` (multi-step interpolated drag), and `InjectPointerScrollAt` (multi-frame per-notch wheel scroll with `axis_source(WHEEL)` + `axis_value120` / `axis_discrete` + `axis`, clamped to `±20` notches) on `org.muta.AiDesktop.Compositor`, aborting immediately with `ERR_PAUSED_BY_USER` on human intervention without duplicate release events.
+  - Added temporary `OWNER_SHARED` human `CLUTTER_MOTION` suppression during active AI button presses / 80ms post-action guard so stray human hover does not hijack XWayland or single-seat click/drag coordinates (human click/key/scroll still preempts immediately).
+  - Routed MCP (`desktop_pointer_action`, `desktop_click_ref`, `desktop_batch_actions`) and Direct API drivers (`agent_driver.py`, `dbus_service.py`) through the new atomic APIs, added full `drag` (`to_x`/`to_y`) and `dx`/`dy` wheel-notch support to Direct API drivers (preserving legacy `scroll_dx`/`scroll_dy` compatibility), and added the 3 new methods to the CLI agent `xdg-dbus-proxy` allowlist.
+
+### Fixed
+- **Shared / Boost Trackpad Scroll Stutter (`shell-extension/src/compositorDbus.ts`)**:
+  - Tracked already-paused notification state (`_pausedNotifiedWindows` / `_boostPaused`) so throttled 250ms `user-intervened` keep-alive events during continuous trackpad scrolling only reset the inactivity auto-resume timer instead of rebuilding the sidebar (`Clutter.Clone` previews), window borders, and D-Bus broadcasts 4 times per second.
+- **XWayland Click & Multi-Notch Horizontal/Vertical Scroll Reliability (`patches/mutter/overlay/src/ai/meta-ai-wayland-seat.c`, `shell-extension/src/compositorDbus.ts`)**:
+  - Emitted `wl_pointer.motion` in its own `wl_pointer.frame` before `wl_pointer.button` / `axis` so XWayland moves the X11 cursor prior to queuing `ButtonPress`/`ButtonRelease`, and split scroll requests into paced per-notch frames (minimum 2 sub-frames with quarter-notch `axis_value120` precision) so XInput2 clients reliably scroll even right after `XI_DeviceChanged`.
+
 ## [0.3.2] - 2026-12-27
 
 ### Fixed

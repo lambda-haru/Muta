@@ -686,3 +686,105 @@ def test_func11_duplicate_approval_resolution_logs_once(tmp_path: Path) -> None:
         assert len(resolved_entries) == 1
     finally:
         svc.stop()
+
+
+# ---------------------------------------------------------------------------
+# Atomic Pointer Click / Drag / ScrollAt API Routing & Proxy Allowlist
+# ---------------------------------------------------------------------------
+
+
+def test_atomic_pointer_apis_routing_fallback_and_proxy_allowlist(tmp_path: Path) -> None:
+    from muta_daemon.agent_driver import AGENT_DBUS_PROXY_COMPOSITOR_METHODS, MUTA_API_TOOL_SPECS
+    from muta_daemon.compositor_client import CompositorClient
+    from muta_daemon.errors import ERR_PAUSED_BY_USER
+
+    # 1. CLI agent xdg-dbus-proxy allowlist exposes all 3 atomic pointer methods
+    for m in ("InjectPointerClick", "InjectPointerDrag", "InjectPointerScrollAt"):
+        assert m in AGENT_DBUS_PROXY_COMPOSITOR_METHODS
+
+    # Direct API tool schema exposes drag (to_x/to_y) and wheel-notch scroll (dx/dy + legacy scroll_dx/scroll_dy)
+    ptr_tool = next(t for t in MUTA_API_TOOL_SPECS if t["name"] == "desktop_pointer_action")
+    props = ptr_tool["parameters"]["properties"]
+    for key in ("to_x", "to_y", "dx", "dy", "scroll_dx", "scroll_dy"):
+        assert key in props
+
+    # 2. MutaDaemonService routes click, double_click, drag, scroll, batch, and click_ref atomically
+    pol = PolicyEngine(tmp_path / "policy.toml")
+    audit = AuditLogger(tmp_path / "audit.jsonl")
+    svc = MutaDaemonService(
+        policy=pol,
+        audit=audit,
+        chat_store_path=tmp_path / "chats.json",
+        use_bwrap=False,
+    )
+    calls: list[tuple[str, tuple[Any, ...]]] = []
+
+    class _FakeCompositor(CompositorClient):
+        def is_available(self) -> bool:
+            return True
+
+        def list_windows(self) -> list[dict[str, Any]]:
+            return [{"id": 42, "app_id": "app.test", "title": "Test", "owner": "OWNER_SHARED", "paused": False}]
+
+        def get_window_owner(self, window_id: int) -> tuple[str, bool]:
+            return ("OWNER_SHARED", False)
+
+        def _call(self, method: str, params: Any = None, timeout_ms: int = 5000) -> Any:
+            calls.append((method, params.unpack() if params is not None else ()))
+            return ()
+
+    try:
+        svc.compositor = _FakeCompositor()
+        svc._execute_agent_tool("desktop_pointer_action", {"window_id": 42, "action": "click", "x": 120, "y": 80, "button": 3})
+        svc._execute_agent_tool("desktop_pointer_action", {"window_id": 42, "action": "double_click", "x": 10, "y": 20})
+        svc._execute_agent_tool(
+            "desktop_pointer_action",
+            {"window_id": 42, "action": "drag", "x": 450, "y": 768, "to_x": 950, "to_y": 768},
+        )
+        svc._execute_agent_tool(
+            "desktop_pointer_action",
+            {"window_id": 42, "action": "scroll", "x": 300, "y": 400, "dx": 8, "dy": 0},
+        )
+        # Legacy scroll_dx / scroll_dy compatibility
+        svc._execute_agent_tool(
+            "desktop_pointer_action",
+            {"window_id": 42, "action": "scroll", "x": 300, "y": 400, "scroll_dx": -2, "scroll_dy": 3},
+        )
+        svc._execute_agent_tool(
+            "desktop_batch_actions",
+            {
+                "window_id": 42,
+                "actions": [
+                    {"type": "click", "x": 5, "y": 6},
+                    {"type": "drag", "x": 1, "y": 2, "to_x": 3, "to_y": 4},
+                    {"type": "scroll", "x": 7, "y": 8, "dx": 2},
+                ],
+            },
+        )
+
+        assert calls == [
+            ("InjectPointerClick", (42, 120.0, 80.0, 3, 1)),
+            ("InjectPointerClick", (42, 10.0, 20.0, 1, 2)),
+            ("InjectPointerDrag", (42, 450.0, 768.0, 950.0, 768.0, 1, 10, 120)),
+            ("InjectPointerScrollAt", (42, 300.0, 400.0, 8.0, 0.0)),
+            ("InjectPointerScrollAt", (42, 300.0, 400.0, -2.0, 3.0)),
+            ("InjectPointerClick", (42, 5.0, 6.0, 1, 1)),
+            ("InjectPointerDrag", (42, 1.0, 2.0, 3.0, 4.0, 1, 10, 120)),
+            ("InjectPointerScrollAt", (42, 7.0, 8.0, 2.0, 0.0)),
+        ]
+
+        # 3. ERR_PAUSED_BY_USER must abort immediately (never trigger UnknownMethod fallback)
+        paused_calls: list[str] = []
+
+        class _PausedCompositor(CompositorClient):
+            def _call(self, method: str, params: Any = None, timeout_ms: int = 5000) -> Any:
+                paused_calls.append(method)
+                raise MutaError(ERR_PAUSED_BY_USER, "ERR_PAUSED_BY_USER: intervened")
+
+        pc = _PausedCompositor()
+        with pytest.raises(MutaError) as exc_paused:
+            pc.inject_pointer_click(42, 10, 20)
+        assert exc_paused.value.code == ERR_PAUSED_BY_USER
+        assert paused_calls == ["InjectPointerClick"]
+    finally:
+        svc.stop()

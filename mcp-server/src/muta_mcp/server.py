@@ -434,14 +434,12 @@ def desktop_click_ref(
                     "action": action,
                     "note": f"AT-SPI2 action '{action}' did not execute on {ref}.",
                 })
-        # Use seat1 pointer click at the center of ref's bounds (for button != 1 or AT-SPI2 fallback)
+        # Use atomic seat1 pointer click at the center of ref's bounds (for button != 1 or AT-SPI2 fallback)
         x, y, w, h = _bridge.get_a11y_ref_bounds(window_id, snapshot_id, ref)
         if w > 0 and h > 0:
             cx = x + w / 2.0
             cy = y + h / 2.0
-            _bridge.inject_pointer_move(window_id, cx, cy)
-            _bridge.inject_pointer_button(window_id, button, True)
-            _bridge.inject_pointer_button(window_id, button, False)
+            _bridge.inject_pointer_click(window_id, cx, cy, button=button, count=1)
             _bridge.log_gui_audit("click_ref.pointer", window_id, "allow", {"ref": ref, "x": cx, "y": cy, "button": button})
             return _ok({
                 "handled": True,
@@ -473,28 +471,27 @@ def desktop_pointer_action(
     dy: float = 0.0,
     button: int = 1,
 ) -> str:
-    """Inject a seat1 pointer action using window-relative coordinates (button: 1=left, 2=middle, 3=right)."""
+    """Atomically inject a seat1 pointer action using window-relative coordinates.
+
+    - `button`: 1=left, 2=middle, 3=right
+    - `click` / `double_click`: executed atomically in the compositor at `(x, y)` (zero move/press gap)
+    - `drag`: smoothly interpolated from `(x, y)` to `(to_x, to_y)` in the compositor
+    - `scroll`: `dx` / `dy` are wheel notches (+dy=down, -dy=up, +dx=right, -dx=left; 1 = 1 wheel notch, clamped to ±20)
+    """
     try:
         _enforce_gui_input(window_id, action_label=f"pointer.{action}")
-        _bridge.inject_pointer_move(window_id, x, y)
-        if action == "click":
-            _bridge.inject_pointer_button(window_id, button, True)
-            time.sleep(0.03)
-            _bridge.inject_pointer_button(window_id, button, False)
+        if action == "move":
+            _bridge.inject_pointer_move(window_id, x, y)
+        elif action == "click":
+            _bridge.inject_pointer_click(window_id, x, y, button=button, count=1)
         elif action == "double_click":
-            for _ in range(2):
-                _bridge.inject_pointer_button(window_id, button, True)
-                time.sleep(0.02)
-                _bridge.inject_pointer_button(window_id, button, False)
-                time.sleep(0.04)
+            _bridge.inject_pointer_click(window_id, x, y, button=button, count=2)
         elif action == "drag":
             if to_x is None or to_y is None:
                 raise MutaBridgeError("ERR_INVALID_ARGUMENT", "drag requires to_x and to_y")
-            _bridge.inject_pointer_button(window_id, button, True)
-            _bridge.inject_pointer_move(window_id, to_x, to_y)
-            _bridge.inject_pointer_button(window_id, button, False)
+            _bridge.inject_pointer_drag(window_id, x, y, to_x, to_y, button=button)
         elif action == "scroll":
-            _bridge.inject_pointer_scroll(window_id, dx, dy)
+            _bridge.inject_pointer_scroll_at(window_id, x, y, dx=dx, dy=dy)
         _bridge.log_gui_audit(f"pointer.{action}", window_id, "allow", {"x": x, "y": y, "button": button})
         return _ok({"ok": True, "action": action, "window_id": window_id})
     except MutaBridgeError as exc:
@@ -591,7 +588,7 @@ def desktop_batch_actions(window_id: int, actions: list[dict[str, Any]]) -> str:
     - `double_click`: {type, x, y, button=1}
     - `move`: {type, x, y}
     - `drag`: {type, x, y, to_x, to_y, button=1}
-    - `scroll`: {type, x, y, dx=0.0, dy=0.0}
+    - `scroll`: {type, x, y, dx=0.0, dy=0.0} (wheel notches: +dy=down, -dy=up, +dx=right, -dx=left)
     - `type`: {type, text}
     - `key`: {type, keys: list[int|str]}
     - `click_ref`: {type, snapshot_id, ref, button=1, action='click'}
@@ -617,30 +614,31 @@ def desktop_batch_actions(window_id: int, actions: list[dict[str, Any]]) -> str:
                 results.append({"index": idx, "type": kind})
             elif kind == "click":
                 btn = int(step.get("button", 1))
-                _bridge.inject_pointer_move(window_id, float(step["x"]), float(step["y"]))
-                _bridge.inject_pointer_button(window_id, btn, True)
-                time.sleep(0.03)
-                _bridge.inject_pointer_button(window_id, btn, False)
+                _bridge.inject_pointer_click(window_id, float(step["x"]), float(step["y"]), button=btn, count=1)
                 results.append({"index": idx, "type": kind, "button": btn})
             elif kind == "double_click":
                 btn = int(step.get("button", 1))
-                _bridge.inject_pointer_move(window_id, float(step["x"]), float(step["y"]))
-                for _ in range(2):
-                    _bridge.inject_pointer_button(window_id, btn, True)
-                    time.sleep(0.02)
-                    _bridge.inject_pointer_button(window_id, btn, False)
-                    time.sleep(0.04)
+                _bridge.inject_pointer_click(window_id, float(step["x"]), float(step["y"]), button=btn, count=2)
                 results.append({"index": idx, "type": kind, "button": btn})
             elif kind == "drag":
                 btn = int(step.get("button", 1))
-                _bridge.inject_pointer_move(window_id, float(step["x"]), float(step["y"]))
-                _bridge.inject_pointer_button(window_id, btn, True)
-                _bridge.inject_pointer_move(window_id, float(step["to_x"]), float(step["to_y"]))
-                _bridge.inject_pointer_button(window_id, btn, False)
+                _bridge.inject_pointer_drag(
+                    window_id,
+                    float(step["x"]),
+                    float(step["y"]),
+                    float(step["to_x"]),
+                    float(step["to_y"]),
+                    button=btn,
+                )
                 results.append({"index": idx, "type": kind, "button": btn})
             elif kind == "scroll":
-                _bridge.inject_pointer_move(window_id, float(step["x"]), float(step["y"]))
-                _bridge.inject_pointer_scroll(window_id, float(step.get("dx", 0.0)), float(step.get("dy", 0.0)))
+                _bridge.inject_pointer_scroll_at(
+                    window_id,
+                    float(step["x"]),
+                    float(step["y"]),
+                    dx=float(step.get("dx", step.get("scroll_dx", 0.0))),
+                    dy=float(step.get("dy", step.get("scroll_dy", 0.0))),
+                )
                 results.append({"index": idx, "type": kind})
             elif kind == "type":
                 txt = str(step.get("text", ""))
@@ -669,10 +667,7 @@ def desktop_batch_actions(window_id: int, actions: list[dict[str, Any]]) -> str:
                 if not handled and act == "click":
                     bx, by, bw, bh = _bridge.get_a11y_ref_bounds(window_id, sid, ref)
                     if bw > 0 and bh > 0:
-                        _bridge.inject_pointer_move(window_id, bx + bw / 2.0, by + bh / 2.0)
-                        _bridge.inject_pointer_button(window_id, btn, True)
-                        time.sleep(0.03)
-                        _bridge.inject_pointer_button(window_id, btn, False)
+                        _bridge.inject_pointer_click(window_id, bx + bw / 2.0, by + bh / 2.0, button=btn, count=1)
                         handled = True
                         method = "seat1_pointer_fallback"
                 results.append({"index": idx, "type": kind, "ref": ref, "handled": handled, "method": method})

@@ -88,6 +88,9 @@ AGENT_DBUS_PROXY_COMPOSITOR_METHODS: tuple[str, ...] = (
     "InjectPointerMove",
     "InjectPointerButton",
     "InjectPointerScroll",
+    "InjectPointerClick",
+    "InjectPointerDrag",
+    "InjectPointerScrollAt",
     "InjectKeyEvent",
     "CommitText",
     "GetClipboard",
@@ -755,7 +758,11 @@ MUTA_API_TOOL_SPECS: tuple[dict[str, Any], ...] = (
     },
     {
         "name": "desktop_pointer_action",
-        "description": "Inject seat1 pointer action (click, move, double_click, scroll) at window-relative (x, y).",
+        "description": (
+            "Atomically inject a seat1 pointer action at window-relative (x, y): "
+            "action is 'click', 'double_click', 'move', 'drag' (requires to_x, to_y), or 'scroll' "
+            "(dx/dy are wheel notches: +dy=down, -dy=up, +dx=right, -dx=left; 1 = 1 wheel notch, clamped to ±20)."
+        ),
         "parameters": {
             "type": "object",
             "properties": {
@@ -763,7 +770,11 @@ MUTA_API_TOOL_SPECS: tuple[dict[str, Any], ...] = (
                 "action": {"type": "string"},
                 "x": {"type": "number"},
                 "y": {"type": "number"},
+                "to_x": {"type": "number"},
+                "to_y": {"type": "number"},
                 "button": {"type": "integer"},
+                "dx": {"type": "number"},
+                "dy": {"type": "number"},
                 "scroll_dx": {"type": "number"},
                 "scroll_dy": {"type": "number"},
             },
@@ -796,7 +807,7 @@ MUTA_API_TOOL_SPECS: tuple[dict[str, Any], ...] = (
     },
     {
         "name": "desktop_batch_actions",
-        "description": "Execute a sequence of GUI actions (key, type_text, click, double_click, move, scroll, sleep_ms) in one call.",
+        "description": "Execute a sequence of GUI actions (key, type_text, click, double_click, drag, move, scroll, sleep_ms) in one call.",
         "parameters": {
             "type": "object",
             "properties": {

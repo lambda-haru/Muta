@@ -88,6 +88,30 @@ const COMPOSITOR_IFACE_XML = `
       <arg type="d" name="dx" direction="in"/>
       <arg type="d" name="dy" direction="in"/>
     </method>
+    <method name="InjectPointerClick">
+      <arg type="t" name="window_id" direction="in"/>
+      <arg type="d" name="rel_x" direction="in"/>
+      <arg type="d" name="rel_y" direction="in"/>
+      <arg type="u" name="button" direction="in"/>
+      <arg type="u" name="count" direction="in"/>
+    </method>
+    <method name="InjectPointerDrag">
+      <arg type="t" name="window_id" direction="in"/>
+      <arg type="d" name="from_x" direction="in"/>
+      <arg type="d" name="from_y" direction="in"/>
+      <arg type="d" name="to_x" direction="in"/>
+      <arg type="d" name="to_y" direction="in"/>
+      <arg type="u" name="button" direction="in"/>
+      <arg type="u" name="steps" direction="in"/>
+      <arg type="u" name="duration_ms" direction="in"/>
+    </method>
+    <method name="InjectPointerScrollAt">
+      <arg type="t" name="window_id" direction="in"/>
+      <arg type="d" name="rel_x" direction="in"/>
+      <arg type="d" name="rel_y" direction="in"/>
+      <arg type="d" name="dx" direction="in"/>
+      <arg type="d" name="dy" direction="in"/>
+    </method>
     <method name="InjectKeyEvent">
       <arg type="t" name="window_id" direction="in"/>
       <arg type="u" name="keyval" direction="in"/>
@@ -215,6 +239,7 @@ export class CompositorDbusService {
   private _lastSeat1ActionMs = 0;
   private _lastSeat1WindowId = 0;
   private _autoResumeTimers = new Map<number, number>();
+  private _pausedNotifiedWindows = new Set<number>();
   private _clipboard = new Map<string, Uint8Array>();
   private _pasteQueue: Promise<void> = Promise.resolve();
   private _callbacks: CompositorCallbacks;
@@ -252,6 +277,7 @@ export class CompositorDbusService {
     const onClose = () => {
       this._closingIds.add(id);
       this._cancelAutoResume(id);
+      this._pausedNotifiedWindows.delete(id);
       this._untrackWindow(id);
       this._localState.delete(id);
       this._scheduleWindowsChanged();
@@ -357,6 +383,7 @@ export class CompositorDbusService {
           const id = this._windowId(win);
           this._closingIds.add(id);
           this._cancelAutoResume(id);
+          this._pausedNotifiedWindows.delete(id);
           this._untrackWindow(id);
           this._localState.delete(id);
         }
@@ -375,12 +402,25 @@ export class CompositorDbusService {
       this._globalSignals.push({
         obj: mgr,
         id: mgr.connect('user-intervened', (_m: any, windowId: number) => {
+          const wid = Number(windowId);
           if (this._boostActive) {
+            if (this._boostPaused) {
+              // Already paused: only refresh auto-resume countdown (avoid rebuilding sidebar/ClutterClone 4x/sec)
+              this._scheduleBoostAutoResume();
+              return;
+            }
             this.pauseBoost();
-          } else {
-            this._scheduleAutoResume(Number(windowId));
+            this.emitUserIntervened(wid);
+            return;
           }
-          this.emitUserIntervened(Number(windowId));
+          // Always extend inactivity countdown while user keeps interacting
+          this._scheduleAutoResume(wid);
+          if (this._pausedNotifiedWindows.has(wid)) {
+            // Already paused & notified: avoid 250ms-interval UI redraws during trackpad scrolling
+            return;
+          }
+          this._pausedNotifiedWindows.add(wid);
+          this.emitUserIntervened(wid);
           this._scheduleWindowsChanged();
         }),
       });
@@ -412,6 +452,7 @@ export class CompositorDbusService {
   disable(preserveState = false): void {
     this._cancelBoostAutoResume();
     this._cancelAllAutoResume();
+    this._pausedNotifiedWindows.clear();
     if (this._boostActive) {
       if (preserveState) {
         // Screen lock / suspend: pause Boost safely and preserve ownership snapshot for unlock
@@ -684,6 +725,7 @@ export class CompositorDbusService {
   }
 
   pauseSharedWindow(windowId: number): void {
+    this._pausedNotifiedWindows.add(windowId);
     const mgr = this._getAiSeatManager();
     if (mgr && typeof mgr.pause_shared_window === 'function') {
       mgr.pause_shared_window(windowId);
@@ -780,6 +822,7 @@ export class CompositorDbusService {
   resumeBoost(): void {
     if (!this._boostActive) return;
     this._cancelBoostAutoResume();
+    this._pausedNotifiedWindows.clear();
     const mgr = this._getAiSeatManager();
     this._boostPaused = false;
     for (const w of this.getManagedWindows()) {
@@ -807,10 +850,14 @@ export class CompositorDbusService {
     }
     if (current?.isXwayland) {
       for (const w of this.getManagedWindows()) {
-        if (w.isXwayland) this._cancelAutoResume(w.id);
+        if (w.isXwayland) {
+          this._cancelAutoResume(w.id);
+          this._pausedNotifiedWindows.delete(w.id);
+        }
       }
     } else {
       this._cancelAutoResume(windowId);
+      this._pausedNotifiedWindows.delete(windowId);
     }
     const mgr = this._getAiSeatManager();
     if (mgr) {
@@ -939,6 +986,7 @@ export class CompositorDbusService {
 
   resumeSharedWindow(windowId: number): void {
     this._cancelAutoResume(windowId);
+    this._pausedNotifiedWindows.delete(windowId);
     this._emergencyLocked = false;
     const mgr = this._getAiSeatManager();
     if (mgr) {
@@ -1150,6 +1198,175 @@ export class CompositorDbusService {
   InjectPointerScroll(windowId: number, dx: number, dy: number): void {
     this._requireAiWritable(windowId);
     this._getAiSeatManager()?.inject_pointer_scroll(windowId, dx, dy);
+  }
+
+  InjectPointerScrollAtAsync(
+    params: [number, number, number, number, number],
+    invocation: any
+  ): void {
+    const [rawWindowId, rawX, rawY, rawDx, rawDy] = params;
+    const windowId = Number(rawWindowId);
+    const relX = Number(rawX);
+    const relY = Number(rawY);
+    const dx = Math.max(-20, Math.min(20, Number.isFinite(Number(rawDx)) ? Number(rawDx) : 0));
+    const dy = Math.max(-20, Math.min(20, Number.isFinite(Number(rawDy)) ? Number(rawDy) : 0));
+
+    const run = async () => {
+      const mgr = this._getAiSeatManager();
+      const targetStart = this._requireAiWritable(windowId);
+      if (!mgr) {
+        this._callbacks.onAiCursorMoved(
+          windowId,
+          targetStart.geometry[0] + relX,
+          targetStart.geometry[1] + relY,
+          true
+        );
+        return;
+      }
+
+      if (dx === 0 && dy === 0) {
+        mgr.inject_pointer_move(windowId, relX, relY);
+        return;
+      }
+
+      // Position pointer first and let XWayland/XI2 settle EnterNotify + XI_DeviceChanged
+      // before dispatching per-notch scroll frames. Splitting multi-notch scroll into
+      // individual frames (and >=2 sub-frames for a 1-notch scroll) prevents XI2 clients
+      // (e.g. Avalonia XI2Manager) from swallowing a single-frame scroll during valuator
+      // baseline initialization.
+      mgr.inject_pointer_move(windowId, relX, relY);
+      await this._sleepMs(10);
+
+      const rawSteps = Math.max(Math.round(Math.abs(dx)), Math.round(Math.abs(dy)));
+      const steps = Math.max(2, Math.min(20, rawSteps));
+      const stepDx = dx / steps;
+      const stepDy = dy / steps;
+
+      for (let i = 0; i < steps; i++) {
+        this._requireAiWritable(windowId);
+        if (typeof mgr.inject_pointer_scroll_at === 'function') {
+          mgr.inject_pointer_scroll_at(windowId, relX, relY, stepDx, stepDy);
+        } else {
+          mgr.inject_pointer_move(windowId, relX, relY);
+          mgr.inject_pointer_scroll(windowId, stepDx, stepDy);
+        }
+        if (i + 1 < steps) {
+          await this._sleepMs(10);
+        }
+      }
+    };
+
+    run()
+      .then(() => invocation.return_value(null))
+      .catch((err) => this._returnDbusError(invocation, err));
+  }
+
+  private _injectPointerButtonAt(
+    mgr: any,
+    target: WindowInfo,
+    windowId: number,
+    relX: number,
+    relY: number,
+    button: number,
+    pressed: boolean
+  ): void {
+    if (mgr) {
+      if (typeof mgr.inject_pointer_button_at === 'function') {
+        mgr.inject_pointer_button_at(windowId, relX, relY, button, pressed);
+      } else {
+        mgr.inject_pointer_move(windowId, relX, relY);
+        mgr.inject_pointer_button(windowId, button, pressed);
+      }
+    } else {
+      this._callbacks.onAiCursorMoved(
+        windowId,
+        target.geometry[0] + relX,
+        target.geometry[1] + relY,
+        true
+      );
+    }
+  }
+
+  InjectPointerClickAsync(
+    params: [number, number, number, number, number],
+    invocation: any
+  ): void {
+    const [rawWindowId, rawX, rawY, rawButton, rawCount] = params;
+    const windowId = Number(rawWindowId);
+    const relX = Number(rawX);
+    const relY = Number(rawY);
+    const button = Number(rawButton) || 1;
+    const count = Math.max(1, Math.min(3, Math.floor(Number(rawCount) || 1)));
+
+    const run = async () => {
+      const mgr = this._getAiSeatManager();
+      for (let i = 0; i < count; i++) {
+        const target = this._requireAiWritable(windowId);
+        this._injectPointerButtonAt(mgr, target, windowId, relX, relY, button, true);
+        await this._sleepMs(20);
+        // Re-check writable before release: if user intervened mid-click, Layer 1's
+        // filter_user_event() already released held buttons cleanly, so abort without
+        // emitting a duplicate release.
+        const targetRel = this._requireAiWritable(windowId);
+        this._injectPointerButtonAt(mgr, targetRel, windowId, relX, relY, button, false);
+        if (i + 1 < count) {
+          await this._sleepMs(40);
+        }
+      }
+    };
+
+    run()
+      .then(() => invocation.return_value(null))
+      .catch((err) => this._returnDbusError(invocation, err));
+  }
+
+  InjectPointerDragAsync(
+    params: [number, number, number, number, number, number, number, number],
+    invocation: any
+  ): void {
+    const [rawWindowId, rawFromX, rawFromY, rawToX, rawToY, rawButton, rawSteps, rawDurationMs] =
+      params;
+    const windowId = Number(rawWindowId);
+    const fromX = Number(rawFromX);
+    const fromY = Number(rawFromY);
+    const toX = Number(rawToX);
+    const toY = Number(rawToY);
+    const button = Number(rawButton) || 1;
+    const steps = Math.max(2, Math.min(40, Math.floor(Number(rawSteps) || 10)));
+    const durationMs = Math.max(20, Math.min(2000, Math.floor(Number(rawDurationMs) || 120)));
+    const stepDelayMs = Math.max(4, Math.round(durationMs / steps));
+
+    const run = async () => {
+      const mgr = this._getAiSeatManager();
+      const targetStart = this._requireAiWritable(windowId);
+      this._injectPointerButtonAt(mgr, targetStart, windowId, fromX, fromY, button, true);
+      await this._sleepMs(stepDelayMs);
+
+      for (let i = 1; i <= steps; i++) {
+        const targetStep = this._requireAiWritable(windowId);
+        const t = i / steps;
+        const curX = fromX + (toX - fromX) * t;
+        const curY = fromY + (toY - fromY) * t;
+        if (mgr) {
+          mgr.inject_pointer_move(windowId, curX, curY);
+        } else {
+          this._callbacks.onAiCursorMoved(
+            windowId,
+            targetStep.geometry[0] + curX,
+            targetStep.geometry[1] + curY,
+            true
+          );
+        }
+        await this._sleepMs(stepDelayMs);
+      }
+
+      const targetEnd = this._requireAiWritable(windowId);
+      this._injectPointerButtonAt(mgr, targetEnd, windowId, toX, toY, button, false);
+    };
+
+    run()
+      .then(() => invocation.return_value(null))
+      .catch((err) => this._returnDbusError(invocation, err));
   }
 
   InjectKeyEvent(windowId: number, keyval: number, pressed: boolean): void {

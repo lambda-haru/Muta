@@ -30,10 +30,26 @@ gboolean meta_ai_wayland_seat_pointer_button (MetaAiWaylandSeat  *ai_seat,
                                               uint32_t            button,
                                               gboolean            pressed);
 
+gboolean meta_ai_wayland_seat_pointer_button_at (MetaAiWaylandSeat  *ai_seat,
+                                                 MetaWaylandSurface *surface,
+                                                 double              rel_x,
+                                                 double              rel_y,
+                                                 uint32_t            button,
+                                                 gboolean            pressed);
+
 gboolean meta_ai_wayland_seat_pointer_scroll (MetaAiWaylandSeat  *ai_seat,
                                               MetaWaylandSurface *surface,
                                               double              dx,
                                               double              dy);
+
+gboolean meta_ai_wayland_seat_pointer_scroll_at (MetaAiWaylandSeat  *ai_seat,
+                                                 MetaWaylandSurface *surface,
+                                                 double              rel_x,
+                                                 double              rel_y,
+                                                 double              dx,
+                                                 double              dy);
+
+gboolean meta_ai_wayland_seat_has_pressed_buttons (MetaAiWaylandSeat *ai_seat);
 
 gboolean meta_ai_wayland_seat_key_event (MetaAiWaylandSeat  *ai_seat,
                                          MetaWaylandSurface *surface,

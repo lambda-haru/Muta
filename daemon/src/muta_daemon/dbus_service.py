@@ -1144,9 +1144,7 @@ class MutaDaemonService:
                         return {"handled": False, "method": "atspi_action_failed", "action": act}
                 x, y, w, h = self.a11y.get_ref_bounds(wid, sid, ref)
                 cx, cy = x + w / 2.0, y + h / 2.0
-                self.compositor._call("InjectPointerMove", GLib.Variant("(tdd)", (wid, cx, cy)))
-                self.compositor._call("InjectPointerButton", GLib.Variant("(tub)", (wid, btn, True)))
-                self.compositor._call("InjectPointerButton", GLib.Variant("(tub)", (wid, btn, False)))
+                self.compositor.inject_pointer_click(wid, cx, cy, button=btn, count=1)
                 self.audit.log("gui", "click_ref.pointer", "allow", detail={"window_id": wid, "ref": ref, "button": btn})
                 return {"handled": True, "method": "seat1_pointer_fallback", "x": cx, "y": cy, "button": btn}
 
@@ -1156,18 +1154,24 @@ class MutaDaemonService:
                 x, y = float(args["x"]), float(args["y"])
                 btn = int(args.get("button", 1))
                 self._check_agent_input_target(wid, action_label=f"pointer.{act}")
-                self.compositor._call("InjectPointerMove", GLib.Variant("(tdd)", (wid, x, y)))
-                if act == "click":
-                    self.compositor._call("InjectPointerButton", GLib.Variant("(tub)", (wid, btn, True)))
-                    self.compositor._call("InjectPointerButton", GLib.Variant("(tub)", (wid, btn, False)))
+                if act == "move":
+                    self.compositor.inject_pointer_move(wid, x, y)
+                elif act == "click":
+                    self.compositor.inject_pointer_click(wid, x, y, button=btn, count=1)
                 elif act == "double_click":
-                    for _ in range(2):
-                        self.compositor._call("InjectPointerButton", GLib.Variant("(tub)", (wid, btn, True)))
-                        self.compositor._call("InjectPointerButton", GLib.Variant("(tub)", (wid, btn, False)))
+                    self.compositor.inject_pointer_click(wid, x, y, button=btn, count=2)
+                elif act == "drag":
+                    if "to_x" not in args or "to_y" not in args:
+                        raise MutaError(ERR_INVALID_ARGUMENT, "drag requires to_x and to_y")
+                    self.compositor.inject_pointer_drag(
+                        wid, x, y, float(args["to_x"]), float(args["to_y"]), button=btn
+                    )
                 elif act == "scroll":
-                    dx = float(args.get("scroll_dx", 0.0))
-                    dy = float(args.get("scroll_dy", 0.0))
-                    self.compositor._call("InjectPointerScroll", GLib.Variant("(tdd)", (wid, dx, dy)))
+                    dx = float(args.get("dx", args.get("scroll_dx", 0.0)))
+                    dy = float(args.get("dy", args.get("scroll_dy", 0.0)))
+                    self.compositor.inject_pointer_scroll_at(wid, x, y, dx=dx, dy=dy)
+                else:
+                    raise MutaError(ERR_INVALID_ARGUMENT, f"Unknown pointer action: {act}")
                 self.audit.log("gui", f"pointer.{act}", "allow", detail={"window_id": wid, "x": x, "y": y})
                 return {"ok": True}
 
@@ -1212,22 +1216,25 @@ class MutaDaemonService:
                             self.compositor._call("InjectKeyEvent", GLib.Variant("(tub)", (wid, kv, False)))
                     elif op == "type_text":
                         self.compositor._call("CommitText", GLib.Variant("(ts)", (wid, str(step.get("text", "")))))
-                    elif op in ("click", "double_click", "move", "scroll"):
+                    elif op in ("click", "double_click", "move", "drag", "scroll"):
                         x, y = float(step.get("x", 0)), float(step.get("y", 0))
                         btn = int(step.get("button", 1))
-                        self.compositor._call("InjectPointerMove", GLib.Variant("(tdd)", (wid, x, y)))
-                        if op == "click":
-                            self.compositor._call("InjectPointerButton", GLib.Variant("(tub)", (wid, btn, True)))
-                            self.compositor._call("InjectPointerButton", GLib.Variant("(tub)", (wid, btn, False)))
+                        if op == "move":
+                            self.compositor.inject_pointer_move(wid, x, y)
+                        elif op == "click":
+                            self.compositor.inject_pointer_click(wid, x, y, button=btn, count=1)
                         elif op == "double_click":
-                            for _ in range(2):
-                                self.compositor._call("InjectPointerButton", GLib.Variant("(tub)", (wid, btn, True)))
-                                self.compositor._call("InjectPointerButton", GLib.Variant("(tub)", (wid, btn, False)))
-                        elif op == "scroll":
-                            self.compositor._call(
-                                "InjectPointerScroll",
-                                GLib.Variant("(tdd)", (wid, float(step.get("scroll_dx", 0)), float(step.get("scroll_dy", 0)))),
+                            self.compositor.inject_pointer_click(wid, x, y, button=btn, count=2)
+                        elif op == "drag":
+                            if "to_x" not in step or "to_y" not in step:
+                                return {"error": "drag step requires to_x and to_y", "executed": executed}
+                            self.compositor.inject_pointer_drag(
+                                wid, x, y, float(step["to_x"]), float(step["to_y"]), button=btn
                             )
+                        elif op == "scroll":
+                            dx = float(step.get("dx", step.get("scroll_dx", 0)))
+                            dy = float(step.get("dy", step.get("scroll_dy", 0)))
+                            self.compositor.inject_pointer_scroll_at(wid, x, y, dx=dx, dy=dy)
                     else:
                         return {"error": f"Unknown batch action: {op}", "executed": executed}
                     executed += 1

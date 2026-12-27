@@ -502,6 +502,92 @@ class MutaDBusBridge:
             GLib.Variant("(tdd)", (window_id, float(dx), float(dy))),
         )
 
+    def inject_pointer_click(
+        self, window_id: int, rel_x: float, rel_y: float, button: int = 1, count: int = 1
+    ) -> None:
+        wid, fx, fy, btn, cnt = int(window_id), float(rel_x), float(rel_y), int(button), max(1, min(3, int(count)))
+        try:
+            self._call(
+                COMPOSITOR_BUS,
+                COMPOSITOR_PATH,
+                COMPOSITOR_IFACE,
+                "InjectPointerClick",
+                GLib.Variant("(tdduu)", (wid, fx, fy, btn, cnt)),
+            )
+            return
+        except MutaBridgeError as exc:
+            if "UnknownMethod" not in str(exc):
+                raise
+        import time
+
+        self.inject_pointer_move(wid, fx, fy)
+        for i in range(cnt):
+            self.inject_pointer_button(wid, btn, True)
+            time.sleep(0.02)
+            self.inject_pointer_button(wid, btn, False)
+            if i + 1 < cnt:
+                time.sleep(0.04)
+
+    def inject_pointer_drag(
+        self,
+        window_id: int,
+        from_x: float,
+        from_y: float,
+        to_x: float,
+        to_y: float,
+        button: int = 1,
+        steps: int = 10,
+        duration_ms: int = 120,
+    ) -> None:
+        wid = int(window_id)
+        fx, fy, tx, ty = float(from_x), float(from_y), float(to_x), float(to_y)
+        btn = int(button)
+        n_steps = max(2, min(40, int(steps)))
+        dur = max(20, min(2000, int(duration_ms)))
+        try:
+            self._call(
+                COMPOSITOR_BUS,
+                COMPOSITOR_PATH,
+                COMPOSITOR_IFACE,
+                "InjectPointerDrag",
+                GLib.Variant("(tdddduuu)", (wid, fx, fy, tx, ty, btn, n_steps, dur)),
+                timeout_ms=max(5000, dur + 3000),
+            )
+            return
+        except MutaBridgeError as exc:
+            if "UnknownMethod" not in str(exc):
+                raise
+        import time
+
+        delay = max(0.004, (dur / 1000.0) / n_steps)
+        self.inject_pointer_move(wid, fx, fy)
+        self.inject_pointer_button(wid, btn, True)
+        time.sleep(delay)
+        for i in range(1, n_steps + 1):
+            t = i / n_steps
+            self.inject_pointer_move(wid, fx + (tx - fx) * t, fy + (ty - fy) * t)
+            time.sleep(delay)
+        self.inject_pointer_button(wid, btn, False)
+
+    def inject_pointer_scroll_at(
+        self, window_id: int, rel_x: float, rel_y: float, dx: float = 0.0, dy: float = 0.0
+    ) -> None:
+        wid, fx, fy, fdx, fdy = int(window_id), float(rel_x), float(rel_y), float(dx), float(dy)
+        try:
+            self._call(
+                COMPOSITOR_BUS,
+                COMPOSITOR_PATH,
+                COMPOSITOR_IFACE,
+                "InjectPointerScrollAt",
+                GLib.Variant("(tdddd)", (wid, fx, fy, fdx, fdy)),
+            )
+            return
+        except MutaBridgeError as exc:
+            if "UnknownMethod" not in str(exc):
+                raise
+        self.inject_pointer_move(wid, fx, fy)
+        self.inject_pointer_scroll(wid, fdx, fdy)
+
     def inject_key_event(self, window_id: int, keyval: int, pressed: bool) -> None:
         self._call(
             COMPOSITOR_BUS,

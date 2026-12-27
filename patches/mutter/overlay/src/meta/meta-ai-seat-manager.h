@@ -114,11 +114,29 @@ gboolean meta_ai_seat_manager_inject_pointer_button (MetaAiSeatManager  *manager
                                                      GError            **error);
 
 META_EXPORT
+gboolean meta_ai_seat_manager_inject_pointer_button_at (MetaAiSeatManager  *manager,
+                                                        uint64_t            window_id,
+                                                        double              rel_x,
+                                                        double              rel_y,
+                                                        uint32_t            button,
+                                                        gboolean            pressed,
+                                                        GError            **error);
+
+META_EXPORT
 gboolean meta_ai_seat_manager_inject_pointer_scroll (MetaAiSeatManager  *manager,
                                                      uint64_t            window_id,
                                                      double              dx,
                                                      double              dy,
                                                      GError            **error);
+
+META_EXPORT
+gboolean meta_ai_seat_manager_inject_pointer_scroll_at (MetaAiSeatManager  *manager,
+                                                        uint64_t            window_id,
+                                                        double              rel_x,
+                                                        double              rel_y,
+                                                        double              dx,
+                                                        double              dy,
+                                                        GError            **error);
 
 META_EXPORT
 gboolean meta_ai_seat_manager_inject_key_event (MetaAiSeatManager  *manager,

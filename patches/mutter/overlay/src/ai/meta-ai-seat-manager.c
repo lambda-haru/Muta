@@ -46,6 +46,8 @@ struct _MetaAiSeatManager
   MetaWindow *ai_focus_window;
   double last_abs_x;
   double last_abs_y;
+  uint64_t pointer_guard_window_id;
+  int64_t pointer_guard_until_us;
   int64_t last_intervened_us;
   uint64_t last_intervened_window_id;
   pid_t last_seat1_pid;
@@ -355,6 +357,26 @@ find_popup_hit_for_window (MetaAiSeatManager *self,
   return hit;
 }
 
+#define AI_POINTER_MOTION_GUARD_US 80000
+
+static void
+arm_pointer_motion_guard (MetaAiSeatManager *manager,
+                          uint64_t           window_id,
+                          int64_t            duration_us)
+{
+  int64_t until = g_get_monotonic_time () + duration_us;
+  manager->pointer_guard_window_id = window_id;
+  if (until > manager->pointer_guard_until_us)
+    manager->pointer_guard_until_us = until;
+}
+
+static void
+clear_pointer_motion_guard (MetaAiSeatManager *manager)
+{
+  manager->pointer_guard_window_id = 0;
+  manager->pointer_guard_until_us = 0;
+}
+
 static void
 apply_owner_to_window (MetaAiSeatManager *self,
                        MetaWindow        *window,
@@ -387,6 +409,8 @@ apply_owner_to_window (MetaAiSeatManager *self,
 
   if (owner == META_AI_OWNER_USER)
     {
+      if (self->pointer_guard_window_id == meta_window_get_id (window))
+        clear_pointer_motion_guard (self);
       MetaWaylandSurface *surf = meta_window_get_wayland_surface (window);
       if (surf && self->ai_seat)
         meta_ai_wayland_seat_unfocus_surface (self->ai_seat, surf);
@@ -789,6 +813,84 @@ meta_ai_seat_manager_inject_pointer_move (MetaAiSeatManager  *manager,
                                                        &sx, &sy);
         meta_ai_wayland_seat_pointer_move (manager->ai_seat, surface,
                                            (double) sx, (double) sy);
+        if (meta_ai_wayland_seat_has_pressed_buttons (manager->ai_seat))
+          arm_pointer_motion_guard (manager, window_id, AI_POINTER_MOTION_GUARD_US);
+      }
+
+    g_signal_emit (manager, signals[SIGNAL_AI_CURSOR_MOVED], 0,
+                   window_id, abs_x, abs_y, TRUE);
+  }
+  return TRUE;
+}
+
+/**
+ * meta_ai_seat_manager_inject_pointer_button_at:
+ * @manager: a #MetaAiSeatManager
+ * @window_id: target window ID
+ * @rel_x: window-relative X coordinate
+ * @rel_y: window-relative Y coordinate
+ * @button: button index (1=left, 2=middle, 3=right) or Linux BTN_* code
+ * @pressed: %TRUE for press, %FALSE for release
+ * @error: return location for a #GError
+ *
+ * Atomically positions seat1 at (@rel_x, @rel_y) and injects a pointer button
+ * event within a single Wayland pointer frame while guarding against stray
+ * seat0 hover motion on OWNER_SHARED windows.
+ *
+ * Returns: %TRUE on success.
+ */
+gboolean
+meta_ai_seat_manager_inject_pointer_button_at (MetaAiSeatManager  *manager,
+                                               uint64_t            window_id,
+                                               double              rel_x,
+                                               double              rel_y,
+                                               uint32_t            button,
+                                               gboolean            pressed,
+                                               GError            **error)
+{
+  MetaWindow *window;
+  MetaWindow *popup_hit;
+  MetaWindow *target_win;
+  MetaWaylandSurface *surface;
+  MtkRectangle rect;
+
+  g_return_val_if_fail (META_IS_AI_SEAT_MANAGER (manager), FALSE);
+
+  window = validate_ai_input_target (manager, window_id, error);
+  if (!window)
+    return FALSE;
+
+  ensure_ai_wayland_seat (manager);
+  meta_window_get_frame_rect (window, &rect);
+  {
+    double abs_x = (double) rect.x + rel_x;
+    double abs_y = (double) rect.y + rel_y;
+
+    manager->last_abs_x = abs_x;
+    manager->last_abs_y = abs_y;
+
+    popup_hit = find_popup_hit_for_window (manager, window, abs_x, abs_y);
+    if (!popup_hit && pressed)
+      {
+        /* Clicking outside any open popup dismisses it before hitting main window */
+        dismiss_ai_popups_for_window (manager, window);
+      }
+
+    target_win = popup_hit ? popup_hit : window;
+    surface = meta_window_get_wayland_surface (target_win);
+    arm_pointer_motion_guard (manager, window_id, AI_POINTER_MOTION_GUARD_US);
+
+    if (surface && manager->ai_seat)
+      {
+        float sx = (float) rel_x;
+        float sy = (float) rel_y;
+        meta_wayland_surface_get_relative_coordinates (surface,
+                                                       (float) abs_x,
+                                                       (float) abs_y,
+                                                       &sx, &sy);
+        meta_ai_wayland_seat_pointer_button_at (manager->ai_seat, surface,
+                                                (double) sx, (double) sy,
+                                                button, pressed);
       }
 
     g_signal_emit (manager, signals[SIGNAL_AI_CURSOR_MOVED], 0,
@@ -837,6 +939,7 @@ meta_ai_seat_manager_inject_pointer_button (MetaAiSeatManager  *manager,
 
   target_win = popup_hit ? popup_hit : window;
   surface = meta_window_get_wayland_surface (target_win);
+  arm_pointer_motion_guard (manager, window_id, AI_POINTER_MOTION_GUARD_US);
   if (surface && manager->ai_seat)
     meta_ai_wayland_seat_pointer_button (manager->ai_seat, surface, button, pressed);
 
@@ -844,11 +947,80 @@ meta_ai_seat_manager_inject_pointer_button (MetaAiSeatManager  *manager,
 }
 
 /**
+ * meta_ai_seat_manager_inject_pointer_scroll_at:
+ * @manager: a #MetaAiSeatManager
+ * @window_id: target window ID
+ * @rel_x: window-relative X coordinate
+ * @rel_y: window-relative Y coordinate
+ * @dx: horizontal wheel notches (+right / -left)
+ * @dy: vertical wheel notches (+down / -up)
+ * @error: return location for a #GError
+ *
+ * Atomically positions seat1 at (@rel_x, @rel_y) and injects wheel scroll
+ * events (with axis_source + value120/discrete + axis) inside one frame.
+ *
+ * Returns: %TRUE on success.
+ */
+gboolean
+meta_ai_seat_manager_inject_pointer_scroll_at (MetaAiSeatManager  *manager,
+                                               uint64_t            window_id,
+                                               double              rel_x,
+                                               double              rel_y,
+                                               double              dx,
+                                               double              dy,
+                                               GError            **error)
+{
+  MetaWindow *window;
+  MetaWindow *popup_hit;
+  MetaWindow *target_win;
+  MetaWaylandSurface *surface;
+  MtkRectangle rect;
+
+  g_return_val_if_fail (META_IS_AI_SEAT_MANAGER (manager), FALSE);
+
+  window = validate_ai_input_target (manager, window_id, error);
+  if (!window)
+    return FALSE;
+
+  ensure_ai_wayland_seat (manager);
+  meta_window_get_frame_rect (window, &rect);
+  {
+    double abs_x = (double) rect.x + rel_x;
+    double abs_y = (double) rect.y + rel_y;
+
+    manager->last_abs_x = abs_x;
+    manager->last_abs_y = abs_y;
+
+    popup_hit = find_popup_hit_for_window (manager, window, abs_x, abs_y);
+    target_win = popup_hit ? popup_hit : window;
+    surface = meta_window_get_wayland_surface (target_win);
+    arm_pointer_motion_guard (manager, window_id, AI_POINTER_MOTION_GUARD_US);
+
+    if (surface && manager->ai_seat)
+      {
+        float sx = (float) rel_x;
+        float sy = (float) rel_y;
+        meta_wayland_surface_get_relative_coordinates (surface,
+                                                       (float) abs_x,
+                                                       (float) abs_y,
+                                                       &sx, &sy);
+        meta_ai_wayland_seat_pointer_scroll_at (manager->ai_seat, surface,
+                                                (double) sx, (double) sy,
+                                                dx, dy);
+      }
+
+    g_signal_emit (manager, signals[SIGNAL_AI_CURSOR_MOVED], 0,
+                   window_id, abs_x, abs_y, TRUE);
+  }
+  return TRUE;
+}
+
+/**
  * meta_ai_seat_manager_inject_pointer_scroll:
  * @manager: a #MetaAiSeatManager
  * @window_id: target window ID
- * @dx: horizontal scroll delta
- * @dy: vertical scroll delta
+ * @dx: horizontal wheel notches (+right / -left)
+ * @dy: vertical wheel notches (+down / -up)
  * @error: return location for a #GError
  *
  * Returns: %TRUE on success.
@@ -877,6 +1049,7 @@ meta_ai_seat_manager_inject_pointer_scroll (MetaAiSeatManager  *manager,
                                          manager->last_abs_y);
   target_win = popup_hit ? popup_hit : window;
   surface = meta_window_get_wayland_surface (target_win);
+  arm_pointer_motion_guard (manager, window_id, AI_POINTER_MOTION_GUARD_US);
   if (surface && manager->ai_seat)
     meta_ai_wayland_seat_pointer_scroll (manager->ai_seat, surface, dx, dy);
 
@@ -1491,6 +1664,7 @@ meta_ai_seat_manager_emergency_reset_seat (MetaAiSeatManager *manager)
   g_return_if_fail (META_IS_AI_SEAT_MANAGER (manager));
 
   manager->seat_locked = TRUE;
+  clear_pointer_motion_guard (manager);
 
   if (manager->ai_seat)
     meta_ai_wayland_seat_release_all (manager->ai_seat);
@@ -1620,6 +1794,23 @@ meta_ai_seat_manager_filter_user_event (MetaAiSeatManager  *manager,
        */
       switch (ev_type)
         {
+        case CLUTTER_MOTION:
+          if (!meta_window_is_ai_paused_by_user (window))
+            {
+              uint64_t wid = meta_window_get_id (window);
+              gboolean same_win =
+                (manager->pointer_guard_window_id == wid) ||
+                (manager->ai_focus_window == window) ||
+                (manager->ai_focus_window != NULL &&
+                 is_transient_descendant_of (window, manager->ai_focus_window));
+              gboolean active_guard =
+                (manager->ai_seat &&
+                 meta_ai_wayland_seat_has_pressed_buttons (manager->ai_seat)) ||
+                (g_get_monotonic_time () < manager->pointer_guard_until_us);
+              if (same_win && active_guard)
+                return TRUE;
+            }
+          break;
         case CLUTTER_BUTTON_PRESS:
         case CLUTTER_KEY_PRESS:
         case CLUTTER_SCROLL:
@@ -1632,6 +1823,7 @@ meta_ai_seat_manager_filter_user_event (MetaAiSeatManager  *manager,
 
             if (!meta_window_is_ai_paused_by_user (window))
               {
+                clear_pointer_motion_guard (manager);
                 dismiss_ai_popups_for_window (manager, window);
                 if (manager->ai_seat)
                   meta_ai_wayland_seat_release_all (manager->ai_seat);
