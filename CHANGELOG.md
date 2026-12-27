@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-28
+
+### Fixed
+- **Chat History Card Click Reliability (`shell-extension/src/sidebar.ts`, `shell-extension/stylesheet.css`)**:
+  - Made the entire history card clickable (excluding the `×` delete button) with pressed feedback and 16px pointer-jitter tolerance, eliminating unclickable dead zones on metadata rows, padding, and gaps between title/preview buttons.
+  - Added thread-list diffing, monotonic refresh generation tracking (`_historyRefreshGen`), and active-press/selection guards in `_refreshChatThreads()` so opening History no longer destroys cards mid-click or overwrites `_activeThreadId` with stale responses.
+- **Right-Edge Tiling Drag Interruption (`shell-extension/src/sidebar.ts`)**:
+  - Suspended the right-edge `Meta.Barrier` and `_edgeTrigger` on `Meta.Display::grab-op-begin` and re-armed them 350ms after `grab-op-end`, and guarded edge triggers against `global.display.is_grabbed()` and held mouse buttons (`BUTTON1_MASK` / `BUTTON2_MASK` / `BUTTON3_MASK`), preventing window tiling, tab/file D&D, and text-selection drags to the right screen edge from summoning the sidebar or cancelling the drag.
+
 ## [0.4.0] - 2026-12-28
 
 ### Added

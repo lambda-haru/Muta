@@ -149,6 +149,10 @@ export class MutaSidebar {
     preview: string;
   }> = [];
   private _historyOpen = false;
+  private _selectingThreadId = '';
+  private _historyRenderSig = '';
+  private _historyCardPressing = false;
+  private _historyRefreshGen = 0;
   private _consoleLog = '';
   private _consoleScrollPending = false;
   private _lastBodyScrollVal = 0;
@@ -159,6 +163,10 @@ export class MutaSidebar {
   private _overviewShowingId = 0;
   private _overviewHiddenId = 0;
   private _fullscreenChangedId = 0;
+  private _grabOpBeginId = 0;
+  private _grabOpEndId = 0;
+  private _inWindowGrab = false;
+  private _edgeResumeTimerId = 0;
   private _uiGroupChildAddedId = 0;
   private _raiseIdleId = 0;
   private _autoHideTimeoutId = 0;
@@ -332,10 +340,16 @@ export class MutaSidebar {
       track_hover: true,
     });
     this._edgeTrigger.connect('enter-event', () => {
+      if (this._isPointerDraggingOrGrabbed()) {
+        return Clutter.EVENT_PROPAGATE;
+      }
       this.showOverlay();
       return Clutter.EVENT_PROPAGATE;
     });
     this._edgeTrigger.connect('button-press-event', () => {
+      if (this._inWindowGrab || global.display?.is_grabbed?.()) {
+        return Clutter.EVENT_PROPAGATE;
+      }
       this.showOverlay();
       return Clutter.EVENT_STOP;
     });
@@ -385,6 +399,25 @@ export class MutaSidebar {
     });
     this._fullscreenChangedId = global.display.connect('in-fullscreen-changed', () => {
       this._applyVisibility();
+    });
+
+    // Suspend right-edge barrier/trigger during window move/resize/tiling drags so
+    // pushing a window to the right screen edge for tiling never summons the sidebar
+    // or cancels the grab.
+    this._grabOpBeginId = global.display.connect('grab-op-begin', () => {
+      this._inWindowGrab = true;
+      this._cancelEdgeResumeTimer();
+      this._destroyEdgeBarrier();
+      this._edgeTrigger?.hide();
+    });
+    this._grabOpEndId = global.display.connect('grab-op-end', () => {
+      this._inWindowGrab = false;
+      this._cancelEdgeResumeTimer();
+      this._edgeResumeTimerId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 350, () => {
+        this._edgeResumeTimerId = 0;
+        this._applyVisibility();
+        return GLib.SOURCE_REMOVE;
+      });
     });
 
     // Click inside sidebar outside text inputs -> blur focused entry;
@@ -525,6 +558,8 @@ export class MutaSidebar {
 
   disable(preserveSandboxes = false): void {
     this._cancelAutoHide();
+    this._cancelEdgeResumeTimer();
+    this._inWindowGrab = false;
     this._stopThinkingTimer();
     this._handover.destroy(preserveSandboxes);
     if (this._overviewShowingId) {
@@ -538,6 +573,14 @@ export class MutaSidebar {
     if (this._fullscreenChangedId) {
       global.display.disconnect(this._fullscreenChangedId);
       this._fullscreenChangedId = 0;
+    }
+    if (this._grabOpBeginId) {
+      global.display.disconnect(this._grabOpBeginId);
+      this._grabOpBeginId = 0;
+    }
+    if (this._grabOpEndId) {
+      global.display.disconnect(this._grabOpEndId);
+      this._grabOpEndId = 0;
     }
     if (this._focusWindowId) {
       global.display.disconnect(this._focusWindowId);
@@ -689,6 +732,39 @@ export class MutaSidebar {
     }
   }
 
+  private _cancelEdgeResumeTimer(): void {
+    if (this._edgeResumeTimerId) {
+      GLib.source_remove(this._edgeResumeTimerId);
+      this._edgeResumeTimerId = 0;
+    }
+  }
+
+  private _isPointerDraggingOrGrabbed(): boolean {
+    if (this._inWindowGrab || this._edgeResumeTimerId !== 0) {
+      return true;
+    }
+    try {
+      if (global.display?.is_grabbed?.()) {
+        return true;
+      }
+    } catch {
+      // Ignore
+    }
+    try {
+      const [, , mods] = global.get_pointer();
+      const btnMask =
+        Clutter.ModifierType.BUTTON1_MASK |
+        Clutter.ModifierType.BUTTON2_MASK |
+        Clutter.ModifierType.BUTTON3_MASK;
+      if ((mods & btnMask) !== 0) {
+        return true;
+      }
+    } catch {
+      // Ignore
+    }
+    return false;
+  }
+
   private _setupEdgeBarrier(monitor: any): boolean {
     this._destroyEdgeBarrier();
     if (!monitor || !this._supportsPressureBarrier() || this._hasAdjacentRightMonitor(monitor)) {
@@ -709,7 +785,8 @@ export class MutaSidebar {
           this._visible ||
           this._pushMode ||
           Main.overview?.visible ||
-          Main.layoutManager.primaryMonitor?.inFullscreen
+          Main.layoutManager.primaryMonitor?.inFullscreen ||
+          this._isPointerDraggingOrGrabbed()
         ) {
           return;
         }
@@ -759,9 +836,9 @@ export class MutaSidebar {
       this._hideContextOverlay();
       this._root.reactive = false;
       this._root.hide();
-      // In Overlay mode (outside Overview), summon via right-edge cursor pressure barrier
+      // In Overlay mode (outside Overview and outside window drags), summon via right-edge cursor pressure barrier
       // (falls back to thin hover strip only when barriers are unavailable, e.g. devkit/multi-monitor seam)
-      if (!this._pushMode && !inOverview) {
+      if (!this._pushMode && !inOverview && !this._inWindowGrab && this._edgeResumeTimerId === 0) {
         if (this._setupEdgeBarrier(monitor)) {
           this._edgeTrigger?.hide();
         } else {
@@ -1184,13 +1261,64 @@ export class MutaSidebar {
       .catch(() => {});
   }
 
+  private _computeChatThreadsSignature(
+    activeId: string,
+    threads: typeof this._chatThreads
+  ): string {
+    return JSON.stringify([
+      activeId,
+      threads.map((t) => [
+        t.id,
+        t.title,
+        t.updated_at,
+        t.message_count,
+        t.preview,
+        t.driver,
+        t.has_backend_session,
+      ]),
+    ]);
+  }
+
+  private _selectChatThread(threadId: string): void {
+    if (!threadId || this._selectingThreadId === threadId) return;
+    this._selectingThreadId = threadId;
+    this._historyCardPressing = false;
+    this._historyRefreshGen++;
+    this._stopThinking();
+    this._daemon
+      .selectChatThread(threadId)
+      .then((loaded) => {
+        if (this._selectingThreadId !== threadId) return;
+        this._selectingThreadId = '';
+        this._historyOpen = false;
+        this._applyLoadedThread(loaded);
+      })
+      .catch((e) => {
+        if (this._selectingThreadId === threadId) {
+          this._selectingThreadId = '';
+        }
+        logError(e, 'Muta: selectChatThread failed');
+      });
+  }
+
   private _refreshChatThreads(): void {
+    const gen = ++this._historyRefreshGen;
     this._daemon
       .listChatThreads()
       .then((res) => {
+        if (gen !== this._historyRefreshGen || this._selectingThreadId) return;
+        const nextActiveId = res.active_id || this._activeThreadId;
+        const nextThreads = Array.isArray(res.threads) ? res.threads : [];
+        const nextSig = this._computeChatThreadsSignature(nextActiveId, nextThreads);
+        const changed = nextSig !== this._historyRenderSig;
         if (res.active_id) this._activeThreadId = res.active_id;
-        this._chatThreads = Array.isArray(res.threads) ? res.threads : [];
-        if (this._activeTab === 'chat' && this._historyOpen) {
+        this._chatThreads = nextThreads;
+        if (
+          changed &&
+          !this._historyCardPressing &&
+          this._activeTab === 'chat' &&
+          this._historyOpen
+        ) {
           this.render();
         }
       })
@@ -1199,6 +1327,8 @@ export class MutaSidebar {
 
   private _startNewChatThread(): void {
     this._stopThinking();
+    this._selectingThreadId = '';
+    this._historyRefreshGen++;
     this._historyOpen = false;
     this._pickerOpen = false;
     this._daemon
@@ -3578,6 +3708,9 @@ export class MutaSidebar {
   }
 
   private _renderChatHistoryView(): void {
+    this._historyCardPressing = false;
+    this._historyRenderSig = this._computeChatThreadsSignature(this._activeThreadId, this._chatThreads);
+
     if (this._chatThreads.length === 0) {
       const empty = new St.Label({
         text: this._t('chat.history_empty'),
@@ -3594,16 +3727,16 @@ export class MutaSidebar {
     const list = new St.BoxLayout({ vertical: true, style_class: 'muta-history-list', x_expand: true });
     for (const t of this._chatThreads) {
       const isActive = t.id === this._activeThreadId;
+      const baseCardCls = isActive ? 'muta-history-card muta-history-card-active' : 'muta-history-card';
       const card = new St.BoxLayout({
         vertical: true,
-        style_class: isActive ? 'muta-history-card muta-history-card-active' : 'muta-history-card',
+        style_class: baseCardCls,
         x_expand: true,
         reactive: true,
         track_hover: true,
       });
 
       const head = new St.BoxLayout({ style_class: 'muta-history-head', x_expand: true });
-      const titleBtn = new St.Button({ style_class: 'muta-history-select-btn', x_expand: true });
       const titleRow = new St.BoxLayout({ style_class: 'muta-history-title-row', x_expand: true });
       if (isActive) {
         titleRow.add_child(new St.Label({ text: '●', style_class: 'muta-chip-dot-ai' }));
@@ -3615,24 +3748,15 @@ export class MutaSidebar {
       });
       titleLbl.clutter_text.line_wrap = false;
       titleRow.add_child(titleLbl);
-      titleBtn.set_child(titleRow);
-      titleBtn.connect('clicked', () => {
-        this._stopThinking();
-        this._daemon
-          .selectChatThread(t.id)
-          .then((loaded) => {
-            this._historyOpen = false;
-            this._applyLoadedThread(loaded);
-          })
-          .catch((e) => logError(e, 'Muta: selectChatThread failed'));
-      });
-      head.add_child(titleBtn);
+      head.add_child(titleRow);
 
       const delBtn = new St.Button({ label: '×', style_class: 'muta-history-del-btn' });
       delBtn.connect('clicked', () => {
+        this._historyCardPressing = false;
         this._daemon
           .deleteChatThread(t.id)
           .then(() => {
+            this._historyRenderSig = '';
             this._refreshChatThreads();
             if (t.id === this._activeThreadId) {
               this._loadActiveChatThread();
@@ -3644,7 +3768,6 @@ export class MutaSidebar {
       card.add_child(head);
 
       if (t.preview) {
-        const prevBtn = new St.Button({ style_class: 'muta-history-select-btn', x_expand: true });
         const prevLbl = new St.Label({
           text: t.preview,
           style_class: 'muta-history-preview',
@@ -3653,22 +3776,64 @@ export class MutaSidebar {
         prevLbl.clutter_text.line_wrap = true;
         prevLbl.clutter_text.line_wrap_mode = 2;
         prevLbl.clutter_text.ellipsize = 0;
-        prevBtn.set_child(prevLbl);
-        prevBtn.connect('clicked', () => {
-          this._stopThinking();
-          this._daemon
-            .selectChatThread(t.id)
-            .then((loaded) => {
-              this._historyOpen = false;
-              this._applyLoadedThread(loaded);
-            })
-            .catch((e) => logError(e, 'Muta: selectChatThread failed'));
-        });
-        card.add_child(prevBtn);
+        card.add_child(prevLbl);
       }
 
       const metaLine = `${t.updated_label} · ${this._t('chat.history_count', { n: t.message_count })} · ${t.driver}${t.has_backend_session ? ` · ${this._t('chat.history_ctx')}` : ''}`;
       card.add_child(new St.Label({ text: metaLine, style_class: 'muta-history-meta' }));
+
+      // Make the entire card clickable (excluding the × delete button) with drag tolerance
+      let pressed = false;
+      let pressX = 0;
+      let pressY = 0;
+      const isInsideDeleteBtn = (ev: any): boolean => {
+        let cur: any = ev.get_source?.() ?? null;
+        while (cur) {
+          if (cur === delBtn) return true;
+          if (cur === card) break;
+          cur = cur.get_parent?.() ?? null;
+        }
+        const [ex, ey] = ev.get_coords();
+        return this._isPointInsideActor(delBtn, ex, ey);
+      };
+
+      card.connect('button-press-event', (_actor: any, ev: any) => {
+        if (ev.get_button() !== 1 || isInsideDeleteBtn(ev)) {
+          return Clutter.EVENT_PROPAGATE;
+        }
+        pressed = true;
+        this._historyCardPressing = true;
+        [pressX, pressY] = ev.get_coords();
+        card.style_class = `${baseCardCls} muta-history-card-pressed`;
+        return Clutter.EVENT_PROPAGATE;
+      });
+      card.connect('leave-event', () => {
+        if (pressed) {
+          pressed = false;
+          this._historyCardPressing = false;
+          if (!card.is_destroyed?.()) card.style_class = baseCardCls;
+        }
+        return Clutter.EVENT_PROPAGATE;
+      });
+      card.connect('button-release-event', (_actor: any, ev: any) => {
+        if (!pressed || ev.get_button() !== 1) {
+          return Clutter.EVENT_PROPAGATE;
+        }
+        pressed = false;
+        this._historyCardPressing = false;
+        if (!card.is_destroyed?.()) card.style_class = baseCardCls;
+        if (isInsideDeleteBtn(ev)) {
+          return Clutter.EVENT_PROPAGATE;
+        }
+        const [rx, ry] = ev.get_coords();
+        const moved = Math.hypot(rx - pressX, ry - pressY);
+        if (moved <= 16 && this._isPointInsideActor(card, rx, ry)) {
+          this._selectChatThread(t.id);
+          return Clutter.EVENT_STOP;
+        }
+        return Clutter.EVENT_PROPAGATE;
+      });
+
       list.add_child(card);
     }
 

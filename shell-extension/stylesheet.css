@@ -443,6 +443,11 @@ StScrollView.muta-body-scroll StScrollBar > .vhandle:active {
   border-color: rgba(96, 165, 250, 0.55);
 }
 
+.muta-history-card-pressed {
+  background-color: rgba(56, 189, 248, 0.22);
+  border-color: rgba(125, 211, 252, 0.65);
+}
+
 .muta-history-head {
   spacing: 6px;
 }
