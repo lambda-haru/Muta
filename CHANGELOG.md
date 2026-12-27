@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-28
+
+### Added
+- **Chat UI LaTeX Math & Extended Markdown Rendering (`shell-extension/src/markdownParser.ts`, `shell-extension/src/markdown.ts`, `shell-extension/src/mathRenderer.ts`, `shell-extension/src/mathUnicode.ts`, `shell-extension/src/codeHighlight.ts`, `shell-extension/vendor-entry/`)**:
+  - Added hybrid LaTeX math rendering supporting `$...$`, `$$...$$`, `\(...\)`, and `\[...\]` with currency/shell-variable (`$100`, `$HOME/$USER`, `\$`) and code-span guards: simple inline formulas render via Unicode + Pango, while complex inline formulas and display blocks render via lazy-loaded `mathjax-full` (pure-path SVG) + `librsvg` (`Rsvg.Handle`) with baseline-aligned `PangoCairo` shape rendering (`Pango.attr_shape_new`), HiDPI/font-size scaling, raw-LaTeX copy buttons, TeX length/macro guards, LRU caching, and monospace error fallbacks.
+  - Added lazy-loaded `highlight.js` syntax highlighting (30 languages → Pango markup) with horizontal scrolling and a per-block `Wrap` toggle, plus 4+-backtick nested fences and `~~~` tilde fences.
+  - Upgraded Markdown tables to `Clutter.GridLayout` with column alignment (`:---`, `:---:`, `---:`), pipe-in-code/math/escape splitting, and overflow-only horizontal scrolling; added GFM task lists (`- [ ]` / `- [x]`), multi-level nested lists with continuation lines, GitHub Alerts (`> [!NOTE]`, `[!TIP]`, `[!IMPORTANT]`, `[!WARNING]`, `[!CAUTION]`), `h1`–`h6`, and `_italic_`.
+  - Added an automated `gjs -m` Markdown/MathJax/highlight.js test suite (`shell-extension/tests/markdown_gjs_test.mjs`, `npm --prefix shell-extension test`).
+- **Chat Context Chips Dynamic Fit & Floating Hover Overlay (`shell-extension/src/sidebar.ts`, `shell-extension/src/i18n.ts`, `shell-extension/stylesheet.css`)**:
+  - Dynamically sized Chat context chips to sidebar width and font size so chips never clip and `+N` always fits, revealing a scrollable floating `uiGroup` overlay above the composer on hover (when any title is truncated or `+N` is present) displaying all attached windows with status dots, ownership badges (`AI` / `Shared` / `Paused` / `Read`), and full titles.
+
+### Fixed
+- **Chat Redraw Isolation & Scrollbar Polish (`shell-extension/src/extension.ts`, `shell-extension/src/sidebar.ts`, `shell-extension/src/markdown.ts`, `shell-extension/stylesheet.css`)**:
+  - Decoupled `onWindowsChanged()` and non-layout policy updates from rebuilding the Chat message stream so background window events only refresh context chips and tab badges.
+  - Added `createAutoHScrollView()` (`EXTERNAL` ↔ `ALWAYS` synced to `hadjustment` overflow) so math, code, and table blocks hide horizontal scrollbars completely when content fits.
+  - Aligned the Chat vertical scrollbar flush against the right edge of the screen by shifting sidebar horizontal padding onto inner chrome/content containers and removing default `StScrollBar > .vhandle` border inset.
+
 ## [0.3.3] - 2026-12-27
 
 ### Added

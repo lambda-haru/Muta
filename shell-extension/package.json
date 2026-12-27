@@ -1,13 +1,18 @@
 {
   "name": "muta-shell-extension",
-  "version": "0.3.3",
+  "version": "0.4.0",
   "private": true,
   "type": "module",
   "scripts": {
-    "build": "tsc -p tsconfig.json && cp metadata.json stylesheet.css dist/ && mkdir -p dist/schemas && cp schemas/*.xml dist/schemas/ && glib-compile-schemas dist/schemas/",
-    "typecheck": "tsc --noEmit -p tsconfig.json"
+    "build:vendor": "mkdir -p dist/vendor && esbuild vendor-entry/mathjax-svg.mjs --bundle --format=esm --platform=neutral --main-fields=module,main --define:PACKAGE_VERSION='\"3.2.1\"' --minify --outfile=dist/vendor/mathjax-svg.js && esbuild vendor-entry/hljs-bundle.mjs --bundle --format=esm --platform=neutral --main-fields=module,main --minify --outfile=dist/vendor/hljs-bundle.js",
+    "build": "tsc -p tsconfig.json && npm run build:vendor && cp metadata.json stylesheet.css dist/ && mkdir -p dist/schemas && cp schemas/*.xml dist/schemas/ && glib-compile-schemas dist/schemas/",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "npm run build && gjs -m tests/markdown_gjs_test.mjs"
   },
   "devDependencies": {
+    "esbuild": "^0.28.2",
+    "highlight.js": "^11.13.0",
+    "mathjax-full": "^3.2.1",
     "typescript": "^5.8.0"
   }
 }

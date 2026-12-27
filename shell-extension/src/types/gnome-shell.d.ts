@@ -45,6 +45,26 @@ declare module 'gi://St' {
   export default St;
 }
 
+declare module 'gi://Pango' {
+  const Pango: any;
+  export default Pango;
+}
+
+declare module 'gi://PangoCairo' {
+  const PangoCairo: any;
+  export default PangoCairo;
+}
+
+declare module 'gi://Rsvg' {
+  const Rsvg: any;
+  export default Rsvg;
+}
+
+declare module 'cairo' {
+  const Cairo: any;
+  export default Cairo;
+}
+
 declare module 'resource:///org/gnome/shell/extensions/extension.js' {
   export class Extension {
     metadata: any;

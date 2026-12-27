@@ -190,10 +190,15 @@ const STRINGS: Record<string, Record<ResolvedLang, string>> = {
     ja: 'AI ウィンドウ未割当（Windows タブで AI / Shared を選択）',
     en: 'No AI windows assigned (select AI / Shared in Windows tab)',
   },
+  'chat.ctx_overlay_title': {
+    ja: 'コンテキスト ({n})',
+    en: 'Context ({n})',
+  },
   'chat.picker_title': { ja: 'モデル選択', en: 'Model' },
   'chat.thinking_level': { ja: '思考レベル', en: 'Thinking Level' },
   'chat.copy': { ja: 'コピー', en: 'Copy' },
   'chat.copied': { ja: 'コピー済 ✓', en: 'Copied ✓' },
+  'chat.wrap': { ja: '折返し', en: 'Wrap' },
   'chat.stop': { ja: '停止', en: 'Stop' },
   // Titlebar window right-click menu (Muta AI submenu)
   'wmenu.muta': { ja: 'Muta AI', en: 'Muta AI' },

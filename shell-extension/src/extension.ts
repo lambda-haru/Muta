@@ -101,7 +101,7 @@ export default class MutaExtension extends Extension {
       onWindowsChanged: () => {
         const wins = this._compositor?.getManagedWindows() ?? [];
         this._overlays?.syncWindows(wins);
-        this._sidebar?.render();
+        this._sidebar?.onWindowsChanged();
       },
       onWindowMapped: (metaWindow) => {
         this._sidebar?.handleWindowMapped(metaWindow);

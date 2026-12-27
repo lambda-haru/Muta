@@ -79,6 +79,13 @@ export class MutaSidebar {
   private _consoleEntry: any = null;
   private _consoleRunBtn: any = null;
   private _chatContextBox: any = null;
+  private _contextOverlayBox: any = null;
+  private _contextOverlayOpen = false;
+  private _contextOverlayShowTimerId = 0;
+  private _contextOverlayHideTimerId = 0;
+  private _contextOverlayPosIdleId = 0;
+  private _chatContextWindows: WindowInfo[] = [];
+  private _chatContextNeedsOverlay = false;
   private _chatPickerBox: any = null;
   private _chatModelBtn: any = null;
   private _chatEffortBtn: any = null;
@@ -279,17 +286,27 @@ export class MutaSidebar {
 
     this._buildHeader();
     this._buildQuickMenu();
-    this._boostBannerBox = new St.BoxLayout({ vertical: true, visible: false, x_expand: true });
+    this._buildContextOverlay();
+    this._boostBannerBox = new St.BoxLayout({
+      vertical: true,
+      style_class: 'muta-sidebar-pad',
+      visible: false,
+      x_expand: true,
+    });
     this._root.add_child(this._boostBannerBox);
     this._buildTabs();
 
-    this._approvalBox = new St.BoxLayout({ vertical: true, style_class: 'muta-section' });
+    this._approvalBox = new St.BoxLayout({
+      vertical: true,
+      style_class: 'muta-section muta-sidebar-pad',
+    });
     this._root.add_child(this._approvalBox);
 
     this._buildChatTopBar();
     this._buildConsoleTopBar();
 
     this._bodyScroll = new St.ScrollView({
+      style_class: 'muta-body-scroll',
       x_expand: true,
       y_expand: true,
       hscrollbar_policy: St.PolicyType.NEVER,
@@ -299,7 +316,7 @@ export class MutaSidebar {
     });
     this._bodyBox = new St.BoxLayout({
       vertical: true,
-      style_class: 'muta-section',
+      style_class: 'muta-section muta-body-content',
       x_expand: true,
     });
     this._bodyScroll.set_child(this._bodyBox);
@@ -346,6 +363,7 @@ export class MutaSidebar {
           !this._root ||
           actor === this._root ||
           actor === this._quickMenuBox ||
+          actor === this._contextOverlayBox ||
           actor === global.top_window_group
         ) {
           return;
@@ -382,6 +400,17 @@ export class MutaSidebar {
       // Clicking inside the floating quick-menu overlay keeps both menu and sidebar open
       if (this._quickMenuOpen && this._quickMenuBox && this._isPointInsideActor(this._quickMenuBox, ex, ey)) {
         return Clutter.EVENT_PROPAGATE;
+      }
+      // Clicking inside the floating context overlay keeps sidebar open
+      if (
+        this._contextOverlayOpen &&
+        this._contextOverlayBox &&
+        this._isPointInsideActor(this._contextOverlayBox, ex, ey)
+      ) {
+        return Clutter.EVENT_PROPAGATE;
+      }
+      if (this._contextOverlayOpen) {
+        this._hideContextOverlay();
       }
       // Clicking anywhere else (except the ⋮ button itself) closes the floating quick-menu overlay
       if (
@@ -476,6 +505,9 @@ export class MutaSidebar {
       if (this._quickMenuOpen) {
         this._closeQuickMenu();
       }
+      if (this._contextOverlayOpen) {
+        this._hideContextOverlay();
+      }
       if (!this._visible || this._pushMode || this._pinned || this._approvals.length > 0 || this._pendingHandover !== null || this._boostConfirmPending) {
         return;
       }
@@ -531,6 +563,12 @@ export class MutaSidebar {
       GLib.source_remove(this._raiseIdleId);
       this._raiseIdleId = 0;
     }
+    this._hideContextOverlay();
+    if (this._contextOverlayBox) {
+      this._contextOverlayBox.get_parent()?.remove_child(this._contextOverlayBox);
+      this._contextOverlayBox.destroy();
+      this._contextOverlayBox = null;
+    }
     if (this._quickMenuBox) {
       this._quickMenuBox.get_parent()?.remove_child(this._quickMenuBox);
       this._quickMenuBox.destroy();
@@ -574,6 +612,7 @@ export class MutaSidebar {
   hideOverlay(): void {
     this._cancelAutoHide();
     this._closeQuickMenu();
+    this._hideContextOverlay();
     this._closeModelPicker();
     if (this._hasFocusedTextInput()) {
       global.stage.set_key_focus(null);
@@ -702,6 +741,7 @@ export class MutaSidebar {
     const inFullscreen = Boolean(monitor?.inFullscreen);
 
     if (inFullscreen || (inOverview && !this._pushMode && !this._pinned)) {
+      this._hideContextOverlay();
       this._root.reactive = false;
       this._root.hide();
       this._destroyEdgeBarrier();
@@ -716,6 +756,7 @@ export class MutaSidebar {
       this._destroyEdgeBarrier();
       this._edgeTrigger?.hide();
     } else {
+      this._hideContextOverlay();
       this._root.reactive = false;
       this._root.hide();
       // In Overlay mode (outside Overview), summon via right-edge cursor pressure barrier
@@ -759,6 +800,7 @@ export class MutaSidebar {
       if (
         this._isPointInsideActor(this._root, px, py) ||
         (this._quickMenuOpen && this._isPointInsideActor(this._quickMenuBox, px, py)) ||
+        (this._contextOverlayOpen && this._isPointInsideActor(this._contextOverlayBox, px, py)) ||
         this._hasFocusedTextInput() ||
         this._approvals.length > 0 ||
         this._pendingHandover !== null ||
@@ -786,6 +828,9 @@ export class MutaSidebar {
     this._root.set_style(css);
     if (this._quickMenuBox && !this._quickMenuBox.is_destroyed?.()) {
       this._quickMenuBox.set_style(css);
+    }
+    if (this._contextOverlayBox && !this._contextOverlayBox.is_destroyed?.()) {
+      this._contextOverlayBox.set_style(css);
     }
   }
 
@@ -961,23 +1006,27 @@ export class MutaSidebar {
 
     let geomChanged = false;
     let chromeChanged = false;
+    let chatLayoutChanged = false;
     const ui = policy.ui;
     if (ui) {
       const nextLang = resolveUiLang(ui.language ?? 'auto');
       if (nextLang !== this._lang) {
         this._lang = nextLang;
         this._refreshLocalizedStaticControls();
+        chatLayoutChanged = true;
       }
       const nextFont = Math.max(10, Math.min(20, Number(ui.font_size || 12)));
       if (nextFont !== this._fontSize) {
         this._fontSize = nextFont;
         this._applyFontScale();
+        chatLayoutChanged = true;
       }
       const nextWidth = Math.max(280, Math.min(720, Number(ui.sidebar_width || 380)));
       if (nextWidth !== this._width) {
         this._width = nextWidth;
         this._settings.set_int('sidebar-width', nextWidth);
         geomChanged = true;
+        chatLayoutChanged = true;
       }
       const nextPush = ui.sidebar_mode === 'push';
       if (nextPush !== this._pushMode) {
@@ -1012,7 +1061,12 @@ export class MutaSidebar {
     this._renderBoostBanner();
     this._renderQuickMenu();
     this._renderApprovals();
-    this.render();
+    if (this._activeTab !== 'chat' || chatLayoutChanged) {
+      this.render();
+    } else {
+      this._updateTabStyles();
+      this._renderChatContextChips();
+    }
   }
 
   addApprovalRequest(req: ApprovalRequest): void {
@@ -1160,6 +1214,16 @@ export class MutaSidebar {
       });
   }
 
+  /** Lightweight window-list change hook so Chat Markdown/Math widgets are not rebuilt on window events. */
+  onWindowsChanged(): void {
+    this._updateTabStyles();
+    if (this._activeTab === 'windows') {
+      this.render();
+    } else if (this._activeTab === 'chat') {
+      this._renderChatContextChips();
+    }
+  }
+
   render(): void {
     if (!this._bodyBox) return;
     const prevVadj =
@@ -1299,15 +1363,48 @@ export class MutaSidebar {
     }
   }
 
+  private _estimateTextPx(text: string, fontSizePx: number): number {
+    let units = 0;
+    for (const ch of text) {
+      const cp = ch.codePointAt(0) ?? 32;
+      units += cp > 0x2e80 ? 1.02 : 0.6;
+    }
+    return Math.ceil(units * fontSizePx);
+  }
+
+  private _truncateToPx(text: string, maxPx: number, fontSizePx: number): { text: string; truncated: boolean } {
+    if (this._estimateTextPx(text, fontSizePx) <= maxPx) {
+      return { text, truncated: false };
+    }
+    const ellipsisPx = Math.ceil(fontSizePx * 0.9);
+    const budget = Math.max(fontSizePx * 2, maxPx - ellipsisPx);
+    let acc = 0;
+    let out = '';
+    for (const ch of text) {
+      const cp = ch.codePointAt(0) ?? 32;
+      const w = (cp > 0x2e80 ? 1.02 : 0.6) * fontSizePx;
+      if (acc + w > budget && out.length > 0) {
+        return { text: `${out}…`, truncated: true };
+      }
+      out += ch;
+      acc += w;
+    }
+    return { text, truncated: false };
+  }
+
   private _renderChatContextChips(): void {
     if (!this._chatContextBox || this._chatContextBox.is_destroyed?.()) return;
     this._chatContextBox.destroy_all_children();
 
     const visibleWins = this._compositor
       .getManagedWindows()
-      .filter((w) => w.owner !== 'OWNER_USER' || w.readable);
+      .filter((w) => !this._handover.isParkedOriginal(w.id) && (w.owner !== 'OWNER_USER' || w.readable));
+
+    this._chatContextWindows = visibleWins;
 
     if (visibleWins.length === 0) {
+      this._chatContextNeedsOverlay = false;
+      this._hideContextOverlay();
       this._chatContextBox.add_child(
         new St.Label({
           text: this._t('chat.ctx_none'),
@@ -1317,8 +1414,37 @@ export class MutaSidebar {
       return;
     }
 
-    const shown = visibleWins.slice(0, 3);
-    for (const w of shown) {
+    const chipFontPx = Math.max(9, this._fontSize * 0.84);
+    const availPx = Math.max(180, this._width - 24);
+    const chipChromePx = 30; // horizontal padding + border + dot + inner spacing
+    const gapPx = 5;
+    const moreBadgeReservePx = 38;
+    const maxChipTextPx =
+      visibleWins.length === 1
+        ? Math.max(90, availPx - chipChromePx - 4)
+        : Math.max(64, Math.min(115, Math.floor((availPx - moreBadgeReservePx) / 2) - chipChromePx));
+
+    let usedPx = 0;
+    let shownCount = 0;
+    let anyTruncated = false;
+
+    for (let idx = 0; idx < visibleWins.length; idx++) {
+      const w = visibleWins[idx];
+      const remainingAfter = visibleWins.length - (idx + 1);
+      const reserve = remainingAfter > 0 ? moreBadgeReservePx + gapPx : 0;
+      const roomForThis = availPx - usedPx - reserve - (shownCount > 0 ? gapPx : 0);
+
+      if (shownCount > 0 && roomForThis < chipChromePx + chipFontPx * 3) {
+        break;
+      }
+
+      const maxTextForThis = Math.max(
+        chipFontPx * 3,
+        Math.min(maxChipTextPx, roomForThis - chipChromePx)
+      );
+      const { text: shortTitle, truncated } = this._truncateToPx(w.title, maxTextForThis, chipFontPx);
+      if (truncated) anyTruncated = true;
+
       const dotCls =
         w.owner === 'OWNER_AI'
           ? 'muta-chip-dot-ai'
@@ -1327,19 +1453,31 @@ export class MutaSidebar {
               ? 'muta-chip-dot-paused'
               : 'muta-chip-dot-shared'
             : 'muta-chip-dot-read';
+
       const chip = new St.BoxLayout({ style_class: 'muta-context-chip' });
       chip.add_child(new St.Label({ text: '●', style_class: dotCls }));
-      const shortTitle = w.title.length > 16 ? `${w.title.slice(0, 15)}…` : w.title;
       chip.add_child(new St.Label({ text: shortTitle, style_class: 'muta-context-chip-label' }));
       this._chatContextBox.add_child(chip);
+
+      usedPx += (shownCount > 0 ? gapPx : 0) + chipChromePx + this._estimateTextPx(shortTitle, chipFontPx);
+      shownCount++;
     }
-    if (visibleWins.length > shown.length) {
+
+    const hiddenCount = visibleWins.length - shownCount;
+    if (hiddenCount > 0) {
       this._chatContextBox.add_child(
         new St.Label({
-          text: `+${visibleWins.length - shown.length}`,
-          style_class: 'muta-chat-context-muted',
+          text: `+${hiddenCount}`,
+          style_class: 'muta-context-more-chip',
         })
       );
+    }
+
+    this._chatContextNeedsOverlay = hiddenCount > 0 || anyTruncated;
+    if (!this._chatContextNeedsOverlay) {
+      this._hideContextOverlay();
+    } else if (this._contextOverlayOpen) {
+      this._renderContextOverlay();
     }
   }
 
@@ -1485,10 +1623,30 @@ export class MutaSidebar {
       y_expand: false,
     });
 
-    // Window context chips row
+    // Window context chips row (hover shows full floating overlay when truncated or +N)
     this._chatContextBox = new St.BoxLayout({
       style_class: 'muta-chat-context-row',
       x_expand: true,
+      reactive: true,
+      track_hover: true,
+    });
+    this._chatContextBox.connect('enter-event', () => {
+      this._cancelContextOverlayHide();
+      if (
+        this._chatContextNeedsOverlay &&
+        this._visible &&
+        !this._pickerOpen &&
+        !this._historyOpen &&
+        !this._quickMenuOpen
+      ) {
+        this._scheduleContextOverlayShow();
+      }
+      return Clutter.EVENT_PROPAGATE;
+    });
+    this._chatContextBox.connect('leave-event', () => {
+      this._cancelContextOverlayShow();
+      this._scheduleContextOverlayHide();
+      return Clutter.EVENT_PROPAGATE;
     });
     this._footerBox.add_child(this._chatContextBox);
 
@@ -1650,6 +1808,9 @@ export class MutaSidebar {
     });
     this._chatModelBtn.connect('clicked', () => {
       this._pickerOpen = !this._pickerOpen;
+      if (this._pickerOpen) {
+        this._hideContextOverlay();
+      }
       this._updateChatComposerControls();
       if (this._pickerOpen && this._availableModels.length <= 1) {
         this._loadAgentModels(false);
@@ -1781,6 +1942,13 @@ export class MutaSidebar {
     if (this._quickMenuBox && !this._quickMenuBox.is_destroyed?.() && uiGroup.contains(this._quickMenuBox)) {
       uiGroup.set_child_above_sibling(this._quickMenuBox, this._root);
     }
+    if (
+      this._contextOverlayBox &&
+      !this._contextOverlayBox.is_destroyed?.() &&
+      uiGroup.contains(this._contextOverlayBox)
+    ) {
+      uiGroup.set_child_above_sibling(this._contextOverlayBox, this._root);
+    }
   }
 
   private _queueRaiseSidebarAboveChrome(): void {
@@ -1824,6 +1992,9 @@ export class MutaSidebar {
     if (this._quickMenuOpen) {
       this._positionQuickMenu();
     }
+    if (this._contextOverlayOpen) {
+      this._positionContextOverlay();
+    }
   }
 
   private _buildHeader(): void {
@@ -1855,6 +2026,9 @@ export class MutaSidebar {
     });
     this._moreBtn.connect('clicked', () => {
       this._quickMenuOpen = !this._quickMenuOpen;
+      if (this._quickMenuOpen) {
+        this._hideContextOverlay();
+      }
       this._updateHeaderLabels();
       this._renderQuickMenu();
     });
@@ -1886,6 +2060,230 @@ export class MutaSidebar {
     header.add_child(this._settingsBtn);
     header.add_child(killBtn);
     this._root.add_child(header);
+  }
+
+  private _buildContextOverlay(): void {
+    this._contextOverlayBox = new St.BoxLayout({
+      vertical: true,
+      style_class: 'muta-context-overlay',
+      visible: false,
+      reactive: true,
+      track_hover: true,
+    });
+    this._contextOverlayBox.connect('enter-event', () => {
+      this._cancelContextOverlayHide();
+      this._cancelAutoHide();
+      return Clutter.EVENT_PROPAGATE;
+    });
+    this._contextOverlayBox.connect('leave-event', () => {
+      this._scheduleContextOverlayHide();
+      this._scheduleAutoHide();
+      return Clutter.EVENT_PROPAGATE;
+    });
+    Main.layoutManager.uiGroup.add_child(this._contextOverlayBox);
+  }
+
+  private _cancelContextOverlayShow(): void {
+    if (this._contextOverlayShowTimerId) {
+      GLib.source_remove(this._contextOverlayShowTimerId);
+      this._contextOverlayShowTimerId = 0;
+    }
+  }
+
+  private _cancelContextOverlayHide(): void {
+    if (this._contextOverlayHideTimerId) {
+      GLib.source_remove(this._contextOverlayHideTimerId);
+      this._contextOverlayHideTimerId = 0;
+    }
+  }
+
+  private _scheduleContextOverlayShow(): void {
+    if (this._contextOverlayOpen || this._contextOverlayShowTimerId) return;
+    this._contextOverlayShowTimerId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 150, () => {
+      this._contextOverlayShowTimerId = 0;
+      if (
+        !this._visible ||
+        !this._chatContextNeedsOverlay ||
+        this._pickerOpen ||
+        this._historyOpen ||
+        this._quickMenuOpen ||
+        this._activeTab !== 'chat'
+      ) {
+        return GLib.SOURCE_REMOVE;
+      }
+      const [px, py] = global.get_pointer();
+      if (this._chatContextBox && this._isPointInsideActor(this._chatContextBox, px, py)) {
+        this._contextOverlayOpen = true;
+        this._renderContextOverlay();
+      }
+      return GLib.SOURCE_REMOVE;
+    });
+  }
+
+  private _scheduleContextOverlayHide(): void {
+    this._cancelContextOverlayHide();
+    if (!this._contextOverlayOpen) return;
+    this._contextOverlayHideTimerId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 180, () => {
+      this._contextOverlayHideTimerId = 0;
+      if (!this._contextOverlayOpen) return GLib.SOURCE_REMOVE;
+      const [px, py] = global.get_pointer();
+      const onRow = this._chatContextBox && this._isPointInsideActor(this._chatContextBox, px, py);
+      const onBox = this._contextOverlayBox && this._isPointInsideActor(this._contextOverlayBox, px, py);
+      if (!onRow && !onBox) {
+        this._hideContextOverlay();
+      }
+      return GLib.SOURCE_REMOVE;
+    });
+  }
+
+  private _hideContextOverlay(): void {
+    this._cancelContextOverlayShow();
+    this._cancelContextOverlayHide();
+    if (this._contextOverlayPosIdleId) {
+      GLib.source_remove(this._contextOverlayPosIdleId);
+      this._contextOverlayPosIdleId = 0;
+    }
+    this._contextOverlayOpen = false;
+    if (this._contextOverlayBox && !this._contextOverlayBox.is_destroyed?.()) {
+      this._contextOverlayBox.visible = false;
+    }
+  }
+
+  private _positionContextOverlay(): void {
+    if (!this._contextOverlayBox || !this._root || this._contextOverlayBox.is_destroyed?.()) return;
+    const monitor = Main.layoutManager.primaryMonitor;
+    const topBarHeight = Main.panel?.height ?? 32;
+    const scale = St.ThemeContext.get_for_stage(global.stage)?.scale_factor || 1;
+    const padH = Math.round(10 * scale);
+    const gapV = Math.round(6 * scale);
+    const [rx] = this._root.get_transformed_position();
+    const [rw] = this._root.get_transformed_size();
+    const overlayW = Math.max(Math.round(220 * scale), Math.round(rw - padH * 2));
+    this._contextOverlayBox.set_width(overlayW);
+
+    const anchor =
+      this._chatContextBox && !this._chatContextBox.is_destroyed?.()
+        ? this._chatContextBox
+        : this._footerBox;
+    const [, anchorY] = anchor?.get_transformed_position?.() ?? [0, (monitor?.y ?? 0) + (monitor?.height ?? 600) - 120];
+    const [, natH] = this._contextOverlayBox.get_preferred_height(overlayW);
+    const boxH = Math.max(Math.round(48 * scale), Math.min(Math.round(320 * scale), Math.ceil(natH || 120 * scale)));
+    const minY = (monitor?.y ?? 0) + topBarHeight + Math.round(8 * scale);
+    const targetY = Math.max(minY, Math.round(anchorY - boxH - gapV));
+
+    this._contextOverlayBox.set_position(Math.round(rx + padH), targetY);
+    try {
+      const parent = this._contextOverlayBox.get_parent();
+      parent?.set_child_above_sibling(this._contextOverlayBox, this._root);
+    } catch {
+      // Ignore stacking error
+    }
+  }
+
+  private _renderContextOverlay(): void {
+    if (!this._contextOverlayBox || this._contextOverlayBox.is_destroyed?.()) return;
+    const show =
+      this._contextOverlayOpen &&
+      this._visible &&
+      this._activeTab === 'chat' &&
+      !this._historyOpen &&
+      !this._pickerOpen &&
+      this._chatContextWindows.length > 0;
+    this._contextOverlayBox.visible = show;
+    this._contextOverlayBox.destroy_all_children();
+    if (!show) return;
+
+    this._applyFontScale();
+
+    this._contextOverlayBox.add_child(
+      new St.Label({
+        text: this._t('chat.ctx_overlay_title', { n: this._chatContextWindows.length }),
+        style_class: 'muta-context-overlay-title',
+        x_expand: true,
+      })
+    );
+
+    const scroll = new St.ScrollView({
+      style_class: 'muta-context-overlay-scroll',
+      x_expand: true,
+      hscrollbar_policy: St.PolicyType.NEVER,
+      vscrollbar_policy: St.PolicyType.AUTOMATIC,
+      overlay_scrollbars: true,
+      enable_mouse_scrolling: true,
+    });
+    const listBox = new St.BoxLayout({
+      vertical: true,
+      style_class: 'muta-context-overlay-list',
+      x_expand: true,
+    });
+
+    for (const w of this._chatContextWindows) {
+      const dotCls =
+        w.owner === 'OWNER_AI'
+          ? 'muta-chip-dot-ai'
+          : w.owner === 'OWNER_SHARED'
+            ? w.paused
+              ? 'muta-chip-dot-paused'
+              : 'muta-chip-dot-shared'
+            : 'muta-chip-dot-read';
+      const badgeText =
+        w.owner === 'OWNER_AI'
+          ? 'AI'
+          : w.owner === 'OWNER_SHARED'
+            ? w.paused
+              ? 'Paused'
+              : 'Shared'
+            : 'Read';
+      const badgeCls =
+        w.owner === 'OWNER_AI'
+          ? 'muta-context-overlay-badge muta-badge-ai'
+          : w.owner === 'OWNER_SHARED'
+            ? w.paused
+              ? 'muta-context-overlay-badge muta-badge-fullhost'
+              : 'muta-context-overlay-badge muta-badge-shared'
+            : 'muta-context-overlay-badge muta-badge-readable';
+
+      const row = new St.BoxLayout({ style_class: 'muta-context-overlay-row', x_expand: true });
+      row.add_child(
+        new St.Label({
+          text: '●',
+          style_class: dotCls,
+          y_align: Clutter.ActorAlign.START,
+        })
+      );
+      row.add_child(
+        new St.Label({
+          text: badgeText,
+          style_class: badgeCls,
+          y_align: Clutter.ActorAlign.START,
+        })
+      );
+      const titleLbl = new St.Label({
+        text: w.title,
+        style_class: 'muta-context-overlay-label',
+        x_expand: true,
+      });
+      titleLbl.clutter_text.line_wrap = true;
+      titleLbl.clutter_text.line_wrap_mode = 2; // Pango.WrapMode.WORD_CHAR
+      titleLbl.clutter_text.ellipsize = 0; // Pango.EllipsizeMode.NONE
+      row.add_child(titleLbl);
+      listBox.add_child(row);
+    }
+
+    scroll.set_child(listBox);
+    this._contextOverlayBox.add_child(scroll);
+    this._positionContextOverlay();
+
+    if (this._contextOverlayPosIdleId) {
+      GLib.source_remove(this._contextOverlayPosIdleId);
+    }
+    this._contextOverlayPosIdleId = GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
+      this._contextOverlayPosIdleId = 0;
+      if (this._contextOverlayOpen) {
+        this._positionContextOverlay();
+      }
+      return GLib.SOURCE_REMOVE;
+    });
   }
 
   private _buildQuickMenu(): void {
@@ -2079,6 +2477,7 @@ export class MutaSidebar {
           this._consoleScrollPending = true;
         }
         this._quickMenuOpen = false;
+        this._hideContextOverlay();
         this._closeModelPicker();
         this._renderQuickMenu();
         this._updateTabStyles();
@@ -2930,6 +3329,7 @@ export class MutaSidebar {
       this._historyOpen = !this._historyOpen;
       if (this._historyOpen) {
         this._pickerOpen = false;
+        this._hideContextOverlay();
         this._refreshChatThreads();
       }
       this.render();
@@ -3131,7 +3531,17 @@ export class MutaSidebar {
       metaRow.add_child(copyBtn);
       aiCard.add_child(metaRow);
 
-      aiCard.add_child(renderMarkdownWidget(msg.text));
+      aiCard.add_child(
+        renderMarkdownWidget(msg.text, {
+          fontSize: this._fontSize,
+          contentWidth: Math.max(200, this._width - 52),
+          labels: {
+            copy: this._t('chat.copy'),
+            copied: this._t('chat.copied'),
+            wrap: this._t('chat.wrap'),
+          },
+        })
+      );
       stream.add_child(aiCard);
     }
 
