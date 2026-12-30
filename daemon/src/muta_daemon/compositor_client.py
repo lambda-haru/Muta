@@ -167,6 +167,14 @@ class CompositorClient:
     def set_clipboard(self, mime: str, data: bytes) -> None:
         self._call("SetClipboard", GLib.Variant("(say)", (mime, list(data))))
 
+    def copy_text_from_window(self, window_id: int, select_all: bool = False) -> str:
+        (text,) = self._call(
+            "CopyTextFromWindow",
+            GLib.Variant("(tb)", (int(window_id), bool(select_all))),
+            timeout_ms=5000,
+        )
+        return str(text)
+
     def inject_pointer_move(self, window_id: int, rel_x: float, rel_y: float) -> None:
         self._call("InjectPointerMove", GLib.Variant("(tdd)", (int(window_id), float(rel_x), float(rel_y))))
 

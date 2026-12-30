@@ -23,6 +23,14 @@ import {
   hljsHtmlToPango,
   isHighlighterReady,
 } from '../dist/codeHighlight.js';
+import {
+  buildSidebarThemePalette,
+  DEFAULT_DARK_THEME,
+  DEFAULT_LIGHT_THEME,
+  getThemeSignature,
+  getThemeStyleClasses,
+  resolveSidebarTheme,
+} from '../dist/theme.js';
 
 let passed = 0;
 let failed = 0;
@@ -314,6 +322,63 @@ async function runTests() {
     hljsHtmlToPango('<span class="language-xml"><span class="hljs-tag">&lt;a&gt;</span></span>'),
     'nested non-hljs span balances cleanly'
   );
+
+  // 13. GTK4/Libadwaita theme resolution & Dark/Light themed Markdown/Code/Math markup
+  const lightResolved = resolveSidebarTheme(
+    { color_scheme: 0, gtk_theme: 'Yaru', accent_color: 4, high_contrast: false },
+    null,
+    { PREFER_DARK: 1, PREFER_LIGHT: 2 }
+  );
+  assertEqual(lightResolved.isDark, false, 'DEFAULT + Yaru resolves to light theme');
+  assertEqual(lightResolved.accentHex, '#e95420', 'Yaru orange accent enum resolves to #e95420');
+  assertEqual(getThemeStyleClasses(lightResolved), 'muta-theme-light', 'light theme class');
+
+  const darkFromGtk = resolveSidebarTheme(
+    { color_scheme: 0, gtk_theme: 'Yaru-dark', accent_color: 0, high_contrast: true },
+    null,
+    { PREFER_DARK: 1, PREFER_LIGHT: 2 }
+  );
+  assertEqual(darkFromGtk.isDark, true, 'DEFAULT + Yaru-dark resolves to dark theme');
+  assertEqual(getThemeStyleClasses(darkFromGtk), 'muta-theme-dark muta-theme-hc', 'dark + high-contrast class');
+
+  const preferDark = resolveSidebarTheme(
+    { color_scheme: 1, gtk_theme: 'Yaru', accent_color: 7, high_contrast: false },
+    { get_accent_color: () => [{ red: 0x35, green: 0x84, blue: 0xe4, alpha: 255 }, null] },
+    { PREFER_DARK: 1, PREFER_LIGHT: 2 }
+  );
+  assertEqual(preferDark.isDark, true, 'PREFER_DARK overrides light gtk-theme');
+  assertEqual(preferDark.accentHex, '#3584e4', 'ThemeContext get_accent_color overrides enum');
+  assert(
+    getThemeSignature(lightResolved) !== getThemeSignature(preferDark),
+    'distinct themes produce distinct signatures'
+  );
+
+  const customLight = buildSidebarThemePalette(false, '#e95420', false);
+  const darkInline = parseInlineMarkdown('See [docs](https://example.com) and `code` and $x^2$', DEFAULT_DARK_THEME);
+  const lightInline = parseInlineMarkdown('See [docs](https://example.com) and `code` and $x^2$', customLight);
+  assertValidPango(darkInline.pangoMarkup, 'dark themed inline markdown is valid Pango');
+  assertValidPango(lightInline.pangoMarkup, 'light themed inline markdown is valid Pango');
+  assert(
+    darkInline.pangoMarkup !== lightInline.pangoMarkup,
+    'dark and light themes render distinct Pango markup colors'
+  );
+  assert(
+    lightInline.pangoMarkup.includes(customLight.linkFgHex) &&
+      lightInline.pangoMarkup.includes(customLight.inlineCodeBgHex) &&
+      lightInline.pangoMarkup.includes(customLight.mathFgHex),
+    'light themed inline markdown applies light palette tokens'
+  );
+
+  const darkCode = highlightCodeToPangoSync('def f(x): return "ok"', 'py', true);
+  const lightCode = highlightCodeToPangoSync('def f(x): return "ok"', 'py', false);
+  assert(darkCode !== null && lightCode !== null, 'both dark and light code highlight succeed');
+  assert(darkCode !== lightCode, 'dark and light code highlight use distinct Adwaita palettes');
+  assertValidPango(darkCode, 'dark Adwaita code highlight is valid Pango');
+  assertValidPango(lightCode, 'light Adwaita code highlight is valid Pango');
+
+  const simpleLightMath = simpleTexToPango('a + b', DEFAULT_LIGHT_THEME);
+  assertValidPango(simpleLightMath, 'light simple math is valid Pango');
+  assert(simpleLightMath.includes(DEFAULT_LIGHT_THEME.mathFgHex), 'light simple math uses dark ink');
 
   print(`\nMuta Markdown/Math GJS tests: ${passed} passed, ${failed} failed`);
   if (failed > 0) {

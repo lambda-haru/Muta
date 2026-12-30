@@ -174,3 +174,88 @@ def test_structural_container_pruning_skips_ipc_and_redacts_passwords() -> None:
     assert data["node_count"] == 2
     assert data["tree"]["children"][0]["name"] == "Sort"
     assert data["tree"]["children"][0]["bounds"] == [10, 20, 80, 30]
+
+
+def test_read_text_from_accessible_full_text_and_password_redaction() -> None:
+    """read_text_from_accessible extracts >120-char text verbatim while redacting passwords."""
+
+    class _FakeText:
+        def __init__(self, content: str) -> None:
+            self._content = content
+
+        def get_character_count(self) -> int:
+            return len(self._content)
+
+        def get_text(self, start: int, end: int) -> str:
+            return self._content[start:end]
+
+    class _FakeAcc:
+        def __init__(
+            self,
+            role: str,
+            name: str,
+            text: str = "",
+            children: list[_FakeAcc] | None = None,
+        ) -> None:
+            self._role = role
+            self._name = name
+            self._text = text
+            self._children = children or []
+
+        def get_role(self) -> int:
+            return 0
+
+        def get_role_name(self) -> str:
+            return self._role
+
+        def get_name(self) -> str:
+            return self._name
+
+        def get_child_count(self) -> int:
+            return len(self._children)
+
+        def get_child_at_index(self, idx: int) -> _FakeAcc:
+            return self._children[idx]
+
+        def get_text_iface(self):
+            return _FakeText(self._text) if self._text else None
+
+    long_latex = "\\begin{frame}{数理工学}\n" + ("$x^2 + y^2 = r^2$ " * 25) + "\n\\end{frame}"
+    assert len(long_latex) > 400
+
+    doc = _FakeAcc("document text", "Editor", text=long_latex)
+    pw = _FakeAcc("password text", "API Token", text="super-secret-token-999")
+    placeholder_box = _FakeAcc("panel", "", text="\ufffc\ufffc", children=[doc, pw])
+    lbl = _FakeAcc("label", "Status: Ready")
+    frame = _FakeAcc("frame", "App", children=[placeholder_box, lbl])
+
+    svc = A11yService()
+    full = svc.read_text_from_accessible(frame, max_chars=4000)
+    assert full["fallback_to_copy_or_vision"] is False
+    assert full["truncated"] is False
+    assert long_latex in full["text"]
+    assert "Status: Ready" in full["text"]
+    assert "super-secret-token-999" not in full["text"]
+    assert "\ufffc" not in full["text"]
+
+    # Truncation cap works cleanly
+    capped = svc.read_text_from_accessible(frame, max_chars=80)
+    assert capped["truncated"] is True
+    assert capped["char_count"] <= 80
+
+    # Synthetic snapshot ref reading works
+    root = A11yNode(
+        ref="e1",
+        role="frame",
+        name="Doc",
+        bounds=[0, 0, 600, 400],
+        children=[
+            A11yNode(ref="e2", role="text", name="Body", bounds=[0, 0, 500, 300], text_preview=long_latex),
+            A11yNode(ref="e3", role="password text", name="PW", bounds=[0, 0, 100, 20], text_preview="hidden"),
+        ],
+    )
+    sid, _, _ = svc.build_snapshot_from_nodes(505, root)
+    by_ref = svc.read_window_text(505, snapshot_id=sid, ref_id="e2")
+    assert by_ref["text"] == long_latex
+    assert "hidden" not in by_ref["text"]
+

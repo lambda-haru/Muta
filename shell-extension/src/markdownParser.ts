@@ -4,6 +4,7 @@ import {
   simpleTexToPango,
   texToFallbackPango,
 } from './mathUnicode.js';
+import { DEFAULT_DARK_THEME, type SidebarThemePalette } from './theme.js';
 
 export type TableAlign = 'left' | 'center' | 'right';
 export type AlertKind = 'NOTE' | 'TIP' | 'IMPORTANT' | 'WARNING' | 'CAUTION';
@@ -133,7 +134,10 @@ function findInlineDoubleDollarClose(raw: string, openIdx: number): number {
  * ~~strike~~, [label](url), escapes) into Pango markup plus an ordered list of complex
  * inline math formulas marked by `\uFFFC` placeholders.
  */
-export function parseInlineMarkdown(rawInput: string): ParsedInline {
+export function parseInlineMarkdown(
+  rawInput: string,
+  theme: SidebarThemePalette = DEFAULT_DARK_THEME
+): ParsedInline {
   // Strip NUL and sanitize literal U+FFFC so untrusted input cannot forge placeholders
   const raw = rawInput.replace(/\u0000/g, '').replace(/\uFFFC/g, '\uFFFD');
   const complexMaths: InlineComplexMath[] = [];
@@ -172,7 +176,7 @@ export function parseInlineMarkdown(rawInput: string): ParsedInline {
           code = code.slice(1, -1);
         }
         protectedText += pushPlaceholder(
-          `<tt><span background="#1e293b" foreground="#7dd3fc">\u2009${escapePango(code)}\u2009</span></tt>`
+          `<tt><span background="${theme.inlineCodeBgHex}" foreground="${theme.inlineCodeFgHex}">\u2009${escapePango(code)}\u2009</span></tt>`
         );
         i = closeIdx + tickLen;
         continue;
@@ -190,10 +194,10 @@ export function parseInlineMarkdown(rawInput: string): ParsedInline {
         if (tex) {
           if (isComplexMath(tex)) {
             const id = complexMaths.length;
-            complexMaths.push({ id, tex, fallbackPango: texToFallbackPango(tex) });
+            complexMaths.push({ id, tex, fallbackPango: texToFallbackPango(tex, theme) });
             protectedText += pushPlaceholder('\uFFFC');
           } else {
-            protectedText += pushPlaceholder(simpleTexToPango(tex));
+            protectedText += pushPlaceholder(simpleTexToPango(tex, theme));
           }
           i = closeIdx + 2;
           continue;
@@ -215,7 +219,7 @@ export function parseInlineMarkdown(rawInput: string): ParsedInline {
         const tex = raw.slice(i + 2, closeIdx).trim();
         if (tex) {
           const id = complexMaths.length;
-          complexMaths.push({ id, tex, fallbackPango: texToFallbackPango(tex) });
+          complexMaths.push({ id, tex, fallbackPango: texToFallbackPango(tex, theme) });
           protectedText += pushPlaceholder('\uFFFC');
           i = closeIdx + 2;
           continue;
@@ -231,10 +235,10 @@ export function parseInlineMarkdown(rawInput: string): ParsedInline {
         if (tex) {
           if (isComplexMath(tex)) {
             const id = complexMaths.length;
-            complexMaths.push({ id, tex, fallbackPango: texToFallbackPango(tex) });
+            complexMaths.push({ id, tex, fallbackPango: texToFallbackPango(tex, theme) });
             protectedText += pushPlaceholder('\uFFFC');
           } else {
-            protectedText += pushPlaceholder(simpleTexToPango(tex));
+            protectedText += pushPlaceholder(simpleTexToPango(tex, theme));
           }
           i = closeIdx + 1;
           continue;
@@ -252,7 +256,7 @@ export function parseInlineMarkdown(rawInput: string): ParsedInline {
   // Phase 3: Inline links `[label](url)` (visual styling)
   text = text.replace(
     /\[([^\]]+)\]\(([^)\s]+)\)/g,
-    '<span foreground="#60a5fa" underline="single">$1</span>'
+    `<span foreground="${theme.linkFgHex}" underline="single">$1</span>`
   );
 
   // Phase 4: Bold + Italic (`***text***`)
@@ -279,8 +283,11 @@ export function parseInlineMarkdown(rawInput: string): ParsedInline {
  * Convert inline Markdown to a pure Pango markup string.
  * Complex inline math placeholders are replaced with their monospace fallback markup.
  */
-export function inlineMarkdownToPango(raw: string): string {
-  const parsed = parseInlineMarkdown(raw);
+export function inlineMarkdownToPango(
+  raw: string,
+  theme: SidebarThemePalette = DEFAULT_DARK_THEME
+): string {
+  const parsed = parseInlineMarkdown(raw, theme);
   if (parsed.complexMaths.length === 0) {
     return parsed.pangoMarkup;
   }

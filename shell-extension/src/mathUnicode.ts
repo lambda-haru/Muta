@@ -8,6 +8,8 @@
  * and routed to MathJax SVG + librsvg.
  */
 
+import { DEFAULT_DARK_THEME, type SidebarThemePalette } from './theme.js';
+
 export function escapePangoXml(text: string): string {
   return text
     .replace(/&/g, '&amp;')
@@ -510,12 +512,12 @@ function renderSimpleInner(src: string, inScript: boolean): string {
 }
 
 /** Convert simple inline TeX math to clean Pango markup (no MathJax required). */
-export function simpleTexToPango(tex: string): string {
+export function simpleTexToPango(tex: string, theme: SidebarThemePalette = DEFAULT_DARK_THEME): string {
   const rendered = renderSimpleInner(tex.trim(), false);
-  return `<span font_family="serif" foreground="#f1f5f9">${rendered}</span>`;
+  return `<span font_family="serif" foreground="${theme.mathFgHex}">${rendered}</span>`;
 }
 
 /** Monospace raw-TeX fallback markup (used on parse error or while MathJax lazy-loads). */
-export function texToFallbackPango(tex: string): string {
-  return `<tt><span background="#1e293b" foreground="#e2e8f0">\u2009${escapePangoXml(tex.trim())}\u2009</span></tt>`;
+export function texToFallbackPango(tex: string, theme: SidebarThemePalette = DEFAULT_DARK_THEME): string {
+  return `<tt><span background="${theme.mathFallbackBgHex}" foreground="${theme.fgHex}">\u2009${escapePangoXml(tex.trim())}\u2009</span></tt>`;
 }

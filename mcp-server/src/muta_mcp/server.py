@@ -19,6 +19,7 @@ from pydantic import AnyUrl
 
 from . import __version__
 from .dbus_bridge import MutaBridgeError, MutaDBusBridge
+from .text_edit import apply_window_text_edits, slice_and_number_text, verify_pasted_text
 
 
 class ResourceUpdateBroadcaster:
@@ -117,21 +118,31 @@ mcp = MCPServer(
     lifespan=_mcp_lifespan,
     instructions=(
         "Muta AI Desktop MCP server. "
-        "1. Always check `desktop_list_windows` first. If a sandboxed Nautilus or Terminal window shows "
-        "`sandbox_dir` and `console_mounted: true`, that directory is automatically mounted (with the same rw/ro "
-        "permissions) inside `console_exec` — prefer `console_exec` for bulk file sorting, renaming, moving, "
-        "or searching (milliseconds instead of slow GUI loops; Nautilus refreshes live!). "
-        "2. For multi-step GUI sequences (shortcuts + typing + clicks), use `desktop_batch_actions` to execute "
-        "all steps in one tool call instead of many roundtrips. "
-        "3. Prefer AT-SPI2 structured snapshots (`desktop_get_a11y_tree`) and `desktop_click_ref` (which also "
-        "accepts named AT-SPI2 actions via `action='<name>'`, such as 'view.current-directory-xdg-terminal') "
-        "before falling back to vision/coordinate actions. "
-        "4. When Boost mode is enabled by the user (check `desktop://boost`), full-desktop tools "
-        "`desktop_launch_app`, `desktop_capture_screen`, `desktop_window_manage`, and `desktop_global_shortcut` "
-        "become available. "
-        "All window coordinates are window-relative with (0, 0) at the target window's top-left corner. "
-        "Right-click context menus opened by `desktop_pointer_action(..., button=3)` are automatically "
-        "composited into `desktop_capture_window(window_id)` and clickable via `desktop_pointer_action(window_id, 'click', x, y)`."
+        "1. GUI-FIRST PRINCIPLE: Start with `desktop_list_windows` (and `desktop_get_status` when checking Boost Mode, "
+        "policy, or allowed dirs). When the user has shared GUI windows (especially editors like VS Code, document apps, "
+        "or browsers), perform observation and editing DIRECTLY on those GUI windows rather than modifying files behind "
+        "the scenes via `console_exec` — this keeps actions visible, preserves Ctrl+Z undo history, unsaved buffers, and "
+        "LSP state, and respects shared-window boundaries. "
+        "2. READING GUI TEXT WITHOUT OCR: Use `desktop_read_window_text(window_id, line_numbers=True, start_line=..., end_line=...)` "
+        "for non-destructive AT-SPI2 full-text reading (works on readable OWNER_USER windows too). For virtualized editors "
+        "like VS Code / Electron on OWNER_AI/OWNER_SHARED windows, use "
+        "`desktop_clipboard(action='copy_from_window', window_id=..., select_all=True, line_numbers=True, ...)` to read "
+        "the document verbatim without OCR. "
+        "3. EDITING GUI TEXT (3 PATTERNS): "
+        "(a) Exact logical edits (`old_text`/`new_text`, `start_line`/`end_line`, `insert_at_line`, or `full_text`): use "
+        "`desktop_edit_window_text` (100% GUI, strict match validation, single Ctrl+Z undo, automatic paste verification, "
+        "`save=False` by default so the user can review before saving). "
+        "(b) Current cursor / user selection: call `desktop_clipboard(action='copy_from_window', window_id=..., select_all=False)` "
+        "to read only the selection, then `desktop_type_text` to insert/replace in-place without Ctrl+A. "
+        "(c) Visual coordinate click + cursor keys (Home/End/Ctrl+End/arrows) + typing/paste: combine in one `desktop_batch_actions` call (up to 50 steps). "
+        "Prefer AT-SPI2 (`desktop_get_a11y_tree`, `desktop_click_ref`) before coordinate clicks; use `desktop_capture_window(overlay_som=True)` when needed. "
+        "4. WHEN TO USE `console_exec`: Use `console_exec` for builds/compiles, searches, explicit command requests, or "
+        "bulk file sorting/renaming/moving when a sandboxed Nautilus/Terminal window reports `sandbox_dir` with `console_mounted: true`. "
+        "Only if a task genuinely cannot be completed via the shared GUI and requires direct file access, referencing an unmounted "
+        "directory under `$HOME` (always quote paths with spaces) or a network command (when `console.network='ask'`) triggers user approval. "
+        "5. When Boost mode is enabled by the user (check `desktop_get_status` or `desktop://boost`), full-desktop tools "
+        "`desktop_launch_app`, `desktop_capture_screen`, `desktop_window_manage`, and `desktop_global_shortcut` become available. "
+        "All window coordinates are window-relative with (0, 0) at the target window's top-left corner."
     ),
 )
 
@@ -336,6 +347,32 @@ def resource_boost() -> str:
 # ---------------------------------------------------------------------------
 
 @mcp.tool()
+def desktop_get_status() -> str:
+    """Return current Muta desktop status: Boost Mode state, policy profile summary, allowed/mounted console directories, active sandboxes, and console PTY sessions."""
+    try:
+        boost = _bridge.get_boost_state()
+        pol = _bridge.get_policy()
+        dirs = _bridge.get_allowed_dirs()
+        sandboxes = _bridge.list_sandboxes()
+        sessions = _bridge.console_list_sessions()
+        return _ok({
+            "boost": boost,
+            "policy": {
+                "profile": pol.get("profile"),
+                "ai_read_scope": (pol.get("windows") or {}).get("ai_read_scope"),
+                "console_network": (pol.get("console") or {}).get("network"),
+                "console_default_command": (pol.get("console") or {}).get("default_command"),
+                "gui_default_input": (pol.get("gui") or {}).get("default_input"),
+            },
+            "allowed_dirs": dirs,
+            "active_sandboxes": sandboxes,
+            "console_sessions": sessions,
+        })
+    except MutaBridgeError as exc:
+        return _err(exc)
+
+
+@mcp.tool()
 def desktop_list_windows() -> str:
     """List all desktop windows currently visible to the AI (id, pid, title, app_id, owner, readable, paused, geometry, plus sandbox_dir/sandbox_mode/console_mounted when running in a Muta sandbox)."""
     try:
@@ -365,6 +402,57 @@ def desktop_get_a11y_tree(
             max_nodes=max_nodes,
             meta_hint=hint or None,
         )
+        return _ok(data)
+    except MutaBridgeError as exc:
+        return _err(exc)
+
+
+@mcp.tool()
+def desktop_read_window_text(
+    window_id: int,
+    snapshot_id: str | None = None,
+    ref: str | None = None,
+    max_chars: int = 32000,
+    line_numbers: bool = False,
+    start_line: int | None = None,
+    end_line: int | None = None,
+    title: str | None = None,
+    app_id: str | None = None,
+    pid: int | None = None,
+) -> str:
+    """Non-destructively read full accessible text from `window_id` (or a specific snapshot `ref`) via AT-SPI2 without OCR or 120-char truncation.
+
+    Password fields are strictly excluded. Works on OWNER_AI, OWNER_SHARED, and readable OWNER_USER windows.
+    Optionally pass `line_numbers=True` and/or 1-indexed `start_line` / `end_line` to inspect specific line ranges.
+    For virtualized editors like VS Code / Electron where AT-SPI2 returns little text, use
+    `desktop_clipboard(action="copy_from_window", window_id=..., select_all=True)` on an OWNER_AI/OWNER_SHARED window.
+    """
+    try:
+        _enforce_window_read(window_id, action_label="read_a11y_text", app_id=app_id)
+        hint = {k: v for k, v in (("title", title), ("app_id", app_id), ("pid", pid)) if v is not None}
+        data = _bridge.read_a11y_text(
+            window_id,
+            snapshot_id=snapshot_id,
+            ref_id=ref,
+            max_chars=max_chars,
+            meta_hint=hint or None,
+        )
+        if line_numbers or start_line is not None or end_line is not None:
+            sliced = slice_and_number_text(
+                str(data.get("text") or ""),
+                line_numbers=bool(line_numbers),
+                start_line=start_line,
+                end_line=end_line,
+            )
+            data = {
+                **data,
+                "text": sliced["text"],
+                "char_count": len(sliced["text"]),
+                "total_lines": sliced["total_lines"],
+                "start_line": sliced["start_line"],
+                "end_line": sliced["end_line"],
+                "line_numbers": sliced["line_numbers"],
+            }
         return _ok(data)
     except MutaBridgeError as exc:
         return _err(exc)
@@ -499,10 +587,28 @@ def desktop_pointer_action(
 
 
 @mcp.tool()
-def desktop_type_text(window_id: int, text: str, ref: str | None = None) -> str:
-    """Inject committed UTF-8 text into a window via seat1 zwp_text_input_v3."""
+def desktop_type_text(
+    window_id: int,
+    text: str,
+    ref: str | None = None,
+    snapshot_id: str | None = None,
+) -> str:
+    """Inject committed UTF-8 text into an OWNER_AI or OWNER_SHARED window.
+
+    Multi-line text (containing `\\n`) and long blocks (>=40 chars, such as code or LaTeX) are
+    pasted verbatim in a single atomic operation (saving & restoring the human clipboard) so
+    newlines, braces, and Japanese characters are preserved without editor auto-indent corruption.
+    If both `snapshot_id` and `ref` are provided, focuses/clicks that AT-SPI2 node first.
+    """
     try:
         _enforce_gui_input(window_id, action_label="type_text")
+        if snapshot_id and ref:
+            focused = _bridge.invoke_a11y_action(window_id, snapshot_id, ref, "click")
+            if not focused:
+                bx, by, bw, bh = _bridge.get_a11y_ref_bounds(window_id, snapshot_id, ref)
+                if bw > 0 and bh > 0:
+                    _bridge.inject_pointer_click(window_id, bx + bw / 2.0, by + bh / 2.0, button=1, count=1)
+            time.sleep(0.03)
         _bridge.commit_text(window_id, text)
         _bridge.log_gui_audit("type_text", window_id, "allow", {"length": len(text), "ref": ref})
         return _ok({"ok": True, "window_id": window_id, "length": len(text), "ref": ref})
@@ -581,7 +687,7 @@ def desktop_key_event(window_id: int, keys: list[int | str]) -> str:
 
 @mcp.tool()
 def desktop_batch_actions(window_id: int, actions: list[dict[str, Any]]) -> str:
-    """Execute up to 30 GUI actions sequentially on `window_id` in a single tool call to avoid LLM roundtrips.
+    """Execute up to 50 GUI actions sequentially on `window_id` in a single tool call to avoid LLM roundtrips.
 
     Each item in `actions` is a dict with `type`:
     - `click`: {type, x, y, button=1}
@@ -595,8 +701,8 @@ def desktop_batch_actions(window_id: int, actions: list[dict[str, Any]]) -> str:
     - `sleep_ms`: {type, ms: int (0..2000)}
     """
     try:
-        if not isinstance(actions, list) or len(actions) > 30:
-            raise MutaBridgeError("ERR_INVALID_ARGUMENT", "actions must be a list of at most 30 steps")
+        if not isinstance(actions, list) or len(actions) > 50:
+            raise MutaBridgeError("ERR_INVALID_ARGUMENT", "actions must be a list of at most 50 steps")
 
         _enforce_gui_input(window_id, action_label="batch_actions")
 
@@ -640,10 +746,13 @@ def desktop_batch_actions(window_id: int, actions: list[dict[str, Any]]) -> str:
                     dy=float(step.get("dy", step.get("scroll_dy", 0.0))),
                 )
                 results.append({"index": idx, "type": kind})
-            elif kind == "type":
+            elif kind in ("type", "type_text"):
                 txt = str(step.get("text", ""))
                 _bridge.commit_text(window_id, txt)
-                results.append({"index": idx, "type": kind, "length": len(txt)})
+                next_step = actions[idx + 1] if idx + 1 < len(actions) else None
+                if isinstance(next_step, dict) and str(next_step.get("type") or "").strip().lower() == "key":
+                    time.sleep(0.04)
+                results.append({"index": idx, "type": "type", "length": len(txt)})
             elif kind == "key":
                 keys = step.get("keys")
                 if not isinstance(keys, list) or not keys:
@@ -684,13 +793,26 @@ def desktop_batch_actions(window_id: int, actions: list[dict[str, Any]]) -> str:
 
 @mcp.tool()
 def desktop_clipboard(
-    action: Literal["get", "set"],
+    action: Literal["get", "set", "copy_from_window"],
     text: str | None = None,
     mime: str = "text/plain;charset=utf-8",
+    window_id: int | None = None,
+    select_all: bool = False,
+    line_numbers: bool = False,
+    start_line: int | None = None,
+    end_line: int | None = None,
 ) -> str:
-    """Read or write the AI-isolated seat1 clipboard."""
+    """Read/write the AI-isolated seat1 clipboard, or safely copy text from an OWNER_AI/OWNER_SHARED window.
+
+    - `action="get"` / `"set"`: reads or writes only the isolated seat1 clipboard buffer (never reads human seat0 clipboard).
+    - `action="copy_from_window"`: atomically injects optional Ctrl+A (`select_all=True`) + Ctrl+C
+      (Ctrl+Shift+C on terminals) into `window_id` using a random sentinel while saving and restoring the
+      human clipboard so human clipboard contents can never leak. Ideal for reading full files (`select_all=True`)
+      or the user's current selection (`select_all=False`) from VS Code / Electron. Optionally pass
+      `line_numbers=True` and/or 1-indexed `start_line` / `end_line`.
+    """
     try:
-        perm_action = "gui.clipboard_read" if action == "get" else "gui.clipboard_write"
+        perm_action = "gui.clipboard_write" if action == "set" else "gui.clipboard_read"
         decision, reason = _bridge.evaluate_permission(perm_action, {"mime": mime})
         if decision == "deny":
             _bridge.log_gui_audit(perm_action, 0, "deny", {"mime": mime, "reason": reason})
@@ -708,6 +830,38 @@ def desktop_clipboard(
                 _bridge.log_gui_audit(perm_action, 0, "deny", {"mime": mime, "reason": "User denied"})
                 raise MutaBridgeError("ERR_PERMISSION_DENIED", "User denied clipboard access")
 
+        if action == "copy_from_window":
+            if window_id is None:
+                raise MutaBridgeError("ERR_INVALID_ARGUMENT", "copy_from_window requires window_id")
+            wid = int(window_id)
+            _enforce_window_read(wid, action_label="copy_from_window")
+            _enforce_gui_input(wid, action_label="copy_from_window")
+            copied = _bridge.copy_text_from_window(wid, select_all=bool(select_all))
+            sliced = slice_and_number_text(
+                copied,
+                line_numbers=bool(line_numbers),
+                start_line=start_line,
+                end_line=end_line,
+            )
+            _bridge.log_gui_audit(
+                "clipboard.copy_from_window",
+                wid,
+                "allow",
+                {"select_all": bool(select_all), "chars": len(copied)},
+            )
+            res_obj: dict[str, Any] = {
+                "window_id": wid,
+                "select_all": bool(select_all),
+                "text": sliced["text"],
+                "char_count": len(sliced["text"]),
+                "total_lines": sliced["total_lines"],
+            }
+            if line_numbers or start_line is not None or end_line is not None:
+                res_obj["start_line"] = sliced["start_line"]
+                res_obj["end_line"] = sliced["end_line"]
+                res_obj["line_numbers"] = sliced["line_numbers"]
+            return _ok(res_obj)
+
         if action == "get":
             raw = _bridge.get_clipboard(mime)
             _bridge.log_gui_audit(perm_action, 0, "allow", {"mime": mime, "bytes": len(raw)})
@@ -720,6 +874,124 @@ def desktop_clipboard(
             _bridge.set_clipboard(mime, payload)
             _bridge.log_gui_audit(perm_action, 0, "allow", {"mime": mime, "bytes": len(payload)})
             return _ok({"ok": True, "mime": mime, "bytes": len(payload)})
+    except MutaBridgeError as exc:
+        return _err(exc)
+
+
+@mcp.tool()
+def desktop_edit_window_text(
+    window_id: int,
+    edits: list[dict[str, Any]] | None = None,
+    full_text: str | None = None,
+    allow_empty: bool = False,
+    verify: bool = True,
+    save: bool = False,
+) -> str:
+    """Atomically patch or replace the active document inside an OWNER_AI/OWNER_SHARED GUI editor without touching disk.
+
+    Copies the current document via SEC-05-safe GUI copy, strictly validates every edit before mutating anything,
+    applies via a single Ctrl+A + atomic paste (preserving one Ctrl+Z undo step, unsaved buffers, and LSP),
+    and re-copies to verify (`verify=True` by default). Leaves the file unsaved (`save=False`) by default so the
+    user can review changes on screen; set `save=True` only when saving with Ctrl+S is explicitly desired.
+
+    Provide EITHER `edits` (applied sequentially) OR `full_text`:
+    - `{old_text, new_text, replace_all?: bool}`: exact match replacement (errors if not found or ambiguous)
+    - `{start_line, end_line?, new_text}`: 1-indexed inclusive line range replacement
+    - `{insert_at_line, text}`: insert line(s) before 1-indexed line (`total_lines + 1` appends at end)
+    """
+    try:
+        for perm_action in ("gui.clipboard_read", "gui.clipboard_write"):
+            decision, reason = _bridge.evaluate_permission(perm_action, {"mime": "text/plain;charset=utf-8"})
+            if decision == "deny":
+                _bridge.log_gui_audit(perm_action, window_id, "deny", {"reason": reason})
+                raise MutaBridgeError("ERR_PERMISSION_DENIED", reason)
+            if decision == "ask":
+                if not _bridge.compositor_available():
+                    _bridge.log_gui_audit(perm_action, window_id, "ask", {"reason": reason})
+                    raise MutaBridgeError("ERR_APPROVAL_REQUIRED", reason)
+                appr = _bridge.request_approval(
+                    perm_action,
+                    f"Allow AI {perm_action} for desktop_edit_window_text?",
+                    {"window_id": window_id, "reason": reason},
+                )
+                if not appr.get("approved"):
+                    _bridge.log_gui_audit(perm_action, window_id, "deny", {"reason": "User denied"})
+                    raise MutaBridgeError("ERR_PERMISSION_DENIED", f"User denied {perm_action}")
+
+        wid = int(window_id)
+        _enforce_window_read(wid, action_label="edit_window_text")
+        _enforce_gui_input(wid, action_label="edit_window_text")
+        if save:
+            _enforce_gui_input(wid, action_label="edit_window_text.save", keys=["Control_L", "s"])
+
+        original = _bridge.copy_text_from_window(wid, select_all=True)
+        try:
+            patch = apply_window_text_edits(
+                original,
+                edits=edits,
+                full_text=full_text,
+                allow_empty=bool(allow_empty),
+            )
+        except ValueError as exc:
+            raise MutaBridgeError("ERR_INVALID_ARGUMENT", str(exc)) from exc
+
+        verify_res: dict[str, Any] = {"verified": True}
+        saved_flag = False
+        if patch["changed"]:
+            ctrl_kv = _resolve_keyval("Control_L")
+            a_kv = _resolve_keyval("a")
+            _bridge.inject_key_event(wid, ctrl_kv, True)
+            _bridge.inject_key_event(wid, a_kv, True)
+            _bridge.inject_key_event(wid, a_kv, False)
+            _bridge.inject_key_event(wid, ctrl_kv, False)
+            time.sleep(0.04)
+
+            new_doc = str(patch["new_text"])
+            if new_doc == "":
+                bs_kv = _resolve_keyval("BackSpace")
+                _bridge.inject_key_event(wid, bs_kv, True)
+                _bridge.inject_key_event(wid, bs_kv, False)
+            else:
+                _bridge.commit_text(wid, new_doc)
+            time.sleep(0.06)
+
+            if verify:
+                actual = _bridge.copy_text_from_window(wid, select_all=True)
+                verify_res = verify_pasted_text(new_doc, actual, original)
+
+        if save and (not verify or verify_res.get("verified", True)):
+            ctrl_kv = _resolve_keyval("Control_L")
+            s_kv = _resolve_keyval("s")
+            _bridge.inject_key_event(wid, ctrl_kv, True)
+            _bridge.inject_key_event(wid, s_kv, True)
+            _bridge.inject_key_event(wid, s_kv, False)
+            _bridge.inject_key_event(wid, ctrl_kv, False)
+            saved_flag = True
+
+        _bridge.log_gui_audit(
+            "edit_window_text",
+            wid,
+            "allow",
+            {
+                "applied_edits": patch["applied_edits"],
+                "changed": patch["changed"],
+                "verified": verify_res.get("verified", True),
+                "saved": saved_flag,
+            },
+        )
+        return _ok({
+            "ok": bool(verify_res.get("verified", True)) if verify else True,
+            "window_id": wid,
+            "changed": patch["changed"],
+            "applied_edits": patch["applied_edits"],
+            "lines_before": patch["lines_before"],
+            "lines_after": patch["lines_after"],
+            "added_lines": patch["added_lines"],
+            "removed_lines": patch["removed_lines"],
+            "diff_preview": patch["diff_preview"],
+            "saved": saved_flag,
+            **(verify_res if verify else {}),
+        })
     except MutaBridgeError as exc:
         return _err(exc)
 

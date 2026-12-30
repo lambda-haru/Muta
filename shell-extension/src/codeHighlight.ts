@@ -11,55 +11,95 @@ let _loadFailed = false;
 
 const _hlCache = new Map<string, string>();
 
-/** Cohesive dark-theme Pango styles for highlight.js token classes. */
-const TOKEN_STYLE_MAP: Record<string, string> = {
-  comment: 'foreground="#64748b" style="italic"',
-  quote: 'foreground="#64748b" style="italic"',
-  keyword: 'foreground="#c084fc"',
-  'selector-tag': 'foreground="#c084fc"',
-  'meta-keyword': 'foreground="#c084fc"',
-  string: 'foreground="#86efac"',
-  regexp: 'foreground="#6ee7b7"',
-  doctag: 'foreground="#a78bfa"',
-  number: 'foreground="#fbbf24"',
-  literal: 'foreground="#fbbf24"',
-  title: 'foreground="#60a5fa"',
-  section: 'foreground="#60a5fa" weight="bold"',
-  built_in: 'foreground="#38bdf8"',
-  type: 'foreground="#38bdf8"',
-  attr: 'foreground="#7dd3fc"',
-  attribute: 'foreground="#7dd3fc"',
-  property: 'foreground="#7dd3fc"',
-  variable: 'foreground="#e2e8f0"',
-  'template-variable': 'foreground="#7dd3fc"',
-  params: 'foreground="#cbd5e1"',
-  meta: 'foreground="#a78bfa"',
-  symbol: 'foreground="#f472b6"',
-  bullet: 'foreground="#f472b6"',
-  link: 'foreground="#60a5fa" underline="single"',
-  tag: 'foreground="#94a3b8"',
-  name: 'foreground="#38bdf8"',
-  selector: 'foreground="#38bdf8"',
-  'selector-class': 'foreground="#7dd3fc"',
-  'selector-id': 'foreground="#60a5fa"',
-  addition: 'foreground="#4ade80" background="#052e16"',
-  deletion: 'foreground="#f87171" background="#450a0a"',
+/** GNOME HIG / Adwaita Dark Pango styles for highlight.js token classes. */
+const DARK_TOKEN_STYLE_MAP: Record<string, string> = {
+  comment: 'foreground="#9a9996" style="italic"',
+  quote: 'foreground="#9a9996" style="italic"',
+  keyword: 'foreground="#dc8add"',
+  'selector-tag': 'foreground="#dc8add"',
+  'meta-keyword': 'foreground="#dc8add"',
+  string: 'foreground="#8ff0a4"',
+  regexp: 'foreground="#57e389"',
+  doctag: 'foreground="#c061cb"',
+  number: 'foreground="#ffa348"',
+  literal: 'foreground="#ffa348"',
+  title: 'foreground="#99c1f1"',
+  section: 'foreground="#99c1f1" weight="bold"',
+  built_in: 'foreground="#62a0ea"',
+  type: 'foreground="#62a0ea"',
+  attr: 'foreground="#99c1f1"',
+  attribute: 'foreground="#99c1f1"',
+  property: 'foreground="#99c1f1"',
+  variable: 'foreground="#f6f6f7"',
+  'template-variable': 'foreground="#99c1f1"',
+  params: 'foreground="#deddda"',
+  meta: 'foreground="#c061cb"',
+  symbol: 'foreground="#ff7b63"',
+  bullet: 'foreground="#ff7b63"',
+  link: 'foreground="#99c1f1" underline="single"',
+  tag: 'foreground="#9a9996"',
+  name: 'foreground="#62a0ea"',
+  selector: 'foreground="#62a0ea"',
+  'selector-class': 'foreground="#99c1f1"',
+  'selector-id': 'foreground="#62a0ea"',
+  addition: 'foreground="#8ff0a4" background="#183524"',
+  deletion: 'foreground="#ff7b63" background="#3d1a1d"',
   emphasis: 'style="italic"',
   strong: 'weight="bold"',
-  formula: 'foreground="#bae6fd"',
-  subst: 'foreground="#e2e8f0"',
+  formula: 'foreground="#99c1f1"',
+  subst: 'foreground="#f6f6f7"',
 };
 
-function resolveSpanAttrs(classAttr: string): string | null {
+/** GNOME HIG / Adwaita Light Pango styles for highlight.js token classes. */
+const LIGHT_TOKEN_STYLE_MAP: Record<string, string> = {
+  comment: 'foreground="#5e5c64" style="italic"',
+  quote: 'foreground="#5e5c64" style="italic"',
+  keyword: 'foreground="#813d9c"',
+  'selector-tag': 'foreground="#813d9c"',
+  'meta-keyword': 'foreground="#813d9c"',
+  string: 'foreground="#1f7a4c"',
+  regexp: 'foreground="#1b7f5a"',
+  doctag: 'foreground="#613583"',
+  number: 'foreground="#c64600"',
+  literal: 'foreground="#c64600"',
+  title: 'foreground="#1a5fb4"',
+  section: 'foreground="#1a5fb4" weight="bold"',
+  built_in: 'foreground="#1c71d8"',
+  type: 'foreground="#1c71d8"',
+  attr: 'foreground="#1a5fb4"',
+  attribute: 'foreground="#1a5fb4"',
+  property: 'foreground="#1a5fb4"',
+  variable: 'foreground="#222226"',
+  'template-variable': 'foreground="#1a5fb4"',
+  params: 'foreground="#3d3846"',
+  meta: 'foreground="#613583"',
+  symbol: 'foreground="#a51d2d"',
+  bullet: 'foreground="#a51d2d"',
+  link: 'foreground="#1c71d8" underline="single"',
+  tag: 'foreground="#5e5c64"',
+  name: 'foreground="#1c71d8"',
+  selector: 'foreground="#1c71d8"',
+  'selector-class': 'foreground="#1a5fb4"',
+  'selector-id': 'foreground="#1c71d8"',
+  addition: 'foreground="#1f7a4c" background="#d7f5e3"',
+  deletion: 'foreground="#a51d2d" background="#fadce0"',
+  emphasis: 'style="italic"',
+  strong: 'weight="bold"',
+  formula: 'foreground="#1a5fb4"',
+  subst: 'foreground="#222226"',
+};
+
+function resolveSpanAttrs(classAttr: string, isDark: boolean): string | null {
+  const tokenMap = isDark ? DARK_TOKEN_STYLE_MAP : LIGHT_TOKEN_STYLE_MAP;
   const classes = classAttr.split(/\s+/).filter(Boolean);
   for (const cls of classes) {
     if (!cls.startsWith('hljs-')) continue;
     const token = cls.slice(5);
-    if (TOKEN_STYLE_MAP[token]) return TOKEN_STYLE_MAP[token];
+    if (tokenMap[token]) return tokenMap[token];
   }
   // Check secondary sub-classes like `function_`, `class_`
-  if (classes.includes('function_')) return 'foreground="#60a5fa"';
-  if (classes.includes('class_')) return 'foreground="#38bdf8"';
+  if (classes.includes('function_')) return isDark ? 'foreground="#99c1f1"' : 'foreground="#1a5fb4"';
+  if (classes.includes('class_')) return isDark ? 'foreground="#62a0ea"' : 'foreground="#1c71d8"';
   return null;
 }
 
@@ -67,7 +107,7 @@ function resolveSpanAttrs(classAttr: string): string | null {
  * Convert highlight.js HTML output (`<span class="hljs-...">...</span>` + HTML entities)
  * into strictly balanced, XML-safe Pango markup.
  */
-export function hljsHtmlToPango(html: string): string {
+export function hljsHtmlToPango(html: string, isDark = true): string {
   // Normalize HTML entities not in XML's core 5 (or keep &amp;/&lt;/&gt; intact)
   const normalized = html
     .replace(/&#x27;/g, "'")
@@ -86,7 +126,7 @@ export function hljsHtmlToPango(html: string): string {
     }
     const isClose = match[1] === '/';
     if (!isClose) {
-      const attrs = resolveSpanAttrs(match[2] || '');
+      const attrs = resolveSpanAttrs(match[2] || '', isDark);
       if (attrs) {
         out += `<span ${attrs}>`;
         openStack.push(true);
@@ -153,7 +193,11 @@ export function ensureHighlighterLoaded(): Promise<boolean> {
  * Returns `null` if the language is unsupported/empty, code is too large,
  * or the highlighter bundle has not finished loading yet.
  */
-export function highlightCodeToPangoSync(code: string, lang: string): string | null {
+export function highlightCodeToPangoSync(
+  code: string,
+  lang: string,
+  isDark = true
+): string | null {
   const cleanLang = (lang || '').trim().toLowerCase();
   if (!cleanLang || cleanLang === 'text' || cleanLang === 'txt' || cleanLang === 'plaintext') {
     return null;
@@ -162,7 +206,7 @@ export function highlightCodeToPangoSync(code: string, lang: string): string | n
     return null;
   }
 
-  const key = `${cleanLang}:${code}`;
+  const key = `${isDark ? 'D' : 'L'}:${cleanLang}:${code}`;
   const cached = _hlCache.get(key);
   if (cached !== undefined) {
     _hlCache.delete(key);
@@ -177,7 +221,7 @@ export function highlightCodeToPangoSync(code: string, lang: string): string | n
   try {
     const html = _highlightToHtml(code, cleanLang);
     if (!html) return null;
-    const pango = hljsHtmlToPango(html);
+    const pango = hljsHtmlToPango(html, isDark);
     if (_hlCache.size >= MAX_HL_CACHE) {
       const oldest = _hlCache.keys().next().value;
       if (oldest !== undefined) _hlCache.delete(oldest);

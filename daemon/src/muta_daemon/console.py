@@ -726,7 +726,10 @@ _PATH_ERR_RE = re.compile(
     r"(?:No such file or directory|Permission denied|Read-only file system|cannot access|cannot create|Not a directory)",
     re.IGNORECASE,
 )
-_QUOTED_PATH_RE = re.compile(r"['\"`]((?:/|~/)[^'\"`\s]+)['\"`]|(?:^|[\s:])((?:/|~/)[^\s:'\"`;|&><()]+)")
+_QUOTED_PATH_RE = re.compile(
+    r"['\"`]((?:/|~/|\$HOME/|\$\{HOME\}/)[^'\"`\r\n]+)['\"`]"
+    r"|(?:^|[\s:])((?:/|~/|\$HOME/|\$\{HOME\}/)[^\s:'\"`;|&><()]+)"
+)
 
 
 def _command_likely_writes(command: str) -> bool:
@@ -754,22 +757,55 @@ def _is_system_prefix(path: Path) -> bool:
     return any(s == p or s.startswith(p + "/") for p in _SYSTEM_READONLY_PREFIXES)
 
 
+_HEREDOC_START_RE = re.compile(r"<<(-?)\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\2")
+
+
+def _strip_heredoc_bodies(command: str) -> str:
+    """Remove heredoc data bodies while keeping the shell header lines (and their redirect paths)."""
+    if "<<" not in command or "\n" not in command:
+        return command
+    out_lines: list[str] = []
+    pending_delims: list[tuple[str, bool]] = []
+    for line in command.splitlines():
+        if pending_delims:
+            delim, strip_tabs = pending_delims[0]
+            check = line.lstrip("\t") if strip_tabs else line
+            if check.rstrip("\r") == delim:
+                pending_delims.pop(0)
+            continue
+        out_lines.append(line)
+        for m in _HEREDOC_START_RE.finditer(line):
+            pending_delims.append((m.group(3), bool(m.group(1))))
+    return "\n".join(out_lines)
+
+
 def _host_target_dir_for_token(raw_token: str, cwd: str) -> Path | None:
     tok = raw_token.strip().strip("'\"`,;)")
     if not tok or tok.startswith("-") or "://" in tok:
         return None
+    if tok == "$HOME" or tok == "${HOME}":
+        tok = "~"
+    elif tok.startswith("$HOME/"):
+        tok = "~/" + tok[len("$HOME/"):]
+    elif tok.startswith("${HOME}/"):
+        tok = "~/" + tok[len("${HOME}/"):]
     if not (tok.startswith("/") or tok == "~" or tok.startswith("~/")):
         return None
     expanded = os.path.expanduser(tok)
     cand = Path(expanded).resolve(strict=False)
-    if _is_system_prefix(cand):
+    if cand == Path("/") or _is_system_prefix(cand):
         return None
     if cand.is_dir():
         return cand
     if cand.is_file():
-        return cand.parent
-    # New file being created inside an existing host directory
-    if cand.parent != cand and cand.parent.is_dir() and not _is_system_prefix(cand.parent):
+        return None if cand.parent == Path("/") else cand.parent
+    # New file being created inside an existing host directory (never fall back to '/')
+    if (
+        cand.parent != cand
+        and cand.parent != Path("/")
+        and cand.parent.is_dir()
+        and not _is_system_prefix(cand.parent)
+    ):
         return cand.parent
     return None
 
@@ -780,15 +816,16 @@ def detect_disallowed_paths_in_command(
     mounted_rules: list[DirectoryRule],
 ) -> list[tuple[Path, bool]]:
     """Detect host paths referenced in `command` that are outside currently mounted bwrap rules."""
-    likely_write = _command_likely_writes(command)
+    scan_cmd = _strip_heredoc_bodies(command)
+    likely_write = _command_likely_writes(scan_cmd)
     try:
-        tokens = shlex.split(command)
+        tokens = shlex.split(scan_cmd)
     except ValueError:
-        tokens = command.split()
+        tokens = scan_cmd.split()
 
     # Also capture redirect targets like `> /path/to/file` or `cat</path/to/file`
     extra_tokens: list[str] = []
-    for m in _QUOTED_PATH_RE.finditer(command):
+    for m in _QUOTED_PATH_RE.finditer(scan_cmd):
         g = m.group(1) or m.group(2)
         if g:
             extra_tokens.append(g)
@@ -941,7 +978,10 @@ class ConsoleManager:
 
     def add_temp_dir(self, path: str, mode: str = "ro") -> None:
         """Add a session-temporary allowed mount and rebuild live bwrap sessions preserving cwd."""
-        resolved = str(Path(os.path.expanduser(path)).resolve(strict=False))
+        resolved_path = Path(os.path.expanduser(path)).resolve(strict=False)
+        if resolved_path == Path("/"):
+            return
+        resolved = str(resolved_path)
         norm_mode = "rw" if mode == "rw" else "ro"
         with self._lock:
             if self._temp_extra_dirs.get(resolved) != "rw" or norm_mode == "rw":

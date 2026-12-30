@@ -92,3 +92,12 @@ export interface ChatMessage {
   meta: Record<string, string>;
   timestamp?: string;
 }
+
+export interface WindowContextEntry {
+  window_id: number;
+  owner: AiOwner;
+  readable: boolean;
+  app_id: string;
+  title: string;
+  login_session: string;
+}

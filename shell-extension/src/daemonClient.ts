@@ -1,7 +1,7 @@
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 
-import type { BoostSandboxMode, PolicyConfig, PolicyProfile } from './types.js';
+import type { BoostSandboxMode, PolicyConfig, PolicyProfile, WindowContextEntry } from './types.js';
 
 const DAEMON_BUS = 'org.muta.AiDesktop.Daemon';
 const DAEMON_PATH = '/org/muta/AiDesktop/Daemon';
@@ -251,6 +251,8 @@ export class DaemonClient {
       model: string;
       has_backend_session: boolean;
       message_count: number;
+      window_count?: number;
+      window_contexts?: WindowContextEntry[];
       preview: string;
     }>;
   }> {
@@ -265,6 +267,7 @@ export class DaemonClient {
     model: string;
     backend_session_id: string;
     messages: Array<{ role: string; text: string; timestamp?: string; meta?: Record<string, string> }>;
+    window_contexts?: WindowContextEntry[];
   }> {
     const [raw] = await this._callAsync('GetChatThread', new GLib.Variant('(s)', [threadId]));
     return JSON.parse(raw);
@@ -277,6 +280,7 @@ export class DaemonClient {
     model: string;
     backend_session_id: string;
     messages: Array<{ role: string; text: string; timestamp?: string; meta?: Record<string, string> }>;
+    window_contexts?: WindowContextEntry[];
   }> {
     const [raw] = await this._callAsync('CreateChatThread', null);
     return JSON.parse(raw);
@@ -289,6 +293,7 @@ export class DaemonClient {
     model: string;
     backend_session_id: string;
     messages: Array<{ role: string; text: string; timestamp?: string; meta?: Record<string, string> }>;
+    window_contexts?: WindowContextEntry[];
   }> {
     const [raw] = await this._callAsync('SelectChatThread', new GLib.Variant('(s)', [threadId]));
     return JSON.parse(raw);
@@ -296,6 +301,28 @@ export class DaemonClient {
 
   async deleteChatThread(threadId: string): Promise<boolean> {
     const [ok] = await this._callAsync('DeleteChatThread', new GLib.Variant('(s)', [threadId]));
+    return Boolean(ok);
+  }
+
+  async setChatWindows(threadId: string, windows: WindowContextEntry[]): Promise<boolean> {
+    const [ok] = await this._callAsync(
+      'SetChatWindows',
+      new GLib.Variant('(ss)', [threadId, JSON.stringify(windows)])
+    );
+    return Boolean(ok);
+  }
+
+  async getGlobalWindows(): Promise<WindowContextEntry[]> {
+    const [raw] = await this._callAsync('GetGlobalWindows', null);
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  }
+
+  async setGlobalWindows(windows: WindowContextEntry[]): Promise<boolean> {
+    const [ok] = await this._callAsync(
+      'SetGlobalWindows',
+      new GLib.Variant('(s)', [JSON.stringify(windows)])
+    );
     return Boolean(ok);
   }
 

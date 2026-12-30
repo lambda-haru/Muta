@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-30
+
+### Added
+- **Unified GTK4 / Libadwaita Sidebar Theme (`shell-extension/src/theme.ts`, `shell-extension/src/sidebar.ts`, `shell-extension/src/markdown.ts`, `shell-extension/src/markdownParser.ts`, `shell-extension/src/mathUnicode.ts`, `shell-extension/src/codeHighlight.ts`, `shell-extension/stylesheet.css`)**:
+  - Revamped the entire Muta sidebar theme (Header, Tabs, Windows, Console, Chat, History, Composer, Model Picker, Quick Menu, Context Overlay, Boost/Approval/Handover cards, scrollbars, and edge trigger) to match native GTK4 / Libadwaita styling while keeping all element placements unchanged.
+  - Added live desktop theme synchronization via `St.Settings` (`color-scheme`, `gtk-theme`, `accent-color`, `high-contrast`) and `St.ThemeContext`, automatically adapting between Libadwaita Light/Dark surfaces, `-st-accent-color` / `-st-accent-fg-color`, and High Contrast borders, and switched header/composer/picker controls to GTK symbolic icons.
+  - Added Light & Dark theme support across Chat Markdown (links, inline code, headings, tables, alerts), LaTeX math (Unicode and MathJax SVG foregrounds), and GtkSourceView-aligned Adwaita Dark / Light syntax highlighting palettes, with automated GJS theme tests (`shell-extension/tests/markdown_gjs_test.mjs`).
+- **GUI-First Window Text Reading, Atomic Editing & Status Tools (`daemon/src/muta_daemon/a11y.py`, `daemon/src/muta_daemon/text_edit.py`, `daemon/src/muta_daemon/dbus_service.py`, `daemon/src/muta_daemon/agent_driver.py`, `shell-extension/src/compositorDbus.ts`, `mcp-server/src/muta_mcp/`)**:
+  - Added `desktop_read_window_text` (D-Bus `ReadA11yText`) for non-destructive AT-SPI2 full-text reading with optional `line_numbers` / `start_line` / `end_line` slicing and strict password-field redaction.
+  - Added SEC-05-safe atomic `CopyTextFromWindow` (`desktop_clipboard(action="copy_from_window")`) and `desktop_edit_window_text` (`old_text`/`new_text`, `start_line`/`end_line`, `insert_at_line`, or `full_text`) with strict pre-mutation validation, single-step `Ctrl+Z` paste, optional verification, and `save=False` default, plus `snapshot_id` + `ref` focusing in `desktop_type_text`.
+  - Added `desktop_get_status` tool, selectable `format="jpeg"|"png"` for window/screen captures, expanded `desktop_batch_actions` schema, `ReadA11yText`/`CopyTextFromWindow` in the CLI agent `xdg-dbus-proxy` allowlist, GUI-first agent instructions, and regression/E2E tests (`daemon/tests/test_text_edit.py`, `mcp-server/tests/test_mcp_dbus_e2e.py`).
+- **Per-Session & Global Window Context Persistence (`daemon/src/muta_daemon/chat_store.py`, `daemon/src/muta_daemon/dbus_service.py`, `shell-extension/src/sidebar.ts`, `shell-extension/src/compositorDbus.ts`, `shell-extension/src/daemonClient.ts`, `shell-extension/src/i18n.ts`, `daemon/tests/test_chat_window_context.py`)**:
+  - Persisted AI/Shared/Readable window attachments per chat session (`SetChatWindows`) and across sessions via Global window pins (`GetGlobalWindows` / `SetGlobalWindows`, `🌐 Global` toggle in Windows tab, and `×` detach controls in Chat context chips/overlay), atomically restoring live session window state on thread switches (`applyWindowContextMap` / `replaceBoostSnapshot`).
+  - Promoted `Default Command Policy` (`console.default_command`) into the top-level Console/Network/Clipboard settings group in `muta-settings` (`daemon/src/muta_daemon/settings_app.py`, `daemon/src/muta_daemon/i18n.py`).
+
+### Fixed
+- **Window Ownership Borders on Secondary Displays & Stacking (`shell-extension/src/windowOverlay.ts`)**:
+  - Inhibited KMS direct scanout (`disable_unredirect` / `enable_unredirect`) while ownership borders are visible so maximized windows on secondary monitors never occlude borders, and tracked `window_manager` stacking, monitor change, and window actor visibility signals.
+- **Console Disallowed-Path Scanning (`daemon/src/muta_daemon/console.py`, `daemon/tests/test_console.py`)**:
+  - Stripped heredoc bodies before scanning shell commands for host paths, handled `$HOME`/`${HOME}` and quoted paths containing spaces or Japanese characters, and prevented falling back to `/` during mount approval.
+- **Direct API Tool Loop & Redaction (`daemon/src/muta_daemon/agent_driver.py`, `daemon/src/muta_daemon/dbus_service.py`)**:
+  - Improved Gemini SSE part merging, tool-loop limit wrap-up, clean history handling, screenshot pruning, and protected-window rectangle redaction (`_redact_protected_rects`).
+
 ## [0.4.1] - 2026-12-28
 
 ### Fixed

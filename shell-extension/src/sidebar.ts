@@ -11,6 +11,13 @@ import type { DaemonClient } from './daemonClient.js';
 import { classifyHighPrivilege, HandoverManager } from './handover.js';
 import { resolveUiLang, tr, type ResolvedLang } from './i18n.js';
 import { renderMarkdownWidget } from './markdown.js';
+import {
+  DEFAULT_DARK_THEME,
+  getThemeSignature,
+  getThemeStyleClasses,
+  resolveSidebarTheme,
+  type SidebarThemePalette,
+} from './theme.js';
 import type {
   AiOwner,
   ApprovalRequest,
@@ -20,6 +27,7 @@ import type {
   PolicyConfig,
   PolicyProfile,
   SandboxDirMode,
+  WindowContextEntry,
   WindowInfo,
 } from './types.js';
 
@@ -90,8 +98,10 @@ export class MutaSidebar {
   private _chatModelBtn: any = null;
   private _chatEffortBtn: any = null;
   private _chatSendBtn: any = null;
+  private _chatSendIcon: any = null;
   private _boostBannerBox: any = null;
   private _approvalBox: any = null;
+  private _tabBar: any = null;
   private _tabButtons = new Map<SidebarTab, any>();
 
   private _activeTab: SidebarTab = 'windows';
@@ -146,8 +156,16 @@ export class MutaSidebar {
     model: string;
     has_backend_session: boolean;
     message_count: number;
+    window_count?: number;
+    window_contexts?: WindowContextEntry[];
     preview: string;
   }> = [];
+  private _shellLoginSessionId = '';
+  private _globalWindows = new Map<number, WindowContextEntry>();
+  private _sessionWindows = new Map<number, WindowContextEntry>();
+  private _pendingGlobalIds = new Set<number>();
+  private _applyingWindowContext = false;
+  private _contextBootstrapped = false;
   private _historyOpen = false;
   private _selectingThreadId = '';
   private _historyRenderSig = '';
@@ -171,12 +189,40 @@ export class MutaSidebar {
   private _raiseIdleId = 0;
   private _autoHideTimeoutId = 0;
   private _indicatorActor: any = null;
+  private _theme: SidebarThemePalette = DEFAULT_DARK_THEME;
+  private _themeSig = '';
+  private _themeSignals: Array<{ obj: any; id: number }> = [];
 
   constructor(settings: any, compositor: CompositorDbusService, daemon: DaemonClient) {
     this._settings = settings;
     this._compositor = compositor;
     this._daemon = daemon;
+    this._shellLoginSessionId = this._computeLoginSessionId();
     this._handover = new HandoverManager(compositor, daemon, () => this.render());
+  }
+
+  private _computeLoginSessionId(): string {
+    try {
+      const dec = new TextDecoder();
+      const [ok1, bootBytes] = GLib.file_get_contents('/proc/sys/kernel/random/boot_id');
+      const bootId = ok1 ? dec.decode(bootBytes).trim() : '';
+      const [ok2, statBytes] = GLib.file_get_contents('/proc/self/stat');
+      let procKey = '';
+      if (ok2) {
+        const statStr = dec.decode(statBytes);
+        const rparen = statStr.lastIndexOf(')');
+        if (rparen > 0) {
+          const pid = statStr.slice(0, statStr.indexOf(' ')).trim();
+          const fields = statStr.slice(rparen + 2).trim().split(/\s+/);
+          const startTime = fields[19] || '';
+          procKey = `${pid}:${startTime}`;
+        }
+      }
+      const xdg = GLib.getenv('XDG_SESSION_ID') || '';
+      return `${bootId}:${xdg}:${procKey}`;
+    } catch {
+      return `shell-${Date.now()}`;
+    }
   }
 
   handleWindowMapped(metaWindow: any): void {
@@ -302,6 +348,7 @@ export class MutaSidebar {
       x_expand: true,
     });
     this._root.add_child(this._boostBannerBox);
+    this._buildChatTopBar();
     this._buildTabs();
 
     this._approvalBox = new St.BoxLayout({
@@ -310,7 +357,6 @@ export class MutaSidebar {
     });
     this._root.add_child(this._approvalBox);
 
-    this._buildChatTopBar();
     this._buildConsoleTopBar();
 
     this._bodyScroll = new St.ScrollView({
@@ -359,6 +405,8 @@ export class MutaSidebar {
     });
 
     this._attachChrome();
+    this._syncSystemTheme(false);
+    this._connectThemeSignals();
     this._applyFontScale();
     this._updateGeometry();
 
@@ -557,6 +605,7 @@ export class MutaSidebar {
   }
 
   disable(preserveSandboxes = false): void {
+    this._disconnectThemeSignals();
     this._cancelAutoHide();
     this._cancelEdgeResumeTimer();
     this._inWindowGrab = false;
@@ -628,6 +677,85 @@ export class MutaSidebar {
       this._root.destroy();
       this._root = null;
     }
+    this._chatSendIcon = null;
+    this._tabBar = null;
+  }
+
+  private _syncSystemTheme(rerenderIfChanged = false): void {
+    let stSettings: any = null;
+    let themeContext: any = null;
+    try {
+      stSettings = St.Settings.get();
+    } catch {
+      stSettings = null;
+    }
+    try {
+      themeContext = St.ThemeContext.get_for_stage(global.stage);
+    } catch {
+      themeContext = null;
+    }
+
+    const nextTheme = resolveSidebarTheme(stSettings, themeContext, St.SystemColorScheme);
+    const nextSig = getThemeSignature(nextTheme);
+    const changed = nextSig !== this._themeSig;
+    this._theme = nextTheme;
+    this._themeSig = nextSig;
+
+    const themeCls = getThemeStyleClasses(nextTheme);
+    const applyCls = (actor: any, baseCls: string) => {
+      if (!actor || actor.is_destroyed?.()) return;
+      const full = `${baseCls} ${themeCls}`;
+      if (actor.style_class !== full) {
+        actor.style_class = full;
+      }
+    };
+    applyCls(this._root, 'muta-sidebar');
+    applyCls(this._quickMenuBox, 'muta-quick-menu');
+    applyCls(this._contextOverlayBox, 'muta-context-overlay');
+    applyCls(this._edgeTrigger, 'muta-edge-trigger');
+
+    if (rerenderIfChanged && changed && this._activeTab === 'chat' && !this._historyOpen) {
+      this.render();
+    }
+  }
+
+  private _connectThemeSignals(): void {
+    this._disconnectThemeSignals();
+    const bind = (obj: any, sig: string) => {
+      if (!obj || typeof obj.connect !== 'function') return;
+      try {
+        const id = obj.connect(sig, () => this._syncSystemTheme(true));
+        this._themeSignals.push({ obj, id });
+      } catch {
+        // Ignore unsupported signal
+      }
+    };
+    try {
+      const stSettings = St.Settings.get();
+      bind(stSettings, 'notify::color-scheme');
+      bind(stSettings, 'notify::gtk-theme');
+      bind(stSettings, 'notify::accent-color');
+      bind(stSettings, 'notify::high-contrast');
+    } catch {
+      // Ignore if St.Settings unavailable
+    }
+    try {
+      const themeContext = St.ThemeContext.get_for_stage(global.stage);
+      bind(themeContext, 'changed');
+    } catch {
+      // Ignore
+    }
+  }
+
+  private _disconnectThemeSignals(): void {
+    for (const s of this._themeSignals) {
+      try {
+        s.obj.disconnect(s.id);
+      } catch {
+        // Ignore if already disposed
+      }
+    }
+    this._themeSignals = [];
   }
 
   toggleVisibility(): void {
@@ -1236,11 +1364,236 @@ export class MutaSidebar {
     }
   }
 
-  private _applyLoadedThread(thread: {
+  private _makeWindowEntry(w: WindowInfo): WindowContextEntry {
+    return {
+      window_id: w.id,
+      owner: w.owner,
+      readable: w.readable || w.owner !== 'OWNER_USER',
+      app_id: w.appId,
+      title: w.title,
+      login_session: this._shellLoginSessionId,
+    };
+  }
+
+  private _filterLiveEntries(raw: WindowContextEntry[] | undefined): WindowContextEntry[] {
+    if (!Array.isArray(raw) || raw.length === 0) return [];
+    const liveById = new Map<number, WindowInfo>();
+    for (const w of this._compositor.getManagedWindows()) {
+      if (!this._handover.isParkedOriginal(w.id) && !this._compositor.isProtectedApp(w.appId)) {
+        liveById.set(w.id, w);
+      }
+    }
+    const out: WindowContextEntry[] = [];
+    for (const e of raw) {
+      if (!e || e.login_session !== this._shellLoginSessionId) continue;
+      const live = liveById.get(Number(e.window_id));
+      if (!live) continue;
+      if (e.app_id && live.appId && e.app_id !== live.appId) continue;
+      if (e.owner === 'OWNER_USER' && !e.readable) continue;
+      out.push({
+        window_id: live.id,
+        owner: e.owner,
+        readable: Boolean(e.readable) || e.owner !== 'OWNER_USER',
+        app_id: live.appId,
+        title: live.title,
+        login_session: this._shellLoginSessionId,
+      });
+    }
+    return out;
+  }
+
+  private _buildEffectiveWindowMap(): Map<number, { owner: AiOwner; readable: boolean }> {
+    const target = new Map<number, { owner: AiOwner; readable: boolean }>();
+    for (const [wid, e] of this._sessionWindows.entries()) {
+      target.set(wid, { owner: e.owner, readable: e.readable || e.owner !== 'OWNER_USER' });
+    }
+    // Global windows ALWAYS take precedence with fixed permissions across all sessions
+    for (const [wid, e] of this._globalWindows.entries()) {
+      target.set(wid, { owner: e.owner, readable: e.readable || e.owner !== 'OWNER_USER' });
+    }
+    return target;
+  }
+
+  private _applyActiveWindowContextToCompositor(): void {
+    const target = this._buildEffectiveWindowMap();
+    if (this._compositor.isBoostActive()) {
+      this._compositor.replaceBoostSnapshot(target);
+      return;
+    }
+    this._applyingWindowContext = true;
+    try {
+      this._compositor.applyWindowContextMap(target);
+    } finally {
+      this._applyingWindowContext = false;
+    }
+  }
+
+  private _persistSessionWindows(threadId = this._activeThreadId): void {
+    if (!threadId) return;
+    const list = Array.from(this._sessionWindows.values());
+    const cached = this._chatThreads.find((t) => t.id === threadId);
+    if (cached) {
+      cached.window_contexts = list;
+      cached.window_count = list.length;
+    }
+    this._daemon.setChatWindows(threadId, list).catch(() => {});
+  }
+
+  private _persistGlobalWindows(): void {
+    const list = Array.from(this._globalWindows.values());
+    this._daemon.setGlobalWindows(list).catch(() => {});
+  }
+
+  private _syncLiveWindowsToActiveContext(): void {
+    if (this._applyingWindowContext || !this._contextBootstrapped || this._compositor.isBoostActive()) {
+      return;
+    }
+
+    const liveWins = this._compositor
+      .getManagedWindows()
+      .filter((w) => !this._handover.isParkedOriginal(w.id) && !this._compositor.isProtectedApp(w.appId));
+    const liveIds = new Set<number>(liveWins.map((w) => w.id));
+
+    let globalDirty = false;
+    let sessionDirty = false;
+
+    for (const wid of Array.from(this._globalWindows.keys())) {
+      if (!liveIds.has(wid)) {
+        this._globalWindows.delete(wid);
+        this._pendingGlobalIds.delete(wid);
+        globalDirty = true;
+      }
+    }
+    for (const wid of Array.from(this._sessionWindows.keys())) {
+      if (!liveIds.has(wid)) {
+        this._sessionWindows.delete(wid);
+        sessionDirty = true;
+      }
+    }
+
+    for (const w of liveWins) {
+      const isActive = w.owner !== 'OWNER_USER' || w.readable;
+      if (this._pendingGlobalIds.has(w.id) && isActive) {
+        this._pendingGlobalIds.delete(w.id);
+        this._globalWindows.set(w.id, this._makeWindowEntry(w));
+        globalDirty = true;
+        if (this._sessionWindows.delete(w.id)) {
+          sessionDirty = true;
+        }
+        continue;
+      }
+
+      const prevGlobal = this._globalWindows.get(w.id);
+      if (prevGlobal) {
+        if (!isActive) {
+          this._globalWindows.delete(w.id);
+          globalDirty = true;
+        } else if (
+          prevGlobal.owner !== w.owner ||
+          prevGlobal.readable !== (w.readable || w.owner !== 'OWNER_USER') ||
+          prevGlobal.title !== w.title
+        ) {
+          this._globalWindows.set(w.id, this._makeWindowEntry(w));
+          globalDirty = true;
+        }
+        if (this._sessionWindows.delete(w.id)) {
+          sessionDirty = true;
+        }
+        continue;
+      }
+
+      const prevSession = this._sessionWindows.get(w.id);
+      if (isActive) {
+        if (
+          !prevSession ||
+          prevSession.owner !== w.owner ||
+          prevSession.readable !== (w.readable || w.owner !== 'OWNER_USER') ||
+          prevSession.title !== w.title
+        ) {
+          this._sessionWindows.set(w.id, this._makeWindowEntry(w));
+          sessionDirty = true;
+        }
+      } else if (prevSession) {
+        this._sessionWindows.delete(w.id);
+        sessionDirty = true;
+      }
+    }
+
+    if (globalDirty) {
+      this._persistGlobalWindows();
+    }
+    if (sessionDirty) {
+      this._persistSessionWindows();
+    }
+  }
+
+  private _toggleWindowGlobal(w: WindowInfo): void {
+    if (this._compositor.isProtectedApp(w.appId)) return;
+
+    if (this._globalWindows.has(w.id)) {
+      // Turning Global OFF keeps the window in the current session only (stopped from following other sessions)
+      this._globalWindows.delete(w.id);
+      this._pendingGlobalIds.delete(w.id);
+      if (w.owner !== 'OWNER_USER' || w.readable) {
+        this._sessionWindows.set(w.id, this._makeWindowEntry(w));
+      }
+      this._persistGlobalWindows();
+      this._persistSessionWindows();
+      this.render();
+      this._renderChatContextChips();
+      return;
+    }
+
+    // Turning Global ON: if currently USER/unreadable, hand over as OWNER_SHARED + Global automatically
+    if (w.owner === 'OWNER_USER' && !w.readable) {
+      this._pendingGlobalIds.add(w.id);
+      this._requestWindowOwnerChange(w, 'OWNER_SHARED');
+      return;
+    }
+
+    this._sessionWindows.delete(w.id);
+    this._globalWindows.set(w.id, this._makeWindowEntry(w));
+    this._persistGlobalWindows();
+    this._persistSessionWindows();
+    this.render();
+    this._renderChatContextChips();
+  }
+
+  private _detachWindowFromSession(w: WindowInfo): void {
+    if (this._globalWindows.has(w.id) || this._compositor.isBoostActive()) return;
+    if (w.owner !== 'OWNER_USER') {
+      this._compositor.setWindowReadable(w.id, false);
+      this._requestWindowOwnerChange(w, 'OWNER_USER');
+    } else if (w.readable) {
+      this._compositor.setWindowReadable(w.id, false);
+    }
+  }
+
+  private _liveWindowCountForThread(t: {
     id: string;
-    title: string;
-    messages: Array<{ role: string; text: string; timestamp?: string; meta?: Record<string, string> }>;
-  }): void {
+    window_contexts?: WindowContextEntry[];
+  }): number {
+    if (t.id === this._activeThreadId) {
+      return this._sessionWindows.size + this._globalWindows.size;
+    }
+    const sessionIds = new Set<number>(
+      this._filterLiveEntries(t.window_contexts).map((e) => e.window_id)
+    );
+    for (const gid of this._globalWindows.keys()) {
+      sessionIds.add(gid);
+    }
+    return sessionIds.size;
+  }
+
+  private _applyLoadedThread(
+    thread: {
+      id: string;
+      title: string;
+      messages: Array<{ role: string; text: string; timestamp?: string; meta?: Record<string, string> }>;
+      window_contexts?: WindowContextEntry[];
+    },
+    applyWindows = true
+  ): void {
     this._activeThreadId = thread.id || '';
     this._activeThreadTitle = thread.title || '新しいチャット';
     this._chatLog = (thread.messages || []).map((m) => ({
@@ -1249,16 +1602,53 @@ export class MutaSidebar {
       timestamp: m.timestamp || '',
       meta: m.meta || {},
     }));
-    if (this._activeTab === 'chat') {
-      this.render();
+
+    if (applyWindows) {
+      const restored = this._filterLiveEntries(thread.window_contexts);
+      this._sessionWindows.clear();
+      for (const e of restored) {
+        if (!this._globalWindows.has(e.window_id)) {
+          this._sessionWindows.set(e.window_id, e);
+        }
+      }
+      this._applyActiveWindowContextToCompositor();
     }
+
+    this._updateChatTopBar();
+    this.render();
   }
 
-  private _loadActiveChatThread(): void {
-    this._daemon
-      .getChatThread('')
-      .then((t) => this._applyLoadedThread(t))
-      .catch(() => {});
+  private _loadActiveChatThread(initialBootstrap = false): void {
+    Promise.all([
+      this._daemon.getGlobalWindows().catch(() => [] as WindowContextEntry[]),
+      this._daemon.getChatThread(''),
+    ])
+      .then(([globals, t]) => {
+        if (initialBootstrap || !this._contextBootstrapped) {
+          this._globalWindows.clear();
+          for (const e of this._filterLiveEntries(globals)) {
+            this._globalWindows.set(e.window_id, e);
+          }
+          const restoredSession = this._filterLiveEntries(t.window_contexts);
+          const hasPersistedForThisLogin =
+            this._globalWindows.size > 0 || restoredSession.length > 0;
+
+          if (!this._contextBootstrapped && !hasPersistedForThisLogin && !this._compositor.isBoostActive()) {
+            // Preserve any windows already manually assigned before daemon finished starting
+            this._contextBootstrapped = true;
+            this._applyLoadedThread(t, false);
+            this._syncLiveWindowsToActiveContext();
+            return;
+          }
+          this._contextBootstrapped = true;
+          this._applyLoadedThread(t, true);
+          return;
+        }
+        this._applyLoadedThread(t, true);
+      })
+      .catch(() => {
+        this._contextBootstrapped = true;
+      });
   }
 
   private _computeChatThreadsSignature(
@@ -1267,11 +1657,13 @@ export class MutaSidebar {
   ): string {
     return JSON.stringify([
       activeId,
+      Array.from(this._globalWindows.keys()),
       threads.map((t) => [
         t.id,
         t.title,
         t.updated_at,
         t.message_count,
+        this._liveWindowCountForThread(t),
         t.preview,
         t.driver,
         t.has_backend_session,
@@ -1281,6 +1673,9 @@ export class MutaSidebar {
 
   private _selectChatThread(threadId: string): void {
     if (!threadId || this._selectingThreadId === threadId) return;
+    if (this._activeThreadId && this._contextBootstrapped && !this._compositor.isBoostActive()) {
+      this._persistSessionWindows(this._activeThreadId);
+    }
     this._selectingThreadId = threadId;
     this._historyCardPressing = false;
     this._historyRefreshGen++;
@@ -1291,7 +1686,7 @@ export class MutaSidebar {
         if (this._selectingThreadId !== threadId) return;
         this._selectingThreadId = '';
         this._historyOpen = false;
-        this._applyLoadedThread(loaded);
+        this._applyLoadedThread(loaded, true);
       })
       .catch((e) => {
         if (this._selectingThreadId === threadId) {
@@ -1313,12 +1708,7 @@ export class MutaSidebar {
         const changed = nextSig !== this._historyRenderSig;
         if (res.active_id) this._activeThreadId = res.active_id;
         this._chatThreads = nextThreads;
-        if (
-          changed &&
-          !this._historyCardPressing &&
-          this._activeTab === 'chat' &&
-          this._historyOpen
-        ) {
+        if (changed && !this._historyCardPressing && this._historyOpen) {
           this.render();
         }
       })
@@ -1326,6 +1716,9 @@ export class MutaSidebar {
   }
 
   private _startNewChatThread(): void {
+    if (this._activeThreadId && this._contextBootstrapped && !this._compositor.isBoostActive()) {
+      this._persistSessionWindows(this._activeThreadId);
+    }
     this._stopThinking();
     this._selectingThreadId = '';
     this._historyRefreshGen++;
@@ -1334,19 +1727,28 @@ export class MutaSidebar {
     this._daemon
       .createChatThread()
       .then((t) => {
-        this._applyLoadedThread(t);
+        this._applyLoadedThread(t, true);
         this._refreshChatThreads();
       })
       .catch(() => {
         this._chatLog = [];
         this._activeThreadTitle = '新しいチャット';
+        this._sessionWindows.clear();
+        this._applyActiveWindowContextToCompositor();
         this.render();
       });
   }
 
   /** Lightweight window-list change hook so Chat Markdown/Math widgets are not rebuilt on window events. */
   onWindowsChanged(): void {
+    this._syncLiveWindowsToActiveContext();
     this._updateTabStyles();
+    if (this._historyOpen) {
+      if (!this._historyCardPressing) {
+        this.render();
+      }
+      return;
+    }
     if (this._activeTab === 'windows') {
       this.render();
     } else if (this._activeTab === 'chat') {
@@ -1361,20 +1763,30 @@ export class MutaSidebar {
     this._lastBodyScrollVal = prevVadj ? prevVadj.value : 0;
     this._bodyBox.destroy_all_children();
     this._updateHeaderLabels();
+    this._updateChatTopBar();
     this._updateTabStyles();
     this._refreshLocalizedStaticControls();
 
     if (this._chatTopBar) {
-      this._chatTopBar.visible = this._activeTab === 'chat';
+      this._chatTopBar.visible = true;
+    }
+    if (this._tabBar) {
+      this._tabBar.visible = !this._historyOpen;
     }
     if (this._consoleTopBar) {
-      this._consoleTopBar.visible = this._activeTab === 'console';
+      this._consoleTopBar.visible = this._activeTab === 'console' && !this._historyOpen;
     }
     if (this._footerBox) {
       this._footerBox.visible = this._activeTab === 'chat' && !this._historyOpen;
     }
     if (this._consoleFooter) {
-      this._consoleFooter.visible = this._activeTab === 'console';
+      this._consoleFooter.visible = this._activeTab === 'console' && !this._historyOpen;
+    }
+
+    if (this._historyOpen) {
+      this._hideContextOverlay();
+      this._renderChatHistoryView();
+      return;
     }
 
     if (this._activeTab === 'windows') {
@@ -1486,7 +1898,11 @@ export class MutaSidebar {
       }
     }
     if (this._chatSendBtn && !this._chatSendBtn.is_destroyed?.()) {
-      this._chatSendBtn.label = this._isThinking ? '■' : '↑';
+      if (this._chatSendIcon && !this._chatSendIcon.is_destroyed?.()) {
+        this._chatSendIcon.icon_name = this._isThinking
+          ? 'media-playback-stop-symbolic'
+          : 'go-up-symbolic';
+      }
       this._chatSendBtn.style_class = this._isThinking
         ? 'muta-chat-send muta-chat-send-stop'
         : 'muta-chat-send';
@@ -1546,13 +1962,14 @@ export class MutaSidebar {
 
     const chipFontPx = Math.max(9, this._fontSize * 0.84);
     const availPx = Math.max(180, this._width - 24);
-    const chipChromePx = 30; // horizontal padding + border + dot + inner spacing
+    const baseChipChromePx = 30; // horizontal padding + border + dot + inner spacing
     const gapPx = 5;
     const moreBadgeReservePx = 38;
+    const isBoost = this._compositor.isBoostActive();
     const maxChipTextPx =
       visibleWins.length === 1
-        ? Math.max(90, availPx - chipChromePx - 4)
-        : Math.max(64, Math.min(115, Math.floor((availPx - moreBadgeReservePx) / 2) - chipChromePx));
+        ? Math.max(90, availPx - baseChipChromePx - 20)
+        : Math.max(58, Math.min(108, Math.floor((availPx - moreBadgeReservePx) / 2) - baseChipChromePx - 12));
 
     let usedPx = 0;
     let shownCount = 0;
@@ -1560,6 +1977,9 @@ export class MutaSidebar {
 
     for (let idx = 0; idx < visibleWins.length; idx++) {
       const w = visibleWins[idx];
+      const isGlobal = this._globalWindows.has(w.id);
+      const canDetach = !isGlobal && !isBoost;
+      const chipChromePx = baseChipChromePx + (isGlobal ? 15 : 0) + (canDetach ? 16 : 0);
       const remainingAfter = visibleWins.length - (idx + 1);
       const reserve = remainingAfter > 0 ? moreBadgeReservePx + gapPx : 0;
       const roomForThis = availPx - usedPx - reserve - (shownCount > 0 ? gapPx : 0);
@@ -1584,9 +2004,23 @@ export class MutaSidebar {
               : 'muta-chip-dot-shared'
             : 'muta-chip-dot-read';
 
-      const chip = new St.BoxLayout({ style_class: 'muta-context-chip' });
+      const chip = new St.BoxLayout({
+        style_class: isGlobal ? 'muta-context-chip muta-context-chip-global' : 'muta-context-chip',
+      });
       chip.add_child(new St.Label({ text: '●', style_class: dotCls }));
+      if (isGlobal) {
+        chip.add_child(new St.Label({ text: '🌐', style_class: 'muta-context-chip-global-icon' }));
+      }
       chip.add_child(new St.Label({ text: shortTitle, style_class: 'muta-context-chip-label' }));
+      if (canDetach) {
+        const rmBtn = new St.Button({
+          label: '×',
+          style_class: 'muta-context-chip-remove',
+          y_align: Clutter.ActorAlign.CENTER,
+        });
+        rmBtn.connect('clicked', () => this._detachWindowFromSession(w));
+        chip.add_child(rmBtn);
+      }
       this._chatContextBox.add_child(chip);
 
       usedPx += (shownCount > 0 ? gapPx : 0) + chipChromePx + this._estimateTextPx(shortTitle, chipFontPx);
@@ -1654,11 +2088,16 @@ export class MutaSidebar {
       new St.Label({ text: this._t('chat.picker_title'), style_class: 'muta-picker-title', x_expand: true })
     );
     const refreshBtn = new St.Button({
-      label: this._modelsLoading ? '…' : '↻',
+      child: this._modelsLoading
+        ? new St.Label({ text: '…', y_align: Clutter.ActorAlign.CENTER })
+        : new St.Icon({ icon_name: 'view-refresh-symbolic', style_class: 'muta-picker-icon' }),
       style_class: 'muta-picker-icon-btn',
     });
     refreshBtn.connect('clicked', () => this._loadAgentModels(true));
-    const closeBtn = new St.Button({ label: '×', style_class: 'muta-picker-icon-btn' });
+    const closeBtn = new St.Button({
+      child: new St.Icon({ icon_name: 'window-close-symbolic', style_class: 'muta-picker-icon' }),
+      style_class: 'muta-picker-icon-btn',
+    });
     closeBtn.connect('clicked', () => {
       this._pickerOpen = false;
       this._updateChatComposerControls();
@@ -1917,8 +2356,14 @@ export class MutaSidebar {
       return Clutter.EVENT_PROPAGATE;
     });
 
+    this._chatSendIcon = new St.Icon({
+      icon_name: 'go-up-symbolic',
+      style_class: 'muta-send-icon',
+      x_align: Clutter.ActorAlign.CENTER,
+      y_align: Clutter.ActorAlign.CENTER,
+    });
     this._chatSendBtn = new St.Button({
-      label: '↑',
+      child: this._chatSendIcon,
       style_class: 'muta-chat-send',
       y_align: Clutter.ActorAlign.END,
     });
@@ -2137,7 +2582,12 @@ export class MutaSidebar {
     });
 
     this._pinBtn = new St.Button({
-      label: '📌',
+      child: new St.Icon({
+        icon_name: 'view-pin-symbolic',
+        style_class: 'muta-hdr-icon',
+        x_align: Clutter.ActorAlign.CENTER,
+        y_align: Clutter.ActorAlign.CENTER,
+      }),
       style_class: 'muta-hdr-icon-btn',
       y_align: Clutter.ActorAlign.CENTER,
     });
@@ -2150,7 +2600,12 @@ export class MutaSidebar {
     });
 
     this._moreBtn = new St.Button({
-      label: '⋮',
+      child: new St.Icon({
+        icon_name: 'view-more-symbolic',
+        style_class: 'muta-hdr-icon',
+        x_align: Clutter.ActorAlign.CENTER,
+        y_align: Clutter.ActorAlign.CENTER,
+      }),
       style_class: 'muta-hdr-icon-btn',
       y_align: Clutter.ActorAlign.CENTER,
     });
@@ -2164,7 +2619,12 @@ export class MutaSidebar {
     });
 
     this._settingsBtn = new St.Button({
-      label: '⚙',
+      child: new St.Icon({
+        icon_name: 'preferences-system-symbolic',
+        style_class: 'muta-hdr-icon',
+        x_align: Clutter.ActorAlign.CENTER,
+        y_align: Clutter.ActorAlign.CENTER,
+      }),
       style_class: 'muta-hdr-icon-btn',
       y_align: Clutter.ActorAlign.CENTER,
     });
@@ -2373,6 +2833,8 @@ export class MutaSidebar {
               : 'muta-context-overlay-badge muta-badge-shared'
             : 'muta-context-overlay-badge muta-badge-readable';
 
+      const isGlobal = this._globalWindows.has(w.id);
+      const canDetach = !isGlobal && !this._compositor.isBoostActive();
       const row = new St.BoxLayout({ style_class: 'muta-context-overlay-row', x_expand: true });
       row.add_child(
         new St.Label({
@@ -2381,6 +2843,15 @@ export class MutaSidebar {
           y_align: Clutter.ActorAlign.START,
         })
       );
+      if (isGlobal) {
+        row.add_child(
+          new St.Label({
+            text: '🌐',
+            style_class: 'muta-context-overlay-badge muta-badge-global',
+            y_align: Clutter.ActorAlign.START,
+          })
+        );
+      }
       row.add_child(
         new St.Label({
           text: badgeText,
@@ -2397,6 +2868,15 @@ export class MutaSidebar {
       titleLbl.clutter_text.line_wrap_mode = 2; // Pango.WrapMode.WORD_CHAR
       titleLbl.clutter_text.ellipsize = 0; // Pango.EllipsizeMode.NONE
       row.add_child(titleLbl);
+      if (canDetach) {
+        const rmBtn = new St.Button({
+          label: '×',
+          style_class: 'muta-context-overlay-remove',
+          y_align: Clutter.ActorAlign.START,
+        });
+        rmBtn.connect('clicked', () => this._detachWindowFromSession(w));
+        row.add_child(rmBtn);
+      }
       listBox.add_child(row);
     }
 
@@ -2596,11 +3076,13 @@ export class MutaSidebar {
 
   private _buildTabs(): void {
     const row = new St.BoxLayout({ style_class: 'muta-tabbar', x_expand: true });
+    this._tabBar = row;
     const tabs: SidebarTab[] = ['windows', 'console', 'chat'];
     for (const id of tabs) {
       const btn = new St.Button({ style_class: 'muta-tab-btn', x_expand: true });
       btn.connect('clicked', () => {
         this._activeTab = id;
+        this._historyOpen = false;
         if (id === 'chat') {
           this._chatUnread = false;
         } else if (id === 'console') {
@@ -2623,7 +3105,7 @@ export class MutaSidebar {
   private _updateTabStyles(): void {
     const aiCount = this._compositor
       .getManagedWindows()
-      .filter((w) => !this._handover.isParkedOriginal(w.id) && w.owner !== 'OWNER_USER').length;
+      .filter((w) => !this._handover.isParkedOriginal(w.id) && (w.owner !== 'OWNER_USER' || w.readable)).length;
 
     const labels: Record<SidebarTab, string> = {
       windows: `▣ ${this._t('tab.windows')}${aiCount > 0 ? ` (${aiCount})` : ''}`,
@@ -3035,6 +3517,7 @@ export class MutaSidebar {
 
     const cancelBtn = new St.Button({ label: this._t('ho.btn.cancel'), style_class: 'muta-btn' });
     cancelBtn.connect('clicked', () => {
+      this._pendingGlobalIds.delete(prompt.window.id);
       this._pendingHandover = null;
       this._renderApprovals();
     });
@@ -3251,11 +3734,20 @@ export class MutaSidebar {
             ? 'muta-badge muta-badge-readable'
             : 'muta-badge muta-badge-user';
     const isMin = Boolean(w.metaWindow?.minimized);
+    const isGlobal = this._globalWindows.has(w.id);
     const badge = new St.Label({
       text: `${w.paused ? 'PAUSED' : w.owner.replace('OWNER_', '')}${isMin ? ' · MIN' : ''}`,
       style_class: badgeClass,
     });
     top.add_child(titleLabel);
+    if (isGlobal) {
+      top.add_child(
+        new St.Label({
+          text: this._t('win.badge.global'),
+          style_class: 'muta-badge muta-badge-global',
+        })
+      );
+    }
     top.add_child(badge);
     card.add_child(top);
 
@@ -3380,6 +3872,15 @@ export class MutaSidebar {
       controls.add_child(resumeBtn);
     }
 
+    if (!isProtected) {
+      const gBtn = new St.Button({
+        label: this._t('win.btn.global'),
+        style_class: isGlobal ? 'muta-btn muta-btn-global-active' : 'muta-btn',
+      });
+      gBtn.connect('clicked', () => this._toggleWindowGlobal(w));
+      controls.add_child(gBtn);
+    }
+
     card.add_child(controls);
     return card;
   }
@@ -3447,7 +3948,7 @@ export class MutaSidebar {
   private _buildChatTopBar(): void {
     this._chatTopBar = new St.BoxLayout({
       style_class: 'muta-chat-topbar',
-      visible: false,
+      visible: true,
       x_expand: true,
     });
 
@@ -3665,6 +4166,7 @@ export class MutaSidebar {
         renderMarkdownWidget(msg.text, {
           fontSize: this._fontSize,
           contentWidth: Math.max(200, this._width - 52),
+          theme: this._theme,
           labels: {
             copy: this._t('chat.copy'),
             copied: this._t('chat.copied'),
@@ -3739,7 +4241,7 @@ export class MutaSidebar {
       const head = new St.BoxLayout({ style_class: 'muta-history-head', x_expand: true });
       const titleRow = new St.BoxLayout({ style_class: 'muta-history-title-row', x_expand: true });
       if (isActive) {
-        titleRow.add_child(new St.Label({ text: '●', style_class: 'muta-chip-dot-ai' }));
+        titleRow.add_child(new St.Label({ text: '●', style_class: 'muta-history-active-dot' }));
       }
       const titleLbl = new St.Label({
         text: t.title || '新しいチャット',
@@ -3779,7 +4281,9 @@ export class MutaSidebar {
         card.add_child(prevLbl);
       }
 
-      const metaLine = `${t.updated_label} · ${this._t('chat.history_count', { n: t.message_count })} · ${t.driver}${t.has_backend_session ? ` · ${this._t('chat.history_ctx')}` : ''}`;
+      const winCount = this._liveWindowCountForThread(t);
+      const winPart = winCount > 0 ? ` · ${this._t('chat.history_wins', { n: winCount })}` : '';
+      const metaLine = `${t.updated_label} · ${this._t('chat.history_count', { n: t.message_count })}${winPart} · ${t.driver}${t.has_backend_session ? ` · ${this._t('chat.history_ctx')}` : ''}`;
       card.add_child(new St.Label({ text: metaLine, style_class: 'muta-history-meta' }));
 
       // Make the entire card clickable (excluding the × delete button) with drag tolerance
@@ -3861,7 +4365,7 @@ export class MutaSidebar {
       .then((st) => this.setBoostState(st.active, st.paused))
       .catch(() => {});
     this._loadAgentModels(false);
-    this._loadActiveChatThread();
+    this._loadActiveChatThread(true);
     this._refreshChatThreads();
   }
 }

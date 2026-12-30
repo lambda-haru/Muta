@@ -176,6 +176,37 @@ class MutaDBusBridge:
         data.setdefault("truncated", truncated)
         return data
 
+    def read_a11y_text(
+        self,
+        window_id: int,
+        *,
+        snapshot_id: str | None = None,
+        ref_id: str | None = None,
+        max_chars: int = 32000,
+        meta_hint: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        opts: dict[str, GLib.Variant] = {
+            "max_chars": GLib.Variant("u", max(1, min(int(max_chars), 200_000))),
+        }
+        if snapshot_id:
+            opts["snapshot_id"] = GLib.Variant("s", snapshot_id)
+        if ref_id:
+            opts["ref_id"] = GLib.Variant("s", ref_id)
+        if meta_hint:
+            for k in ("pid", "title", "app_id"):
+                if k in meta_hint and meta_hint[k] is not None:
+                    opts[k] = _to_variant(meta_hint[k])
+
+        (raw,) = self._call(
+            DAEMON_BUS,
+            DAEMON_PATH,
+            DAEMON_IFACE,
+            "ReadA11yText",
+            GLib.Variant("(ta{sv})", (window_id, opts)),
+            timeout_ms=15000,
+        )
+        return json.loads(raw)
+
     def invoke_a11y_action(
         self, window_id: int, snapshot_id: str, ref_id: str, action: str, value: str = ""
     ) -> bool:
@@ -605,6 +636,17 @@ class MutaDBusBridge:
             "CommitText",
             GLib.Variant("(ts)", (window_id, text)),
         )
+
+    def copy_text_from_window(self, window_id: int, select_all: bool = False) -> str:
+        (text,) = self._call(
+            COMPOSITOR_BUS,
+            COMPOSITOR_PATH,
+            COMPOSITOR_IFACE,
+            "CopyTextFromWindow",
+            GLib.Variant("(tb)", (int(window_id), bool(select_all))),
+            timeout_ms=5000,
+        )
+        return str(text)
 
     def get_clipboard(self, mime: str = "text/plain;charset=utf-8") -> bytes:
         (data,) = self._call(

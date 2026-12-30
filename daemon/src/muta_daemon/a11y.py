@@ -408,6 +408,233 @@ class A11yService:
             raise MutaError(ERR_NOT_FOUND, f"Ref '{ref_id}' not found in snapshot '{snapshot_id}'")
         return list(node.bounds)
 
+    def read_window_text(
+        self,
+        window_id: int,
+        *,
+        pid: int | None = None,
+        title: str | None = None,
+        app_id: str | None = None,
+        geometry: list[int] | None = None,
+        excluded_windows: list[dict[str, Any]] | None = None,
+        snapshot_id: str | None = None,
+        ref_id: str | None = None,
+        max_chars: int = 32000,
+        max_depth: int = 24,
+        max_nodes: int = 3000,
+    ) -> dict[str, Any]:
+        """Non-destructively read full accessible text from a window or specific ref node.
+
+        Unlike `get_snapshot()` (which truncates previews to 120 chars per node), this reads
+        full `Atspi.Text` contents up to `max_chars` while strictly redacting password fields.
+        """
+        clamped_chars = max(1, min(int(max_chars or 32000), 200_000))
+
+        if snapshot_id and ref_id:
+            rec = self._validate_snapshot(window_id, snapshot_id)
+            node = rec.nodes_by_ref.get(ref_id)
+            if node is None:
+                raise MutaError(ERR_NOT_FOUND, f"Ref '{ref_id}' not found in snapshot '{snapshot_id}'")
+            if node.role.lower() in PASSWORD_ROLE_NAMES:
+                raise MutaError(ERR_PERMISSION_DENIED, "Password field reading blocked")
+            acc = rec.accessible_by_ref.get(ref_id)
+            if acc is not None:
+                res = self.read_text_from_accessible(
+                    acc, max_chars=clamped_chars, max_depth=max_depth, max_nodes=max_nodes
+                )
+                res["window_id"] = window_id
+                res["ref"] = ref_id
+                return res
+            # Synthetic / cached node fallback (no live AT-SPI2 object)
+            parts: list[str] = []
+            self._collect_synthetic_node_text(node, parts, clamped_chars)
+            joined = "\n".join(parts)
+            truncated = len(joined) > clamped_chars
+            if truncated:
+                joined = joined[:clamped_chars]
+            return {
+                "window_id": window_id,
+                "ref": ref_id,
+                "text": joined,
+                "char_count": len(joined),
+                "node_count": len(parts),
+                "truncated": truncated,
+                "fallback_to_copy_or_vision": len(joined.strip()) == 0,
+            }
+
+        win_acc = self._find_window_accessible(
+            pid=pid,
+            title=title,
+            app_id=app_id,
+            geometry=geometry,
+            excluded_windows=excluded_windows,
+        )
+        if win_acc is None:
+            return {
+                "window_id": window_id,
+                "text": "",
+                "char_count": 0,
+                "node_count": 0,
+                "truncated": False,
+                "fallback_to_copy_or_vision": True,
+                "reason": "No matching AT-SPI2 accessible frame",
+            }
+
+        res = self.read_text_from_accessible(
+            win_acc, max_chars=clamped_chars, max_depth=max_depth, max_nodes=max_nodes
+        )
+        res["window_id"] = window_id
+        return res
+
+    def _collect_synthetic_node_text(self, node: A11yNode, out: list[str], budget: int) -> None:
+        if node.role.lower() in PASSWORD_ROLE_NAMES:
+            return
+        if sum(len(x) for x in out) >= budget:
+            return
+        txt = (node.text_preview or "").strip("\r")
+        if txt.strip():
+            out.append(txt)
+        elif not node.children and node.name:
+            out.append(node.name)
+        for ch in node.children:
+            self._collect_synthetic_node_text(ch, out, budget)
+
+    def read_text_from_accessible(
+        self,
+        root_acc: Any,
+        *,
+        max_chars: int = 32000,
+        max_depth: int = 24,
+        max_nodes: int = 3000,
+    ) -> dict[str, Any]:
+        """Extract readable text from an AT-SPI2 subtree without 120-char preview truncation."""
+        clamped_chars = max(1, min(int(max_chars or 32000), 200_000))
+        chunks: list[str] = []
+        total_chars = [0]
+        visited = [0]
+        truncated = [False]
+        seen_last = [""]
+
+        text_leaf_roles = {
+            "label",
+            "heading",
+            "paragraph",
+            "static",
+            "text",
+            "entry",
+            "terminal",
+            "document web",
+            "document text",
+            "document frame",
+            "list item",
+            "table cell",
+            "tree item",
+            "link",
+            "section",
+            "article",
+        }
+
+        def _append_chunk(raw: str) -> None:
+            # Strip U+FFFC embedded-object placeholders inserted by browser/Electron AT-SPI2
+            cleaned = raw.replace("\ufffc", "").strip("\r")
+            if not cleaned.strip():
+                return
+            if cleaned == seen_last[0]:
+                return
+            remaining = clamped_chars - total_chars[0]
+            if remaining <= 0:
+                truncated[0] = True
+                return
+            if len(cleaned) > remaining:
+                chunks.append(cleaned[:remaining])
+                total_chars[0] += remaining
+                truncated[0] = True
+                seen_last[0] = cleaned[:remaining]
+                return
+            chunks.append(cleaned)
+            total_chars[0] += len(cleaned) + 1
+            seen_last[0] = cleaned
+
+        def _walk(acc: Any, depth: int) -> None:
+            if acc is None:
+                return
+            if depth > max_depth or visited[0] >= max_nodes or total_chars[0] >= clamped_chars:
+                truncated[0] = True
+                return
+            visited[0] += 1
+
+            try:
+                role_enum = acc.get_role()
+                role_name = (acc.get_role_name() or "").lower()
+            except Exception:
+                return
+
+            # Hard security invariant: never read password fields or their descendants
+            if (ATSPI_AVAILABLE and role_enum == Atspi.Role.PASSWORD_TEXT) or role_name in PASSWORD_ROLE_NAMES:
+                return
+
+            try:
+                n_children = acc.get_child_count()
+            except Exception:
+                n_children = 0
+
+            extracted_here = False
+            try:
+                t_iface = acc.get_text_iface()
+                if t_iface is not None:
+                    char_count = int(t_iface.get_character_count() or 0)
+                    if char_count > 0:
+                        remaining = clamped_chars - total_chars[0]
+                        if remaining <= 0:
+                            truncated[0] = True
+                            return
+                        read_n = min(char_count, remaining + 64)
+                        raw_txt = t_iface.get_text(0, read_n) or ""
+                        # Skip pure embedded-object containers that just hold U+FFFC for children
+                        non_placeholder = raw_txt.replace("\ufffc", "").strip()
+                        if non_placeholder:
+                            _append_chunk(raw_txt)
+                            extracted_here = True
+                            if char_count > read_n:
+                                truncated[0] = True
+                            # Leaf text widget (e.g. terminal/editor/entry) already exposed full text
+                            if n_children == 0 or role_name in ("terminal", "entry", "text"):
+                                return
+            except Exception:
+                pass
+
+            if not extracted_here and n_children == 0 and role_name in text_leaf_roles:
+                try:
+                    nm = (acc.get_name() or "").strip()
+                    if nm:
+                        _append_chunk(nm)
+                except Exception:
+                    pass
+
+            for idx in range(n_children):
+                if visited[0] >= max_nodes or total_chars[0] >= clamped_chars:
+                    truncated[0] = True
+                    break
+                try:
+                    child_acc = acc.get_child_at_index(idx)
+                except Exception:
+                    continue
+                _walk(child_acc, depth + 1)
+
+        _walk(root_acc, 0)
+        full_text = "\n".join(chunks)
+        if len(full_text) > clamped_chars:
+            full_text = full_text[:clamped_chars]
+            truncated[0] = True
+
+        return {
+            "text": full_text,
+            "char_count": len(full_text),
+            "node_count": visited[0],
+            "truncated": truncated[0],
+            "fallback_to_copy_or_vision": len(full_text.strip()) == 0,
+        }
+
     def invoke_action(
         self,
         window_id: int,

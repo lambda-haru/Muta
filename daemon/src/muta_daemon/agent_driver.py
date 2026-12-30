@@ -65,6 +65,7 @@ AGENT_DBUS_PROXY_DAEMON_METHODS: tuple[str, ...] = (
     "EvaluatePermission",
     "LogGuiAudit",
     "GetA11ySnapshot",
+    "ReadA11yText",
     "InvokeA11yAction",
     "GetA11yRefBounds",
     "ListA11yWindows",
@@ -93,6 +94,7 @@ AGENT_DBUS_PROXY_COMPOSITOR_METHODS: tuple[str, ...] = (
     "InjectPointerScrollAt",
     "InjectKeyEvent",
     "CommitText",
+    "CopyTextFromWindow",
     "GetClipboard",
     "SetClipboard",
     "CaptureScreen",
@@ -304,14 +306,30 @@ def _build_desktop_prompt(
 ) -> str:
     system_hint = (
         "You are controlling the Muta AI Desktop via the `muta-desktop` MCP server. "
-        "Start with `desktop_list_windows` to inspect AI-visible windows (id, title, owner, geometry, sandbox_dir). "
-        "FAST PATH: If a sandboxed Nautilus/Terminal window reports `sandbox_dir` with `console_mounted: true`, "
-        "that exact folder is already mounted in `console_exec` — use `console_exec` for bulk file sorting, renaming, "
-        "moving, or searching (milliseconds; Nautilus updates live) instead of slow GUI loops. "
-        "For multi-step GUI sequences (shortcuts, typing, clicks), prefer `desktop_batch_actions` in a single call. "
-        "For GUI observation use `desktop_get_a11y_tree(window_id)` and/or `desktop_capture_window(window_id, overlay_som=True)`. "
-        "For GUI input on OWNER_AI or OWNER_SHARED windows use `desktop_click_ref`, `desktop_pointer_action`, "
-        "`desktop_type_text`, `desktop_key_event`, and `desktop_batch_actions`."
+        "GUI-FIRST PRINCIPLE: Start with `desktop_list_windows` (and `desktop_get_status` when checking Boost Mode, "
+        "policy, or allowed dirs). When the user has shared GUI windows (especially editors like VS Code, document apps, "
+        "or browsers), observe and edit DIRECTLY on those GUI windows instead of editing files behind the scenes via "
+        "`console_exec` — this keeps your work visible, preserves Ctrl+Z undo history, unsaved buffers, and LSP state, "
+        "and respects shared-window boundaries. "
+        "READING GUI TEXT WITHOUT OCR: Use `desktop_read_window_text(window_id, line_numbers=True, start_line=..., end_line=...)` "
+        "for non-destructive AT-SPI2 full-text reading (works on readable OWNER_USER windows too), or "
+        "`desktop_clipboard(action='copy_from_window', window_id=..., select_all=True, line_numbers=True, ...)` to read "
+        "virtualized editors like VS Code / Electron verbatim (safely isolates human clipboard). "
+        "EDITING GUI TEXT (3 PATTERNS): "
+        "(1) Logical location (`old_text`/`new_text`, `start_line`/`end_line`, `insert_at_line`, or `full_text`): use "
+        "`desktop_edit_window_text` (100% GUI, strict match validation, single Ctrl+Z undo, automatic paste verification, "
+        "`save=False` by default so the user can review). "
+        "(2) Current cursor or user selection: call `desktop_clipboard(action='copy_from_window', window_id=..., select_all=False)` "
+        "to inspect the selection, then `desktop_type_text` to insert/replace in-place without Ctrl+A. "
+        "(3) Visual coordinate click + cursor key movement (Home/End/Ctrl+End/arrows) + typing/paste: combine in one "
+        "`desktop_batch_actions` call. "
+        "For visual/interactive inspection use `desktop_get_a11y_tree(window_id)`, `desktop_click_ref`, and/or "
+        "`desktop_capture_window(window_id, overlay_som=True)`. "
+        "WHEN TO USE `console_exec`: Use `console_exec` for builds/compiles, searches, explicit command requests, or "
+        "bulk file sorting/renaming/moving when a sandboxed Nautilus/Terminal window reports `sandbox_dir` with "
+        "`console_mounted: true`. Only if a task genuinely cannot be completed via the shared GUI and requires direct "
+        "file access, referencing an unmounted host directory under `$HOME` (quote paths with spaces) or a network "
+        "command in `console_exec` prompts the user for approval."
     )
     ctx_line = (
         f"Currently visible/AI-managed window IDs: {attached_window_ids}"
@@ -686,6 +704,15 @@ def build_cli_agent_bwrap_argv(
 
 MUTA_API_TOOL_SPECS: tuple[dict[str, Any], ...] = (
     {
+        "name": "desktop_get_status",
+        "description": (
+            "Return current Muta desktop status: Boost Mode state (active/paused/sandbox_mode), "
+            "policy profile summary (read_scope, console network), allowed/mounted console directories, "
+            "active sandboxes, and console PTY sessions."
+        ),
+        "parameters": {"type": "object", "properties": {}},
+    },
+    {
         "name": "desktop_list_windows",
         "description": "List all desktop windows visible to AI (id, title, app_id, owner, geometry, sandbox_dir).",
         "parameters": {"type": "object", "properties": {}},
@@ -705,20 +732,47 @@ MUTA_API_TOOL_SPECS: tuple[dict[str, Any], ...] = (
         },
     },
     {
+        "name": "desktop_read_window_text",
+        "description": (
+            "Non-destructively read full accessible text from window_id (or a specific snapshot ref) via AT-SPI2 "
+            "without OCR or 120-char truncation (password fields excluded; works on readable OWNER_USER windows too). "
+            "Optionally pass line_numbers=true and/or 1-indexed start_line/end_line. "
+            "For virtualized editors like VS Code where AT-SPI2 returns little text, use "
+            "desktop_clipboard(mode='copy_from_window', window_id=..., select_all=True, line_numbers=True)."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "window_id": {"type": "integer"},
+                "snapshot_id": {"type": "string"},
+                "ref": {"type": "string"},
+                "max_chars": {"type": "integer"},
+                "line_numbers": {"type": "boolean"},
+                "start_line": {"type": "integer"},
+                "end_line": {"type": "integer"},
+            },
+            "required": ["window_id"],
+        },
+    },
+    {
         "name": "desktop_capture_window",
-        "description": "Capture a screenshot of window_id (optionally with Set-of-Mark ref badges).",
+        "description": (
+            "Capture a screenshot of window_id (optionally with Set-of-Mark ref badges). "
+            "format is 'jpeg' (fast default) or 'png' (lossless, sharper for small text/math)."
+        ),
         "parameters": {
             "type": "object",
             "properties": {
                 "window_id": {"type": "integer"},
                 "overlay_som": {"type": "boolean"},
+                "format": {"type": "string"},
             },
             "required": ["window_id"],
         },
     },
     {
         "name": "desktop_zoom_region",
-        "description": "Capture a lossless high-resolution cropped region (x, y, width, height) of window_id.",
+        "description": "Capture a lossless high-resolution cropped PNG region (x, y, width, height) of window_id.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -733,11 +787,15 @@ MUTA_API_TOOL_SPECS: tuple[dict[str, Any], ...] = (
     },
     {
         "name": "desktop_capture_screen",
-        "description": "[Boost Mode only] Capture the full desktop screen with protected/excluded windows redacted.",
+        "description": (
+            "[Boost Mode only] Capture the full desktop screen (or monitor_index >= 0) with protected/excluded "
+            "windows redacted. format is 'jpeg' (default) or 'png'."
+        ),
         "parameters": {
             "type": "object",
             "properties": {
                 "monitor_index": {"type": "integer"},
+                "format": {"type": "string"},
             },
         },
     },
@@ -783,12 +841,19 @@ MUTA_API_TOOL_SPECS: tuple[dict[str, Any], ...] = (
     },
     {
         "name": "desktop_type_text",
-        "description": "Type UTF-8 text into an OWNER_AI or OWNER_SHARED window.",
+        "description": (
+            "Type or atomically paste UTF-8 text into an OWNER_AI or OWNER_SHARED window. "
+            "Multi-line text containing `\\n` and long blocks (>=40 chars, e.g. code/LaTeX) are pasted "
+            "verbatim in one atomic operation (bypassing editor auto-brackets and newline reordering). "
+            "Optionally pass snapshot_id + ref to focus/click the target element first."
+        ),
         "parameters": {
             "type": "object",
             "properties": {
                 "window_id": {"type": "integer"},
                 "text": {"type": "string"},
+                "snapshot_id": {"type": "string"},
+                "ref": {"type": "string"},
             },
             "required": ["window_id", "text"],
         },
@@ -807,31 +872,109 @@ MUTA_API_TOOL_SPECS: tuple[dict[str, Any], ...] = (
     },
     {
         "name": "desktop_batch_actions",
-        "description": "Execute a sequence of GUI actions (key, type_text, click, double_click, drag, move, scroll, sleep_ms) in one call.",
+        "description": (
+            "Execute up to 50 GUI actions sequentially on window_id in a single tool call to avoid roundtrips. "
+            "Each action object requires 'type': 'click' (x,y,button?), 'double_click' (x,y,button?), 'move' (x,y), "
+            "'drag' (x,y,to_x,to_y,button?), 'scroll' (x,y,dx?,dy?), 'type' (text), 'key' (keys: string[]), "
+            "'click_ref' (snapshot_id,ref,button?,action?), or 'sleep_ms' (ms)."
+        ),
         "parameters": {
             "type": "object",
             "properties": {
                 "window_id": {"type": "integer"},
-                "actions": {"type": "array", "items": {"type": "object"}},
+                "actions": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "type": {"type": "string"},
+                            "x": {"type": "number"},
+                            "y": {"type": "number"},
+                            "to_x": {"type": "number"},
+                            "to_y": {"type": "number"},
+                            "button": {"type": "integer"},
+                            "dx": {"type": "number"},
+                            "dy": {"type": "number"},
+                            "text": {"type": "string"},
+                            "keys": {"type": "array", "items": {"type": "string"}},
+                            "snapshot_id": {"type": "string"},
+                            "ref": {"type": "string"},
+                            "action": {"type": "string"},
+                            "ms": {"type": "integer"},
+                        },
+                        "required": ["type"],
+                    },
+                },
             },
             "required": ["window_id", "actions"],
         },
     },
     {
         "name": "desktop_clipboard",
-        "description": "Read or write the AI-isolated seat1 clipboard (mode: 'read' or 'write').",
+        "description": (
+            "Read/write the AI-isolated seat1 clipboard (mode: 'read' or 'write'), or safely copy "
+            "text directly from an OWNER_AI/OWNER_SHARED window without reading the human clipboard "
+            "(mode: 'copy_from_window', requires window_id; select_all=true reads the full document, "
+            "select_all=false reads only the user's current selection; supports optional line_numbers, start_line, end_line)."
+        ),
         "parameters": {
             "type": "object",
             "properties": {
                 "mode": {"type": "string"},
                 "text": {"type": "string"},
+                "window_id": {"type": "integer"},
+                "select_all": {"type": "boolean"},
+                "line_numbers": {"type": "boolean"},
+                "start_line": {"type": "integer"},
+                "end_line": {"type": "integer"},
             },
             "required": ["mode"],
         },
     },
     {
+        "name": "desktop_edit_window_text",
+        "description": (
+            "Atomically patch or replace the active document in an OWNER_AI/OWNER_SHARED GUI editor without touching disk. "
+            "Copies current text, strictly validates edits before changing anything, applies in one Ctrl+A + atomic paste "
+            "(1 Ctrl+Z undo step, preserves unsaved buffers/LSP), and verifies by re-copying (verify=true default). "
+            "Leaves file unsaved (save=false default) so the user can review; set save=true only when Ctrl+S is desired. "
+            "Pass EITHER edits (array of {old_text, new_text, replace_all?}, {start_line, end_line?, new_text}, or "
+            "{insert_at_line, text}) OR full_text."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "window_id": {"type": "integer"},
+                "edits": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "old_text": {"type": "string"},
+                            "new_text": {"type": "string"},
+                            "replace_all": {"type": "boolean"},
+                            "start_line": {"type": "integer"},
+                            "end_line": {"type": "integer"},
+                            "insert_at_line": {"type": "integer"},
+                            "text": {"type": "string"},
+                        },
+                    },
+                },
+                "full_text": {"type": "string"},
+                "allow_empty": {"type": "boolean"},
+                "verify": {"type": "boolean"},
+                "save": {"type": "boolean"},
+            },
+            "required": ["window_id"],
+        },
+    },
+    {
         "name": "console_exec",
-        "description": "Execute a shell command in the sandboxed bwrap console.",
+        "description": (
+            "Execute a shell command in a persistent bwrap-isolated bash PTY console (with Python, git, shell tools). "
+            "Use for builds/compiles, searches, explicit command requests, or bulk file operations on sandbox-mounted "
+            "Nautilus/Terminal folders (console_mounted: true). Prefer GUI tools when editing shared editor windows."
+        ),
         "parameters": {
             "type": "object",
             "properties": {
@@ -844,7 +987,10 @@ MUTA_API_TOOL_SPECS: tuple[dict[str, Any], ...] = (
     },
     {
         "name": "console_interactive",
-        "description": "Interact with a persistent console PTY session (mode: 'send', 'read', or 'list').",
+        "description": (
+            "Interact with a persistent console PTY session: mode='send' (sends input_text), "
+            "'read' (reads buffered output since since_seq), or 'list' (lists active sessions)."
+        ),
         "parameters": {
             "type": "object",
             "properties": {
@@ -854,6 +1000,23 @@ MUTA_API_TOOL_SPECS: tuple[dict[str, Any], ...] = (
                 "since_seq": {"type": "integer"},
             },
             "required": ["mode"],
+        },
+    },
+    {
+        "name": "desktop_request_approval",
+        "description": (
+            "Show an interactive approval dialog in the Muta sidebar and wait for the user's decision "
+            "(returns approved: bool and options). Use before destructive or ambiguous operations."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "category": {"type": "string"},
+                "summary": {"type": "string"},
+                "detail_json": {"type": "string"},
+                "timeout_ms": {"type": "integer"},
+            },
+            "required": ["category", "summary"],
         },
     },
     {
@@ -897,6 +1060,41 @@ MUTA_API_TOOL_SPECS: tuple[dict[str, Any], ...] = (
         },
     },
 )
+
+
+def _build_api_system_prompt(attached_window_ids: list[int]) -> str:
+    ctx = (
+        f"Currently visible/AI-managed window IDs: {attached_window_ids}."
+        if attached_window_ids
+        else "No windows are currently handed to AI (call `desktop_list_windows`, `desktop_get_status`, or `console_exec` as needed)."
+    )
+    return (
+        "You are Muta AI Desktop assistant with direct access to desktop GUI and sandboxed console tools. "
+        f"{ctx}\n"
+        "- Discovery: Call `desktop_list_windows` to inspect visible windows (id, title, app_id, owner, geometry, sandbox_dir) "
+        "and `desktop_get_status` when you need Boost Mode status, permission profile, allowed console directories, or active sessions.\n"
+        "- GUI-first principle: Whenever the user has shared GUI windows (especially editors like VS Code, document apps, or browsers), "
+        "observe and edit DIRECTLY inside those GUI windows rather than modifying files behind the scenes via `console_exec`. "
+        "This keeps your edits visible on screen, preserves Ctrl+Z undo history, unsaved buffers, and LSP diagnostics, and stays inside shared window boundaries.\n"
+        "- Reading GUI text without OCR: Prefer `desktop_read_window_text(window_id, line_numbers=True, start_line=..., end_line=...)` "
+        "for non-destructive AT-SPI2 full-text reading (works on readable OWNER_USER windows too). For virtualized editors like VS Code / Electron "
+        "(OWNER_AI / OWNER_SHARED), use `desktop_clipboard(mode='copy_from_window', window_id=..., select_all=True, line_numbers=True, ...)` to read verbatim.\n"
+        "- Editing GUI text (3 patterns):\n"
+        "  1. Exact logical edits (`old_text`/`new_text`, `start_line`/`end_line`, `insert_at_line`, or `full_text`): use `desktop_edit_window_text` "
+        "(100% GUI, strict match validation, 1 Ctrl+Z undo step, automatic paste verification, `save=False` by default so the user can review).\n"
+        "  2. Current cursor or user selection: call `desktop_clipboard(mode='copy_from_window', window_id=..., select_all=False)` to inspect the selection, "
+        "then `desktop_type_text` to insert/replace in-place without Ctrl+A.\n"
+        "  3. Visual coordinate click + cursor key movement (Home/End/Ctrl+End/arrows) + typing/paste: combine in one `desktop_batch_actions` call.\n"
+        "- Visual & A11y inspection: Prefer `desktop_get_a11y_tree` + `desktop_click_ref` before coordinate clicks; use "
+        "`desktop_capture_window(overlay_som=True)` (`format='png'` for small text/math) and `desktop_zoom_region` when visual verification is needed.\n"
+        "- When to use `console_exec`: Use `console_exec` for builds/compiles, searches, explicit command requests, or bulk file sorting/renaming/moving "
+        "when a sandboxed Nautilus/Terminal window reports `sandbox_dir` with `console_mounted: true`. Only if a task genuinely cannot be completed via "
+        "shared GUI windows and requires direct file access, referencing an unmounted host directory under `$HOME` (quote paths with spaces) or a network "
+        "command (when `console.network='ask'`) triggers user approval.\n"
+        "- Approval & Boost Mode: Use `desktop_request_approval` before risky/ambiguous actions. When Boost Mode is active, "
+        "`desktop_launch_app`, `desktop_capture_screen`, `desktop_window_manage`, and `desktop_global_shortcut` are available.\n"
+        "- Efficiency: Avoid redundant tool loops or excessive parallel calls in one turn; conclude with a clear answer once done."
+    )
 
 
 def _uppercase_schema_types(obj: Any) -> Any:
@@ -2044,6 +2242,69 @@ class _BaseApiDriver(AgentDriver):
         val = int(raw_t) if raw_t.isdigit() and int(raw_t) > 0 else default_sec
         return max(val, 30)
 
+    def _max_tool_steps(self, default_steps: int = 50) -> int:
+        raw_s = os.environ.get("MUTA_API_MAX_TOOL_STEPS", "").strip()
+        if raw_s.isdigit() and int(raw_s) > 0:
+            return min(int(raw_s), 200)
+        return default_steps
+
+    @staticmethod
+    def _step_limit_wrapup_prompt(max_steps: int) -> str:
+        return (
+            f"You have reached the {max_steps}-step tool-call limit for this turn. "
+            "Without calling any tools, concisely summarize what you completed, any important findings, "
+            "and what remains (if anything) so the user can ask you to continue."
+        )
+
+    @staticmethod
+    def _prune_gemini_inline_images(contents: list[dict[str, Any]], keep_recent: int = 4) -> None:
+        """Replace older inlineData screenshots in-place so long multi-step loops stay within payload limits."""
+        seen = 0
+        for msg in reversed(contents):
+            parts = msg.get("parts")
+            if not isinstance(parts, list):
+                continue
+            for idx in range(len(parts) - 1, -1, -1):
+                p = parts[idx]
+                if isinstance(p, dict) and "inlineData" in p:
+                    seen += 1
+                    if seen > keep_recent:
+                        parts[idx] = {"text": "[earlier screenshot omitted to save context]"}
+
+    @staticmethod
+    def _prune_anthropic_images(messages: list[dict[str, Any]], keep_recent: int = 4) -> None:
+        seen = 0
+        for msg in reversed(messages):
+            content = msg.get("content")
+            if not isinstance(content, list):
+                continue
+            for block in reversed(content):
+                if not isinstance(block, dict) or block.get("type") != "tool_result":
+                    continue
+                inner = block.get("content")
+                if not isinstance(inner, list):
+                    continue
+                for idx in range(len(inner) - 1, -1, -1):
+                    item = inner[idx]
+                    if isinstance(item, dict) and item.get("type") == "image":
+                        seen += 1
+                        if seen > keep_recent:
+                            inner[idx] = {"type": "text", "text": "[earlier screenshot omitted to save context]"}
+
+    @staticmethod
+    def _prune_openai_images(messages: list[dict[str, Any]], keep_recent: int = 4) -> None:
+        seen = 0
+        for msg in reversed(messages):
+            content = msg.get("content")
+            if not isinstance(content, list):
+                continue
+            for idx in range(len(content) - 1, -1, -1):
+                item = content[idx]
+                if isinstance(item, dict) and item.get("type") == "image_url":
+                    seen += 1
+                    if seen > keep_recent:
+                        content[idx] = {"type": "text", "text": "[earlier screenshot omitted to save context]"}
+
     def _begin_request(self) -> int:
         with self._lock:
             prev_resp = self._active_resp
@@ -2407,49 +2668,59 @@ class GeminiApiDriver(_BaseApiDriver):
                 f"{safe_model}:streamGenerateContent?alt=sse"
             )
             read_timeout = self._read_timeout_sec(90)
+            max_steps = self._max_tool_steps(50)
 
             with self._lock:
                 contents = [*self._history, {"role": "user", "parts": [{"text": text}]}]
 
-            sys_text = (
-                "You are Muta AI Desktop assistant. Use tools to inspect/operate AI-owned windows "
-                f"or run sandboxed console commands. Currently visible window IDs: {attached_window_ids}"
-            )
+            sys_text = _build_api_system_prompt(attached_window_ids)
+
+            def _post_gemini(req_contents: list[dict[str, Any]], *, include_tools: bool) -> tuple[list[dict[str, Any]], bool]:
+                self._prune_gemini_inline_images(req_contents)
+                payload_body: dict[str, Any] = {
+                    "systemInstruction": {"parts": [{"text": sys_text}]},
+                    "contents": req_contents,
+                }
+                if include_tools:
+                    payload_body["tools"] = self._tool_declarations()
+                if thinking_cfg is not None:
+                    payload_body["generationConfig"] = {"thinkingConfig": thinking_cfg}
+                body = json.dumps(payload_body).encode("utf-8")
+                req = urllib.request.Request(
+                    url,
+                    data=body,
+                    headers={
+                        "Content-Type": "application/json",
+                        "Accept": "text/event-stream",
+                        "x-goog-api-key": api_key,
+                    },
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=read_timeout) as resp:
+                    with self._lock:
+                        self._active_resp = resp
+                    try:
+                        return self._collect_sse_parts(resp, lambda: self._is_stale_or_cancelled(my_gen))
+                    finally:
+                        with self._lock:
+                            if self._active_resp is resp:
+                                self._active_resp = None
+
+            def _save_clean_history(reply_text: str) -> None:
+                with self._lock:
+                    if my_gen == self._gen:
+                        self._history = [
+                            *self._history,
+                            {"role": "user", "parts": [{"text": text}]},
+                            {"role": "model", "parts": [{"text": reply_text or "(empty response)"}]},
+                        ][-24:]
+
             try:
-                for _step in range(12):
+                for _step in range(max_steps):
                     if self._is_stale_or_cancelled(my_gen):
                         on_message("system", "Generation stopped.", {"driver": self.name, "status": "stopped"})
                         return
-                    payload_body: dict[str, Any] = {
-                        "systemInstruction": {"parts": [{"text": sys_text}]},
-                        "contents": contents,
-                        "tools": self._tool_declarations(),
-                    }
-                    if thinking_cfg is not None:
-                        payload_body["generationConfig"] = {"thinkingConfig": thinking_cfg}
-                    body = json.dumps(payload_body).encode("utf-8")
-                    req = urllib.request.Request(
-                        url,
-                        data=body,
-                        headers={
-                            "Content-Type": "application/json",
-                            "Accept": "text/event-stream",
-                            "x-goog-api-key": api_key,
-                        },
-                        method="POST",
-                    )
-
-                    with urllib.request.urlopen(req, timeout=read_timeout) as resp:
-                        with self._lock:
-                            self._active_resp = resp
-                        try:
-                            parts, was_cancelled = self._collect_sse_parts(
-                                resp, lambda: self._is_stale_or_cancelled(my_gen)
-                            )
-                        finally:
-                            with self._lock:
-                                if self._active_resp is resp:
-                                    self._active_resp = None
+                    parts, was_cancelled = _post_gemini(contents, include_tools=True)
 
                     if was_cancelled or self._is_stale_or_cancelled(my_gen):
                         on_message("system", "Generation stopped.", {"driver": self.name, "status": "stopped"})
@@ -2462,9 +2733,7 @@ class GeminiApiDriver(_BaseApiDriver):
                         reply = "\n".join(
                             p.get("text", "") for p in parts if "text" in p and not p.get("thought")
                         ).strip()
-                        with self._lock:
-                            if my_gen == self._gen:
-                                self._history = contents[-24:]
+                        _save_clean_history(reply)
                         on_message(
                             "assistant",
                             reply or "(empty response)",
@@ -2510,9 +2779,39 @@ class GeminiApiDriver(_BaseApiDriver):
                         {"driver": self.name, "model": selected_id, "status": "running"},
                     )
 
+                # Step limit reached: ask model for one final text-only wrap-up instead of dropping progress
+                if not self._is_stale_or_cancelled(my_gen):
+                    try:
+                        wrap_contents = list(contents)
+                        wrap_part = {"text": self._step_limit_wrapup_prompt(max_steps)}
+                        if wrap_contents and wrap_contents[-1].get("role") == "user" and isinstance(wrap_contents[-1].get("parts"), list):
+                            wrap_contents[-1] = {
+                                "role": "user",
+                                "parts": [*wrap_contents[-1]["parts"], wrap_part],
+                            }
+                        else:
+                            wrap_contents.append({"role": "user", "parts": [wrap_part]})
+                        wrap_parts, was_cancelled = _post_gemini(wrap_contents, include_tools=False)
+                        if was_cancelled or self._is_stale_or_cancelled(my_gen):
+                            on_message("system", "Generation stopped.", {"driver": self.name, "status": "stopped"})
+                            return
+                        wrap_reply = "\n".join(
+                            p.get("text", "") for p in wrap_parts if "text" in p and not p.get("thought")
+                        ).strip()
+                        if wrap_reply:
+                            _save_clean_history(wrap_reply)
+                            on_message(
+                                "assistant",
+                                f"{wrap_reply}\n\n*(Reached {max_steps}-step tool limit; reply to continue if needed.)*",
+                                {"driver": self.name, "model": selected_id, "step_limit_reached": "true"},
+                            )
+                            return
+                    except Exception:
+                        pass
+
                 on_message(
                     "system",
-                    "[gemini-api] Reached maximum tool-call steps (12).",
+                    f"[gemini-api] Reached maximum tool-call steps ({max_steps}).",
                     {"driver": self.name, "status": "error"},
                 )
             except urllib.error.HTTPError as exc:
@@ -2735,61 +3034,62 @@ class ClaudeApiDriver(_BaseApiDriver):
         def _worker() -> None:
             url = f"{self.base_url}/v1/messages"
             read_timeout = self._read_timeout_sec(90)
+            max_steps = self._max_tool_steps(50)
             with self._lock:
                 messages: list[dict[str, Any]] = [*self._history, {"role": "user", "content": text}]
 
-            sys_text = (
-                "You are Muta AI Desktop assistant. Use tools to inspect/operate AI-owned windows "
-                f"or run sandboxed console commands. Currently visible window IDs: {attached_window_ids}"
-            )
+            sys_text = _build_api_system_prompt(attached_window_ids)
             tools = _to_anthropic_tools(MUTA_API_TOOL_SPECS)
 
-            try:
-                for _step in range(12):
-                    if self._is_stale_or_cancelled(my_gen):
-                        on_message("system", "Generation stopped.", {"driver": self.name, "status": "stopped"})
-                        return
-
-                    budget = self._THINKING_BUDGETS.get(effort_key.lower(), 0) if effort_key else 0
-                    max_tokens = max(8192, budget + 4096) if budget > 0 else 8192
-                    payload_body: dict[str, Any] = {
-                        "model": model_id,
-                        "max_tokens": max_tokens,
-                        "system": sys_text,
-                        "messages": messages,
-                        "tools": tools,
-                    }
-                    if budget > 0 and ClaudeCliDriver._supports_effort(model_id):
-                        payload_body["thinking"] = {"type": "enabled", "budget_tokens": budget}
-
-                    req = urllib.request.Request(
-                        url,
-                        data=json.dumps(payload_body).encode("utf-8"),
-                        headers={
-                            "Content-Type": "application/json",
-                            "anthropic-version": "2023-06-01",
-                            "x-api-key": api_key,
-                        },
-                        method="POST",
-                    )
-                    with urllib.request.urlopen(req, timeout=read_timeout) as resp:
+            def _post_claude(req_messages: list[dict[str, Any]], *, include_tools: bool) -> list[dict[str, Any]]:
+                self._prune_anthropic_images(req_messages)
+                budget = self._THINKING_BUDGETS.get(effort_key.lower(), 0) if effort_key else 0
+                max_tokens = max(8192, budget + 4096) if budget > 0 else 8192
+                payload_body: dict[str, Any] = {
+                    "model": model_id,
+                    "max_tokens": max_tokens,
+                    "system": sys_text,
+                    "messages": req_messages,
+                }
+                if include_tools:
+                    payload_body["tools"] = tools
+                if budget > 0 and ClaudeCliDriver._supports_effort(model_id):
+                    payload_body["thinking"] = {"type": "enabled", "budget_tokens": budget}
+                req = urllib.request.Request(
+                    url,
+                    data=json.dumps(payload_body).encode("utf-8"),
+                    headers={
+                        "Content-Type": "application/json",
+                        "anthropic-version": "2023-06-01",
+                        "x-api-key": api_key,
+                    },
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=read_timeout) as resp:
+                    with self._lock:
+                        self._active_resp = resp
+                    try:
+                        raw_body = resp.read().decode("utf-8", errors="replace")
+                    finally:
                         with self._lock:
-                            self._active_resp = resp
-                        try:
-                            raw_body = resp.read().decode("utf-8", errors="replace")
-                        finally:
-                            with self._lock:
-                                if self._active_resp is resp:
-                                    self._active_resp = None
+                            if self._active_resp is resp:
+                                self._active_resp = None
+                data = json.loads(raw_body)
+                blocks = data.get("content") or []
+                return blocks if isinstance(blocks, list) else []
+
+            try:
+                for _step in range(max_steps):
+                    if self._is_stale_or_cancelled(my_gen):
+                        on_message("system", "Generation stopped.", {"driver": self.name, "status": "stopped"})
+                        return
+
+                    content_blocks = _post_claude(messages, include_tools=True)
 
                     if self._is_stale_or_cancelled(my_gen):
                         on_message("system", "Generation stopped.", {"driver": self.name, "status": "stopped"})
                         return
 
-                    data = json.loads(raw_body)
-                    content_blocks = data.get("content") or []
-                    if not isinstance(content_blocks, list):
-                        content_blocks = []
                     messages.append({"role": "assistant", "content": content_blocks})
 
                     tool_uses = [b for b in content_blocks if isinstance(b, dict) and b.get("type") == "tool_use"]
@@ -2859,9 +3159,49 @@ class ClaudeApiDriver(_BaseApiDriver):
                         {"driver": self.name, "model": selected_id, "status": "running"},
                     )
 
+                if not self._is_stale_or_cancelled(my_gen):
+                    try:
+                        # Append wrap-up instruction to the final user tool_result turn (Anthropic disallows two consecutive user messages)
+                        wrap_messages = list(messages)
+                        if wrap_messages and wrap_messages[-1].get("role") == "user" and isinstance(wrap_messages[-1].get("content"), list):
+                            wrap_messages[-1] = {
+                                "role": "user",
+                                "content": [
+                                    *wrap_messages[-1]["content"],
+                                    {"type": "text", "text": self._step_limit_wrapup_prompt(max_steps)},
+                                ],
+                            }
+                        else:
+                            wrap_messages.append({"role": "user", "content": self._step_limit_wrapup_prompt(max_steps)})
+                        wrap_blocks = _post_claude(wrap_messages, include_tools=False)
+                        if self._is_stale_or_cancelled(my_gen):
+                            on_message("system", "Generation stopped.", {"driver": self.name, "status": "stopped"})
+                            return
+                        wrap_reply = "\n".join(
+                            str(b.get("text") or "")
+                            for b in wrap_blocks
+                            if isinstance(b, dict) and b.get("type") == "text"
+                        ).strip()
+                        if wrap_reply:
+                            with self._lock:
+                                if my_gen == self._gen:
+                                    self._history = [
+                                        *self._history,
+                                        {"role": "user", "content": text},
+                                        {"role": "assistant", "content": wrap_reply},
+                                    ][-24:]
+                            on_message(
+                                "assistant",
+                                f"{wrap_reply}\n\n*(Reached {max_steps}-step tool limit; reply to continue if needed.)*",
+                                {"driver": self.name, "model": selected_id, "step_limit_reached": "true"},
+                            )
+                            return
+                    except Exception:
+                        pass
+
                 on_message(
                     "system",
-                    "[claude-api] Reached maximum tool-call steps (12).",
+                    f"[claude-api] Reached maximum tool-call steps ({max_steps}).",
                     {"driver": self.name, "status": "error"},
                 )
             except urllib.error.HTTPError as exc:
@@ -3071,10 +3411,8 @@ class OpenAiCompatApiDriver(_BaseApiDriver):
         def _worker() -> None:
             url = f"{self.base_url}/chat/completions"
             read_timeout = self._read_timeout_sec(120)
-            sys_text = (
-                "You are Muta AI Desktop assistant. Use tools to inspect/operate AI-owned windows "
-                f"or run sandboxed console commands. Currently visible window IDs: {attached_window_ids}"
-            )
+            max_steps = self._max_tool_steps(50)
+            sys_text = _build_api_system_prompt(attached_window_ids)
             with self._lock:
                 messages: list[dict[str, Any]] = [
                     {"role": "system", "content": sys_text},
@@ -3083,57 +3421,63 @@ class OpenAiCompatApiDriver(_BaseApiDriver):
                 ]
             tools = _to_openai_tools(MUTA_API_TOOL_SPECS)
 
-            try:
-                for _step in range(12):
-                    if self._is_stale_or_cancelled(my_gen):
-                        on_message("system", "Generation stopped.", {"driver": self.name, "status": "stopped"})
-                        return
-
-                    payload_body: dict[str, Any] = {
-                        "model": model_id,
-                        "messages": messages,
-                        "tools": tools,
-                        "tool_choice": "auto",
-                    }
-                    headers = {"Content-Type": "application/json", **self._auth_headers()}
-                    req = urllib.request.Request(
-                        url,
-                        data=json.dumps(payload_body).encode("utf-8"),
-                        headers=headers,
-                        method="POST",
-                    )
-                    with urllib.request.urlopen(req, timeout=read_timeout) as resp:
+            def _post_openai(req_messages: list[dict[str, Any]], *, include_tools: bool) -> dict[str, Any]:
+                self._prune_openai_images(req_messages)
+                payload_body: dict[str, Any] = {
+                    "model": model_id,
+                    "messages": req_messages,
+                }
+                if include_tools:
+                    payload_body["tools"] = tools
+                    payload_body["tool_choice"] = "auto"
+                headers = {"Content-Type": "application/json", **self._auth_headers()}
+                req = urllib.request.Request(
+                    url,
+                    data=json.dumps(payload_body).encode("utf-8"),
+                    headers=headers,
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=read_timeout) as resp:
+                    with self._lock:
+                        self._active_resp = resp
+                    try:
+                        raw_body = resp.read().decode("utf-8", errors="replace")
+                    finally:
                         with self._lock:
-                            self._active_resp = resp
-                        try:
-                            raw_body = resp.read().decode("utf-8", errors="replace")
-                        finally:
-                            with self._lock:
-                                if self._active_resp is resp:
-                                    self._active_resp = None
+                            if self._active_resp is resp:
+                                self._active_resp = None
+                data = json.loads(raw_body)
+                choices = data.get("choices") or []
+                msg = choices[0].get("message") if choices and isinstance(choices[0], dict) else {}
+                return msg if isinstance(msg, dict) else {}
+
+            def _extract_oai_text(msg_obj: dict[str, Any]) -> str:
+                raw_content = msg_obj.get("content")
+                if isinstance(raw_content, list):
+                    return "\n".join(
+                        str(c.get("text") or "")
+                        for c in raw_content
+                        if isinstance(c, dict) and c.get("type") == "text"
+                    ).strip()
+                return str(raw_content or "").strip()
+
+            try:
+                for _step in range(max_steps):
+                    if self._is_stale_or_cancelled(my_gen):
+                        on_message("system", "Generation stopped.", {"driver": self.name, "status": "stopped"})
+                        return
+
+                    msg = _post_openai(messages, include_tools=True)
 
                     if self._is_stale_or_cancelled(my_gen):
                         on_message("system", "Generation stopped.", {"driver": self.name, "status": "stopped"})
                         return
 
-                    data = json.loads(raw_body)
-                    choices = data.get("choices") or []
-                    msg = choices[0].get("message") if choices and isinstance(choices[0], dict) else {}
-                    if not isinstance(msg, dict):
-                        msg = {}
                     messages.append(msg)
 
                     tool_calls = msg.get("tool_calls") or []
                     if not tool_calls:
-                        raw_content = msg.get("content")
-                        if isinstance(raw_content, list):
-                            reply = "\n".join(
-                                str(c.get("text") or "")
-                                for c in raw_content
-                                if isinstance(c, dict) and c.get("type") == "text"
-                            ).strip()
-                        else:
-                            reply = str(raw_content or "").strip()
+                        reply = _extract_oai_text(msg)
                         with self._lock:
                             if my_gen == self._gen:
                                 self._history = [
@@ -3203,9 +3547,37 @@ class OpenAiCompatApiDriver(_BaseApiDriver):
                         {"driver": self.name, "model": model_id, "status": "running"},
                     )
 
+                if not self._is_stale_or_cancelled(my_gen):
+                    try:
+                        wrap_messages = [
+                            *messages,
+                            {"role": "user", "content": self._step_limit_wrapup_prompt(max_steps)},
+                        ]
+                        wrap_msg = _post_openai(wrap_messages, include_tools=False)
+                        if self._is_stale_or_cancelled(my_gen):
+                            on_message("system", "Generation stopped.", {"driver": self.name, "status": "stopped"})
+                            return
+                        wrap_reply = _extract_oai_text(wrap_msg)
+                        if wrap_reply:
+                            with self._lock:
+                                if my_gen == self._gen:
+                                    self._history = [
+                                        *self._history,
+                                        {"role": "user", "content": text},
+                                        {"role": "assistant", "content": wrap_reply},
+                                    ][-24:]
+                            on_message(
+                                "assistant",
+                                f"{wrap_reply}\n\n*(Reached {max_steps}-step tool limit; reply to continue if needed.)*",
+                                {"driver": self.name, "model": model_id, "step_limit_reached": "true"},
+                            )
+                            return
+                    except Exception:
+                        pass
+
                 on_message(
                     "system",
-                    "[openai-compat] Reached maximum tool-call steps (12).",
+                    f"[openai-compat] Reached maximum tool-call steps ({max_steps}).",
                     {"driver": self.name, "status": "error"},
                 )
             except urllib.error.HTTPError as exc:

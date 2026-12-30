@@ -199,3 +199,94 @@ def test_console_disallowed_path_detection_and_approval_retry(
             assert exc_info.value.code == ERR_PERMISSION_DENIED
         finally:
             mgr_deny.close_all()
+
+
+def test_console_path_detection_handles_spaces_japanese_and_home_var(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from muta_daemon import console as console_mod
+    from muta_daemon.console import (
+        ExecResult,
+        detect_disallowed_path_from_error,
+        detect_disallowed_paths_in_command,
+    )
+
+    monkeypatch.setattr(
+        console_mod,
+        "_SYSTEM_READONLY_PREFIXES",
+        tuple(p for p in console_mod._SYSTEM_READONLY_PREFIXES if p != "/tmp"),
+    )
+    monkeypatch.setenv("HOME", str(tmp_path))
+
+    allowed = tmp_path / "allowed"
+    spaced_dir = tmp_path / "Desktop" / "課題" / "金2 数理工学セミナー"
+    allowed.mkdir()
+    spaced_dir.mkdir(parents=True)
+    tex_file = spaced_dir / "handout 7.4-7.6.tex"
+    tex_file.write_text("\\section{Test}\n", encoding="utf-8")
+
+    engine = PolicyEngine(tmp_path / "policy.toml")
+    engine.set_allowed_dirs([(str(allowed), "rw")])
+    rules = engine.config.directories
+
+    # Quoted path with spaces & Japanese characters in command
+    hits_quoted = detect_disallowed_paths_in_command(f'cat "{tex_file}"', str(allowed), rules)
+    assert hits_quoted == [(spaced_dir.resolve(), False)]
+
+    # $HOME/... path with spaces
+    hits_home = detect_disallowed_paths_in_command(
+        'cat "$HOME/Desktop/課題/金2 数理工学セミナー/handout 7.4-7.6.tex"', str(allowed), rules
+    )
+    assert hits_home == [(spaced_dir.resolve(), False)]
+
+    # Quoted path with spaces in bash stderr (post-failure detection)
+    err = ExecResult(
+        exit_code=1,
+        stdout="",
+        stderr=f"ls: cannot access '{spaced_dir}': No such file or directory",
+        cwd=str(allowed),
+        timed_out=False,
+    )
+    assert detect_disallowed_path_from_error(f"ls '{spaced_dir}'", err, rules) == [
+        (spaced_dir.resolve(), False)
+    ]
+
+    # Heredoc body (e.g. LaTeX '% /sidenote' or embedded paths) must NOT trigger path prompts or '/'
+    heredoc_allowed = (
+        f'cat << \'EOF\' > "{allowed}/slide.tex"\n'
+        f"% /sidenote\n"
+        f"% {spaced_dir}/ignored_in_heredoc.tex\n"
+        f"EOF"
+    )
+    assert detect_disallowed_paths_in_command(heredoc_allowed, str(allowed), rules) == []
+
+    # Heredoc targeting an unmounted dir detects ONLY the redirect target dir, never '/'
+    heredoc_unmounted = (
+        f'cat << \'EOF\' > "{spaced_dir}/new_slide.tex"\n'
+        f"% /sidenote\n"
+        f"EOF"
+    )
+    assert detect_disallowed_paths_in_command(heredoc_unmounted, str(allowed), rules) == [
+        (spaced_dir.resolve(), True)
+    ]
+
+    # Inline python containing '% /sidenote' and direct 'ls /' must never request '/'
+    py_cmd = "python3 -c 's = \"% /sidenote\"; print(s)'"
+    assert detect_disallowed_paths_in_command(py_cmd, str(allowed), rules) == []
+    assert detect_disallowed_paths_in_command("ls /", str(allowed), rules) == []
+
+    # Existing non-root directories (e.g. /opt if present) remain supported
+    if Path("/opt").is_dir():
+        assert detect_disallowed_paths_in_command("ls /opt", str(allowed), rules) == [
+            (Path("/opt").resolve(), False)
+        ]
+
+    # add_temp_dir('/') is ignored so bwrap root mounts cannot be overwritten
+    mgr = ConsoleManager(engine, AuditLogger(tmp_path / "audit.jsonl"), use_bwrap=False)
+    try:
+        mgr.add_temp_dir("/", "ro")
+        assert "/" not in mgr._temp_extra_dirs
+    finally:
+        mgr.close_all()
+
+

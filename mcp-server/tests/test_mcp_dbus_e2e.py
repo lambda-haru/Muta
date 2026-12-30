@@ -101,18 +101,85 @@ def test_mcp_to_daemon_over_real_dbus(tmp_path: Path) -> None:
         assert mcp_server._resolve_keyval("a") == ord("a")
         assert mcp_server._resolve_keyval(0xFF1B) == 0xFF1B
 
-        # 8. Synthetic A11y snapshot -> GetA11yRefBounds over D-Bus
+        # 8. Synthetic A11y snapshot -> GetA11yRefBounds & ReadA11yText over D-Bus
         from muta_daemon.a11y import A11yNode
+        from muta_daemon.agent_driver import (
+            AGENT_DBUS_PROXY_COMPOSITOR_METHODS,
+            AGENT_DBUS_PROXY_DAEMON_METHODS,
+        )
 
+        assert "ReadA11yText" in AGENT_DBUS_PROXY_DAEMON_METHODS
+        assert "CopyTextFromWindow" in AGENT_DBUS_PROXY_COMPOSITOR_METHODS
+
+        long_body = "Line 1: \\frac{a}{b}\n" + ("数理工学テキスト " * 30)
         root = A11yNode(
             ref="e1",
             role="frame",
             name="Editor",
             bounds=[0, 0, 600, 400],
-            children=[A11yNode(ref="e2", role="push button", name="Save", bounds=[20, 40, 80, 30])],
+            children=[
+                A11yNode(ref="e2", role="push button", name="Save", bounds=[20, 40, 80, 30]),
+                A11yNode(ref="e3", role="text", name="Doc", bounds=[20, 80, 500, 300], text_preview=long_body),
+            ],
         )
         sid, _, _ = daemon.a11y.build_snapshot_from_nodes(999, root)
         assert bridge.get_a11y_ref_bounds(999, sid, "e2") == [20, 40, 80, 30]
+        read_res = json.loads(mcp_server.desktop_read_window_text(999, snapshot_id=sid, ref="e3"))
+        assert read_res["text"] == long_body
+        assert read_res["char_count"] == len(long_body)
+        read_numbered = json.loads(
+            mcp_server.desktop_read_window_text(
+                999, snapshot_id=sid, ref="e3", line_numbers=True, start_line=1, end_line=1
+            )
+        )
+        assert read_numbered["text"] == "1: Line 1: \\frac{a}{b}"
+        assert read_numbered["total_lines"] == 2
+        # Missing window_id for copy_from_window returns ERR_INVALID_ARGUMENT cleanly
+        copy_missing = json.loads(mcp_server.desktop_clipboard(action="copy_from_window"))
+        assert copy_missing["error_code"] == "ERR_INVALID_ARGUMENT"
+
+        # MCP desktop_clipboard(copy_from_window, line_numbers=True) & desktop_edit_window_text E2E
+        orig_copy = bridge.copy_text_from_window
+        orig_key = bridge.inject_key_event
+        orig_commit = bridge.commit_text
+        sim_buf = {"text": "line A\nline B\nline C\n", "keys": []}
+        try:
+            bridge.copy_text_from_window = lambda wid, select_all=False: sim_buf["text"]  # type: ignore[method-assign]
+            bridge.inject_key_event = lambda wid, kv, pressed: sim_buf["keys"].append((kv, pressed))  # type: ignore[method-assign]
+
+            def _sim_commit(wid: int, txt: str) -> None:
+                sim_buf["text"] = txt
+
+            bridge.commit_text = _sim_commit  # type: ignore[method-assign]
+
+            clip_ln = json.loads(
+                mcp_server.desktop_clipboard(
+                    action="copy_from_window",
+                    window_id=999,
+                    select_all=True,
+                    line_numbers=True,
+                    start_line=2,
+                    end_line=3,
+                )
+            )
+            assert clip_ln["text"] == "2: line B\n3: line C"
+            assert clip_ln["total_lines"] == 3
+
+            edit_ok = json.loads(
+                mcp_server.desktop_edit_window_text(
+                    999,
+                    edits=[{"old_text": "line B", "new_text": "line B (edited)"}],
+                )
+            )
+            assert edit_ok["ok"] is True
+            assert edit_ok["verified"] is True
+            assert edit_ok["saved"] is False
+            assert sim_buf["text"] == "line A\nline B (edited)\nline C\n"
+            assert (ord("s"), True) not in sim_buf["keys"]
+        finally:
+            bridge.copy_text_from_window = orig_copy  # type: ignore[method-assign]
+            bridge.inject_key_event = orig_key  # type: ignore[method-assign]
+            bridge.commit_text = orig_commit  # type: ignore[method-assign]
         # Named AT-SPI2 action on synthetic node cleanly reports atspi_action_failed (does not crash)
         named_res = json.loads(
             mcp_server.desktop_click_ref(999, sid, "e2", action="view.current-directory-xdg-terminal")
@@ -221,6 +288,85 @@ def test_mcp_to_daemon_over_real_dbus(tmp_path: Path) -> None:
             None,
         )
         daemon.chats.set_backend_session_id(t1["id"], "agy-conv-uuid-1")
+
+        # Per-session window contexts & Global windows D-Bus roundtrip
+        (w_ok,) = conn.call_sync(
+            DAEMON_BUS_NAME,
+            "/org/muta/AiDesktop/Daemon",
+            DAEMON_BUS_NAME,
+            "SetChatWindows",
+            GLib.Variant(
+                "(ss)",
+                (
+                    t1["id"],
+                    json.dumps([
+                        {
+                            "window_id": 501,
+                            "owner": "OWNER_SHARED",
+                            "readable": True,
+                            "app_id": "com.microsoft.VSCode",
+                            "title": "main.tex",
+                            "login_session": "sess_a",
+                        }
+                    ]),
+                ),
+            ),
+            None,
+            Gio.DBusCallFlags.NONE,
+            5000,
+            None,
+        ).unpack()
+        assert w_ok is True
+        (g_ok,) = conn.call_sync(
+            DAEMON_BUS_NAME,
+            "/org/muta/AiDesktop/Daemon",
+            DAEMON_BUS_NAME,
+            "SetGlobalWindows",
+            GLib.Variant(
+                "(s)",
+                (
+                    json.dumps([
+                        {
+                            "window_id": 601,
+                            "owner": "OWNER_AI",
+                            "readable": True,
+                            "app_id": "org.mozilla.firefox",
+                            "title": "Reference",
+                            "login_session": "sess_a",
+                        }
+                    ]),
+                ),
+            ),
+            None,
+            Gio.DBusCallFlags.NONE,
+            5000,
+            None,
+        ).unpack()
+        assert g_ok is True
+        (g_raw,) = conn.call_sync(
+            DAEMON_BUS_NAME,
+            "/org/muta/AiDesktop/Daemon",
+            DAEMON_BUS_NAME,
+            "GetGlobalWindows",
+            None,
+            None,
+            Gio.DBusCallFlags.NONE,
+            5000,
+            None,
+        ).unpack()
+        assert json.loads(g_raw)[0]["window_id"] == 601
+        (t1_after_raw,) = conn.call_sync(
+            DAEMON_BUS_NAME,
+            "/org/muta/AiDesktop/Daemon",
+            DAEMON_BUS_NAME,
+            "GetChatThread",
+            GLib.Variant("(s)", (t1["id"],)),
+            None,
+            Gio.DBusCallFlags.NONE,
+            5000,
+            None,
+        ).unpack()
+        assert json.loads(t1_after_raw)["window_contexts"][0]["window_id"] == 501
 
         # Create second thread & send a message there
         (t2_raw,) = conn.call_sync(
@@ -456,6 +602,8 @@ for method, sig, vals in (
     ("SetProviderApiKey", "(ss)", ("gemini", "stolen-key")),
     ("SetAgentDriver", "(s)", ("mock",)),
     ("ResolveApproval", "(sbs)", ("req_fake", True, "{}")),
+    ("SetChatWindows", "(ss)", ("chat_1", "[]")),
+    ("SetGlobalWindows", "(s)", ("[]",)),
 ):
     try:
         conn.call_sync(
@@ -485,6 +633,12 @@ print(json.dumps(results))
             assert "ERR_PERMISSION_DENIED" in msg, f"Privileged method {method} was not rejected: {msg}"
 
         # Non-privileged MCP calls still work and enforce sensitive shortcuts / protected apps (SEC-02)
+        status_res = json.loads(mcp_server.desktop_get_status())
+        assert status_res["boost"]["active"] is False
+        assert status_res["policy"]["profile"] == "balanced"
+        assert isinstance(status_res["allowed_dirs"], list)
+        assert isinstance(status_res["console_sessions"], list)
+
         shortcut_res = json.loads(mcp_server.desktop_key_event(1234, ["Control_L", "q"]))
         assert shortcut_res["error_code"] == "ERR_APPROVAL_REQUIRED"
 
@@ -493,6 +647,9 @@ print(json.dumps(results))
 
         pw_read_res = json.loads(mcp_server.desktop_get_a11y_tree(1234, app_id="org.keepassxc.KeePassXC"))
         assert pw_read_res["error_code"] == "ERR_PERMISSION_DENIED"
+
+        pw_text_res = json.loads(mcp_server.desktop_read_window_text(1234, app_id="org.keepassxc.KeePassXC"))
+        assert pw_text_res["error_code"] == "ERR_PERMISSION_DENIED"
 
         # Audit log captured both dbus_auth denials and gui policy enforcement
         entries = audit.tail(limit=50)

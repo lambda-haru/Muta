@@ -25,6 +25,10 @@ let _persistedBoostSnapshot = new Map<number, { owner: AiOwner; readable: boolea
 
 const XKB_KEY_Control_L = 0xffe3;
 const XKB_KEY_Shift_L = 0xffe1;
+const XKB_KEY_Left = 0xff51;
+const XKB_KEY_a = 0x0061;
+const XKB_KEY_c = 0x0063;
+const XKB_KEY_u = 0x0075;
 const XKB_KEY_v = 0x0076;
 
 const TERMINAL_APP_TOKENS = [
@@ -120,6 +124,11 @@ const COMPOSITOR_IFACE_XML = `
     <method name="CommitText">
       <arg type="t" name="window_id" direction="in"/>
       <arg type="s" name="text" direction="in"/>
+    </method>
+    <method name="CopyTextFromWindow">
+      <arg type="t" name="window_id" direction="in"/>
+      <arg type="b" name="select_all" direction="in"/>
+      <arg type="s" name="text" direction="out"/>
     </method>
     <method name="GetClipboard">
       <arg type="s" name="mime" direction="in"/>
@@ -799,6 +808,81 @@ export class CompositorDbusService {
     this._callbacks.onWindowsChanged();
   }
 
+  /** Replace the Boost restore snapshot so switching sessions while Boost is ON restores the active session on Boost exit. */
+  replaceBoostSnapshot(entries: Map<number, { owner: AiOwner; readable: boolean }>): void {
+    this._boostSnapshot.clear();
+    for (const w of this.getManagedWindows()) {
+      if (this.isProtectedApp(w.appId)) continue;
+      const desired = entries.get(w.id);
+      this._boostSnapshot.set(
+        w.id,
+        desired ? { owner: desired.owner, readable: desired.readable } : { owner: 'OWNER_USER', readable: false }
+      );
+    }
+  }
+
+  /** Atomically apply a target ownership/readable map across all non-protected windows (used on session switch). */
+  applyWindowContextMap(entries: Map<number, { owner: AiOwner; readable: boolean }>): void {
+    const wins = this.getManagedWindows();
+    const mgr = this._getAiSeatManager();
+
+    // Determine unified XWayland owner from target map (if any XWayland window is AI/Shared)
+    let x11Owner: AiOwner = 'OWNER_USER';
+    for (const w of wins) {
+      if (!w.isXwayland || this.isProtectedApp(w.appId)) continue;
+      const desired = entries.get(w.id);
+      if (desired?.owner === 'OWNER_AI') {
+        x11Owner = 'OWNER_AI';
+        break;
+      }
+      if (desired?.owner === 'OWNER_SHARED') {
+        x11Owner = 'OWNER_SHARED';
+      }
+    }
+
+    let x11AppliedOnMgr = false;
+    for (const w of wins) {
+      if (this.isProtectedApp(w.appId)) continue;
+      const desired = entries.get(w.id);
+      const targetOwner: AiOwner = w.isXwayland
+        ? x11Owner
+        : (desired?.owner ?? 'OWNER_USER');
+      const targetReadable = Boolean(desired?.readable) || targetOwner !== 'OWNER_USER';
+
+      if (targetOwner !== 'OWNER_USER') {
+        this._emergencyLocked = false;
+      }
+      this._cancelAutoResume(w.id);
+      this._pausedNotifiedWindows.delete(w.id);
+
+      if (mgr) {
+        if (!w.isXwayland || !x11AppliedOnMgr) {
+          const enumVal = targetOwner === 'OWNER_AI' ? 1 : targetOwner === 'OWNER_SHARED' ? 2 : 0;
+          mgr.set_window_owner(w.id, enumVal);
+          if (targetOwner === 'OWNER_SHARED') {
+            this._applySharedModeForWindow(w.id, w.appId);
+          }
+          if (w.isXwayland) x11AppliedOnMgr = true;
+        }
+        mgr.set_window_readable(w.id, targetReadable);
+      } else {
+        if (w.isXwayland) {
+          this._xwaylandOwner = x11Owner;
+        }
+        const st = this._stateForWindow(w.metaWindow);
+        st.owner = targetOwner;
+        st.readable = targetReadable;
+        st.paused = false;
+      }
+
+      const fresh = this.getManagedWindows().find((x) => x.id === w.id);
+      if (fresh) {
+        this._emitWindowStateChanged(fresh.id, fresh.owner, fresh.readable, fresh.paused);
+      }
+    }
+    this._callbacks.onWindowsChanged();
+  }
+
   pauseBoost(): void {
     if (!this._boostActive) return;
     const mgr = this._getAiSeatManager();
@@ -1380,6 +1464,25 @@ export class CompositorDbusService {
     return TERMINAL_APP_TOKENS.some((tok) => low.includes(tok));
   }
 
+  private _isVsCodeApp(appId: string): boolean {
+    const low = (appId || '').trim().toLowerCase().replace(/\.desktop$/, '');
+    if (!low) return false;
+    const base = low.includes('.') ? low.slice(low.lastIndexOf('.') + 1) : low;
+    return (
+      low.includes('vscode') ||
+      low.includes('vscodium') ||
+      base === 'code' ||
+      base === 'code-oss' ||
+      base === 'code-insiders' ||
+      base === 'codium' ||
+      base === 'cursor' ||
+      base === 'windsurf' ||
+      base === 'positron' ||
+      base === 'kiro' ||
+      base === 'antigravity'
+    );
+  }
+
   private _isTextMime(mime: string): boolean {
     const low = (mime || '').trim().toLowerCase();
     return (
@@ -1493,7 +1596,7 @@ export class CompositorDbusService {
     try {
       cb.set_text(St.ClipboardType.CLIPBOARD, text);
       mgr.sync_clipboard_to_window?.(windowId);
-      await this._sleepMs(30);
+      await this._sleepMs(40);
 
       // Re-verify writable right before injecting paste keys (human may have intervened)
       this._requireAiWritable(windowId);
@@ -1511,11 +1614,139 @@ export class CompositorDbusService {
       mgr.inject_key_event(windowId, XKB_KEY_Control_L, false);
 
       // Give target app time to complete selection transfer before restoring human clipboard
-      await this._sleepMs(180);
+      const postPasteMs = text.length > 4096 ? 340 : text.length > 512 ? 240 : 180;
+      await this._sleepMs(postPasteMs);
     } finally {
       try {
         const cur = await this._clipboardGetText(250);
         if (cur === text) {
+          if (prevText !== null) {
+            cb.set_text(St.ClipboardType.CLIPBOARD, prevText);
+          } else if (prevMime && prevBytes && prevBytes.length > 0) {
+            cb.set_content(St.ClipboardType.CLIPBOARD, prevMime, new GLib.Bytes(prevBytes));
+          } else {
+            cb.set_text(St.ClipboardType.CLIPBOARD, '');
+          }
+        }
+      } catch {
+        // Ignore restore errors
+      }
+    }
+  }
+
+  /**
+   * SEC-05-safe atomic copy from an explicitly AI-owned or AI-shared window.
+   *
+   * Saves the human seat0 clipboard locally inside Layer 2 (never returned to AI),
+   * overwrites it with an unguessable sentinel, injects optional Ctrl+A + Ctrl+C
+   * (Ctrl+Shift+C on terminals) via seat1, returns ONLY text freshly written by the
+   * target window (empty string if sentinel is unchanged), and restores the human
+   * clipboard in `finally`.
+   */
+  private async _copyTextFromWindowAtomic(
+    windowId: number,
+    target: WindowInfo,
+    selectAll: boolean
+  ): Promise<string> {
+    const mgr = this._getAiSeatManager();
+    if (!mgr) {
+      throw new Error('ERR_BACKEND_UNAVAILABLE: Mutter AI seat manager unavailable');
+    }
+
+    const cb = St.Clipboard.get_default();
+    let prevText: string | null = null;
+    let prevMime: string | null = null;
+    let prevBytes: Uint8Array | null = null;
+
+    try {
+      const mimes: string[] = cb.get_mimetypes?.(St.ClipboardType.CLIPBOARD) ?? [];
+      if (mimes.some((m) => this._isTextMime(m))) {
+        prevText = await this._clipboardGetText();
+      } else if (mimes.length > 0) {
+        prevMime = mimes[0];
+        prevBytes = await this._clipboardGetContent(prevMime);
+      }
+    } catch {
+      // Best-effort snapshot
+    }
+
+    const sentinel = `__MUTA_COPY_SENTINEL_${GLib.uuid_string_random()}_${Date.now()}__`;
+    let copiedText: string | null = null;
+
+    try {
+      cb.set_text(St.ClipboardType.CLIPBOARD, sentinel);
+      mgr.sync_clipboard_to_window?.(windowId);
+      await this._sleepMs(25);
+
+      this._requireAiWritable(windowId);
+
+      const useShift = this._isTerminalApp(target.appId);
+      let didSelectAll = false;
+      if (selectAll && !useShift) {
+        mgr.inject_key_event(windowId, XKB_KEY_Control_L, true);
+        mgr.inject_key_event(windowId, XKB_KEY_a, true);
+        mgr.inject_key_event(windowId, XKB_KEY_a, false);
+        mgr.inject_key_event(windowId, XKB_KEY_Control_L, false);
+        didSelectAll = true;
+        await this._sleepMs(30);
+        this._requireAiWritable(windowId);
+      }
+
+      mgr.inject_key_event(windowId, XKB_KEY_Control_L, true);
+      if (useShift) {
+        mgr.inject_key_event(windowId, XKB_KEY_Shift_L, true);
+      }
+      mgr.inject_key_event(windowId, XKB_KEY_c, true);
+      mgr.inject_key_event(windowId, XKB_KEY_c, false);
+      if (useShift) {
+        mgr.inject_key_event(windowId, XKB_KEY_Shift_L, false);
+      }
+      mgr.inject_key_event(windowId, XKB_KEY_Control_L, false);
+
+      // Poll until the target app replaces our sentinel (fast path ~20-40ms, max ~340ms)
+      for (let attempt = 0; attempt < 17; attempt++) {
+        await this._sleepMs(20);
+        const cur = await this._clipboardGetText(200);
+        if (cur !== null && cur !== sentinel) {
+          copiedText = cur;
+          break;
+        }
+      }
+
+      // Immediately collapse the Ctrl+A selection so the editor is not left highlighted in blue.
+      // On VS Code / Monaco forks, Ctrl+U (`cursorUndo`) restores the exact prior cursor & scroll
+      // position without jumping to line 1; on other apps, fall back to safe Left-arrow collapse.
+      if (didSelectAll) {
+        try {
+          this._requireAiWritable(windowId);
+          if (this._isVsCodeApp(target.appId)) {
+            mgr.inject_key_event(windowId, XKB_KEY_Control_L, true);
+            mgr.inject_key_event(windowId, XKB_KEY_u, true);
+            mgr.inject_key_event(windowId, XKB_KEY_u, false);
+            mgr.inject_key_event(windowId, XKB_KEY_Control_L, false);
+          } else {
+            mgr.inject_key_event(windowId, XKB_KEY_Left, true);
+            mgr.inject_key_event(windowId, XKB_KEY_Left, false);
+          }
+        } catch {
+          // Human may have intervened; skip deselection safely
+        }
+      }
+
+      if (copiedText !== null) {
+        try {
+          const encoded = new TextEncoder().encode(copiedText);
+          mgr.set_clipboard?.('text/plain;charset=utf-8', new GLib.Bytes(encoded));
+        } catch {
+          // Best-effort mirror into seat1 isolated clipboard
+        }
+        return copiedText;
+      }
+      return '';
+    } finally {
+      try {
+        const cur = await this._clipboardGetText(250);
+        if (cur === sentinel || (copiedText !== null && cur === copiedText)) {
           if (prevText !== null) {
             cb.set_text(St.ClipboardType.CLIPBOARD, prevText);
           } else if (prevMime && prevBytes && prevBytes.length > 0) {
@@ -1566,30 +1797,66 @@ export class CompositorDbusService {
       return;
     }
 
-    try {
-      mgr.commit_text(windowId, text);
-      invocation.return_value(null);
-      return;
-    } catch (err: any) {
-      const msg = String(err?.message ?? err);
-      const isFallbackNeeded =
-        msg.includes('ERR_UNSUPPORTED_TEXT_FALLBACK') ||
-        msg.includes('text-input-v3');
-      if (!isFallbackNeeded) {
-        this._returnDbusError(invocation, err);
+    // Multiline text (\n/\r) or longer blocks (>= 40 chars) paste verbatim via serialized
+    // atomic clipboard paste: avoids zwp_text_input_v3 newline stripping in Chromium/Electron,
+    // prevents VS Code auto-closing brackets / auto-indent corruption, and prevents race
+    // conditions with subsequent key events.
+    const preferAtomicPaste =
+      text.includes('\n') || text.includes('\r') || text.length >= 40;
+
+    const run = this._pasteQueue.then(async () => {
+      const freshTarget = this._requireAiWritable(windowId);
+      if (preferAtomicPaste) {
+        await this._commitTextViaClipboardPaste(windowId, freshTarget, text);
         return;
       }
-    }
 
-    // Fallback for non-ASCII text on apps without zwp_text_input_v3
-    // (e.g. VS Code / Electron / XWayland / terminals): serialized atomic paste
-    // with automatic save & restore of the user's clipboard.
-    const run = this._pasteQueue.then(() =>
-      this._commitTextViaClipboardPaste(windowId, target, text)
-    );
+      try {
+        mgr.commit_text(windowId, text);
+        // Allow Wayland/Electron async IME commit_string pipeline to settle before a
+        // subsequent Return/key event arrives from desktop_batch_actions.
+        await this._sleepMs(35);
+        return;
+      } catch (err: any) {
+        const msg = String(err?.message ?? err);
+        const isFallbackNeeded =
+          msg.includes('ERR_UNSUPPORTED_TEXT_FALLBACK') ||
+          msg.includes('text-input-v3');
+        if (!isFallbackNeeded) {
+          throw err;
+        }
+      }
+
+      await this._commitTextViaClipboardPaste(windowId, freshTarget, text);
+    });
+
     this._pasteQueue = run.catch(() => {});
     run
       .then(() => invocation.return_value(null))
+      .catch((err) => this._returnDbusError(invocation, err));
+  }
+
+  CopyTextFromWindowAsync(params: [number, boolean], invocation: any): void {
+    const [rawWindowId, rawSelectAll] = params;
+    const windowId = Number(rawWindowId);
+    const selectAll = Boolean(rawSelectAll);
+    try {
+      this._requireAiWritable(windowId);
+    } catch (err) {
+      this._returnDbusError(invocation, err);
+      return;
+    }
+
+    const run = this._pasteQueue.then(async () => {
+      const freshTarget = this._requireAiWritable(windowId);
+      return this._copyTextFromWindowAtomic(windowId, freshTarget, selectAll);
+    });
+    this._pasteQueue = run.then(
+      () => {},
+      () => {}
+    );
+    run
+      .then((text) => invocation.return_value(new GLib.Variant('(s)', [text])))
       .catch((err) => this._returnDbusError(invocation, err));
   }
 

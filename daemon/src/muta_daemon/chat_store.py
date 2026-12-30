@@ -37,6 +37,44 @@ def _derive_title(text: str) -> str:
     return single if len(single) <= 42 else f"{single[:41]}…"
 
 
+_VALID_WINDOW_OWNERS = {"OWNER_AI", "OWNER_SHARED", "OWNER_USER"}
+
+
+def _normalize_window_contexts(items: Any) -> list[dict[str, Any]]:
+    """Sanitize and deduplicate persisted window-context entries."""
+    if not isinstance(items, list):
+        return []
+    by_id: dict[int, dict[str, Any]] = {}
+    order: list[int] = []
+    for raw in items:
+        if not isinstance(raw, dict):
+            continue
+        try:
+            wid = int(raw.get("window_id") or 0)
+        except (TypeError, ValueError):
+            continue
+        if wid <= 0:
+            continue
+        owner = str(raw.get("owner") or "OWNER_USER").strip()
+        if owner not in _VALID_WINDOW_OWNERS:
+            owner = "OWNER_USER"
+        readable = bool(raw.get("readable", False))
+        if owner == "OWNER_USER" and not readable:
+            continue
+        entry = {
+            "window_id": wid,
+            "owner": owner,
+            "readable": readable or owner != "OWNER_USER",
+            "app_id": str(raw.get("app_id") or "")[:160],
+            "title": str(raw.get("title") or "")[:200],
+            "login_session": str(raw.get("login_session") or "")[:120],
+        }
+        if wid not in by_id:
+            order.append(wid)
+        by_id[wid] = entry
+    return [by_id[wid] for wid in order]
+
+
 @dataclass
 class ChatThread:
     id: str
@@ -47,6 +85,7 @@ class ChatThread:
     model: str = ""
     backend_session_id: str = ""
     messages: list[dict[str, Any]] = field(default_factory=list)
+    window_contexts: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -58,6 +97,7 @@ class ChatThread:
             "model": self.model,
             "backend_session_id": self.backend_session_id,
             "messages": list(self.messages),
+            "window_contexts": list(self.window_contexts),
         }
 
     def to_summary(self) -> dict[str, Any]:
@@ -78,6 +118,8 @@ class ChatThread:
             "model": self.model,
             "has_backend_session": bool(self.backend_session_id),
             "message_count": len(self.messages),
+            "window_count": len(self.window_contexts),
+            "window_contexts": list(self.window_contexts),
             "preview": last_preview,
         }
 
@@ -92,6 +134,7 @@ class ChatThread:
             model=str(data.get("model") or ""),
             backend_session_id=str(data.get("backend_session_id") or ""),
             messages=list(data.get("messages") or []),
+            window_contexts=_normalize_window_contexts(data.get("window_contexts")),
         )
 
 
@@ -103,6 +146,7 @@ class ChatStore:
         self.max_threads = max_threads
         self._lock = threading.RLock()
         self._threads: dict[str, ChatThread] = {}
+        self._global_windows: list[dict[str, Any]] = []
         self._active_id: str | None = None
         self._load()
 
@@ -115,6 +159,7 @@ class ChatStore:
                 for item in raw.get("threads", []):
                     t = ChatThread.from_dict(item)
                     self._threads[t.id] = t
+                self._global_windows = _normalize_window_contexts(raw.get("global_windows"))
                 aid = raw.get("active_id")
                 if aid and aid in self._threads:
                     self._active_id = str(aid)
@@ -122,6 +167,7 @@ class ChatStore:
                     self._active_id = self._newest_thread_id_locked()
             except Exception:
                 self._threads = {}
+                self._global_windows = []
                 self._active_id = None
 
     def _save_locked(self) -> None:
@@ -136,6 +182,7 @@ class ChatStore:
 
         payload = {
             "active_id": self._active_id,
+            "global_windows": list(self._global_windows),
             "threads": [
                 t.to_dict()
                 for t in sorted(self._threads.values(), key=lambda t: t.updated_at, reverse=True)
@@ -161,10 +208,10 @@ class ChatStore:
 
     def create_thread(self, driver: str = "agy", model: str = "") -> ChatThread:
         with self._lock:
-            # If the current active thread is already completely empty, reuse it to avoid clutter
+            # If the current active thread is already completely empty (no messages, session, or windows), reuse it
             if self._active_id and self._active_id in self._threads:
                 cur = self._threads[self._active_id]
-                if not cur.messages and not cur.backend_session_id:
+                if not cur.messages and not cur.backend_session_id and not cur.window_contexts:
                     cur.driver = driver
                     cur.model = model
                     cur.updated_at = time.time()
@@ -217,6 +264,26 @@ class ChatStore:
                 self._active_id = self._newest_thread_id_locked()
             self._save_locked()
             return True
+
+    def set_thread_windows(self, thread_id: str, windows: list[dict[str, Any]]) -> bool:
+        with self._lock:
+            tid = thread_id or self._active_id
+            if not tid or tid not in self._threads:
+                return False
+            t = self._threads[tid]
+            t.window_contexts = _normalize_window_contexts(windows)
+            self._save_locked()
+            return True
+
+    def get_global_windows(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return list(self._global_windows)
+
+    def set_global_windows(self, windows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        with self._lock:
+            self._global_windows = _normalize_window_contexts(windows)
+            self._save_locked()
+            return list(self._global_windows)
 
     def append_message(
         self,

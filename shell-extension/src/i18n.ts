@@ -98,6 +98,8 @@ const STRINGS: Record<string, Record<ResolvedLang, string>> = {
   'win.btn.ai': { ja: 'AI', en: 'AI' },
   'win.btn.shared': { ja: 'Shared', en: 'Shared' },
   'win.btn.read': { ja: 'Read', en: 'Read' },
+  'win.btn.global': { ja: '🌐 Global', en: '🌐 Global' },
+  'win.badge.global': { ja: '🌐 GLOBAL', en: '🌐 GLOBAL' },
   'win.btn.min': { ja: '最小化', en: 'Min' },
   'win.btn.unmin': { ja: '復元', en: 'Show' },
   // Handover cards
@@ -165,9 +167,10 @@ const STRINGS: Record<string, Record<ResolvedLang, string>> = {
   'chat.history': { ja: '履歴', en: 'History' },
   'chat.back': { ja: '戻る', en: 'Back' },
   'chat.new': { ja: '新規', en: 'New' },
-  'chat.history_title': { ja: 'チャット履歴', en: 'Chat History' },
-  'chat.history_empty': { ja: '保存されたチャット履歴はまだありません。', en: 'No saved chat threads yet.' },
+  'chat.history_title': { ja: 'セッション履歴', en: 'Sessions' },
+  'chat.history_empty': { ja: '保存されたセッション履歴はまだありません。', en: 'No saved sessions yet.' },
   'chat.history_count': { ja: '{n}件', en: '{n} msgs' },
+  'chat.history_wins': { ja: '🪟 {n}', en: '🪟 {n}' },
   'chat.history_ctx': { ja: '文脈継続可', en: 'Resumable' },
   'chat.welcome_sub': {
     ja: 'AI に渡したウィンドウの並列操作や、隔離コンソールでの作業を指示できます。',

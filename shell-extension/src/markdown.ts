@@ -28,12 +28,15 @@ import {
   measureMathPixels,
   renderMathSvgSync,
 } from './mathRenderer.js';
+import { DEFAULT_DARK_THEME, type SidebarThemePalette } from './theme.js';
 
 export interface MarkdownRenderOptions {
   /** Base UI logical font size in px (10..20, default 12). */
   fontSize?: number;
   /** Available card content width in logical px (helps table & wrap sizing). */
   contentWidth?: number;
+  /** Active GTK/Libadwaita theme palette for inline Pango, code highlight, and MathJax SVGs. */
+  theme?: SidebarThemePalette;
   /** Localized short labels for widget controls. */
   labels?: {
     copy?: string;
@@ -302,29 +305,29 @@ interface TextStyleSpec {
   italic?: boolean;
 }
 
-function resolveStyleSpec(styleClass: string): TextStyleSpec {
+function resolveStyleSpec(styleClass: string, theme: SidebarThemePalette): TextStyleSpec {
   switch (styleClass) {
     case 'muta-md-h1':
-      return { styleClass, colorHex: '#93c5fd', fontScale: 1.18, bold: true };
+      return { styleClass, colorHex: theme.fgHeadingHex, fontScale: 1.18, bold: true };
     case 'muta-md-h2':
-      return { styleClass, colorHex: '#7dd3fc', fontScale: 1.08, bold: true };
+      return { styleClass, colorHex: theme.fgHeadingHex, fontScale: 1.08, bold: true };
     case 'muta-md-h3':
-      return { styleClass, colorHex: '#bae6fd', fontScale: 1.0, bold: true };
+      return { styleClass, colorHex: theme.fgHeadingHex, fontScale: 1.0, bold: true };
     case 'muta-md-h4':
-      return { styleClass, colorHex: '#cbd5e1', fontScale: 0.96, bold: true };
+      return { styleClass, colorHex: theme.fgSecondaryHex, fontScale: 0.96, bold: true };
     case 'muta-md-h5':
     case 'muta-md-h6':
-      return { styleClass, colorHex: '#94a3b8', fontScale: 0.92, bold: true };
+      return { styleClass, colorHex: theme.fgMutedHex, fontScale: 0.92, bold: true };
     case 'muta-md-quote-text':
-      return { styleClass, colorHex: '#cbd5e1', fontScale: 0.92, italic: true };
+      return { styleClass, colorHex: theme.fgSecondaryHex, fontScale: 0.92, italic: true };
     case 'muta-md-table-cell':
-      return { styleClass, colorHex: '#e2e8f0', fontScale: 0.92 };
+      return { styleClass, colorHex: theme.fgHex, fontScale: 0.92 };
     case 'muta-md-table-head-text':
-      return { styleClass, colorHex: '#f1f5f9', fontScale: 0.92, bold: true };
+      return { styleClass, colorHex: theme.fgHeadingHex, fontScale: 0.92, bold: true };
     case 'muta-md-task-done':
-      return { styleClass, colorHex: '#94a3b8', fontScale: 1.0 };
+      return { styleClass, colorHex: theme.fgMutedHex, fontScale: 1.0 };
     default:
-      return { styleClass, colorHex: '#e2e8f0', fontScale: 1.0 };
+      return { styleClass, colorHex: theme.fgHex, fontScale: 1.0 };
   }
 }
 
@@ -335,12 +338,12 @@ function resolveStyleSpec(styleClass: string): TextStyleSpec {
  *   lazy-loading MathJax once and upgrading in-place when ready.
  */
 function makeRichTextWidget(raw: string, styleClass: string, opts: Required<MarkdownRenderOptions>): any {
-  const parsed = parseInlineMarkdown(raw);
+  const parsed = parseInlineMarkdown(raw, opts.theme);
   if (parsed.complexMaths.length === 0) {
     return makeSimpleMarkupLabel(parsed.pangoMarkup, raw, styleClass);
   }
 
-  const spec = resolveStyleSpec(styleClass);
+  const spec = resolveStyleSpec(styleClass, opts.theme);
   const effLogicalFont = opts.fontSize * spec.fontScale;
 
   const buildInlineContent = (): any => {
@@ -426,7 +429,9 @@ interface AutoHScrollHandle {
  * hidden (`EXTERNAL`, 0px height) whenever the content fits, and only reveals
  * it (`ALWAYS`) when `hadjustment.upper > page_size + 2` (or child natural width
  * exceeds allocation width). Works around GNOME Shell's St.ScrollView showing
- * horizontal scrollbars unnecessarily under `AUTOMATIC`.
+ * horizontal scrollbars unnecessarily under `AUTOMATIC`, and keeps built-in
+ * `enable_mouse_scrolling` disabled so vertical wheel/touchpad scroll events
+ * always propagate smoothly to the parent Chat ScrollView instead of snagging.
  */
 function createAutoHScrollView(
   child: any,
@@ -435,6 +440,7 @@ function createAutoHScrollView(
   const scroll = new St.ScrollView({
     style_class: 'muta-md-hscroll',
     x_expand: true,
+    reactive: true,
     hscrollbar_policy: St.PolicyType.EXTERNAL,
     vscrollbar_policy: St.PolicyType.NEVER,
     overlay_scrollbars: false,
@@ -446,6 +452,50 @@ function createAutoHScrollView(
   let lastOverflow: boolean | null = null;
   let syncIdleId = 0;
 
+  // Handle ONLY intentional horizontal scrolling (left/right, Shift+wheel, or horizontal
+  // smooth swipe) on hadjustment; let all vertical scrolling propagate to parent chat ScrollView.
+  scroll.connect('scroll-event', (_actor: any, event: any) => {
+    if (lockedNever || !lastOverflow) {
+      return Clutter.EVENT_PROPAGATE;
+    }
+    const adj = scroll.hadjustment;
+    if (!adj) return Clutter.EVENT_PROPAGATE;
+    const upper = Number(adj.upper ?? 0);
+    const pageSize = Number(adj.page_size ?? 0);
+    const maxVal = Math.max(0, upper - pageSize);
+    if (maxVal <= 1) return Clutter.EVENT_PROPAGATE;
+
+    const step = Math.max(24, Number(adj.step_increment ?? 0) || 40);
+    const dir = event.get_scroll_direction?.();
+    const state = Number(event.get_state?.() ?? 0);
+    const shiftHeld = (state & Clutter.ModifierType.SHIFT_MASK) !== 0;
+
+    let deltaPx = 0;
+    if (dir === Clutter.ScrollDirection.LEFT) {
+      deltaPx = -step;
+    } else if (dir === Clutter.ScrollDirection.RIGHT) {
+      deltaPx = step;
+    } else if (dir === Clutter.ScrollDirection.UP && shiftHeld) {
+      deltaPx = -step;
+    } else if (dir === Clutter.ScrollDirection.DOWN && shiftHeld) {
+      deltaPx = step;
+    } else if (dir === Clutter.ScrollDirection.SMOOTH) {
+      const [dx, dy] = event.get_scroll_delta?.() ?? [0, 0];
+      if (shiftHeld && Math.abs(dy) > 0.001) {
+        deltaPx = dy * step;
+      } else if (Math.abs(dx) > 0.001 && Math.abs(dx) > Math.abs(dy) * 1.15) {
+        deltaPx = dx * step;
+      } else {
+        return Clutter.EVENT_PROPAGATE;
+      }
+    } else {
+      return Clutter.EVENT_PROPAGATE;
+    }
+
+    adj.value = Math.max(0, Math.min(maxVal, Number(adj.value ?? 0) + deltaPx));
+    return Clutter.EVENT_STOP;
+  });
+
   const applySync = () => {
     syncIdleId = 0;
     if (scroll.is_destroyed?.() || child.is_destroyed?.()) return;
@@ -453,7 +503,6 @@ function createAutoHScrollView(
       if (scroll.hscrollbar_policy !== St.PolicyType.NEVER) {
         scroll.hscrollbar_policy = St.PolicyType.NEVER;
       }
-      scroll.enable_mouse_scrolling = false;
       return;
     }
 
@@ -480,7 +529,6 @@ function createAutoHScrollView(
     if (scroll.hscrollbar_policy !== targetPolicy) {
       scroll.hscrollbar_policy = targetPolicy;
     }
-    scroll.enable_mouse_scrolling = overflowing;
     onOverflowChanged?.(overflowing);
   };
 
@@ -523,7 +571,6 @@ function createAutoHScrollView(
       lastOverflow = null;
       if (locked) {
         scroll.hscrollbar_policy = St.PolicyType.NEVER;
-        scroll.enable_mouse_scrolling = false;
         onOverflowChanged?.(false);
       } else {
         scroll.hscrollbar_policy = St.PolicyType.EXTERNAL;
@@ -591,7 +638,7 @@ function buildDisplayMathBlock(tex: string, opts: Required<MarkdownRenderOptions
     if (!entry || !entry.ok) {
       return buildFallback();
     }
-    const handle = getMathRsvgHandle(entry, '#f1f5f9');
+    const handle = getMathRsvgHandle(entry, opts.theme.mathFgHex);
     if (!handle) {
       return buildFallback();
     }
@@ -700,7 +747,7 @@ function buildCodeBlock(lang: string, content: string, opts: Required<MarkdownRe
   const hscroll = createAutoHScrollView(codeWrapBox);
 
   const applyHighlight = () => {
-    const highlighted = highlightCodeToPangoSync(content, lang);
+    const highlighted = highlightCodeToPangoSync(content, lang, opts.theme.isDark);
     if (!highlighted) return;
     try {
       codeLabel.clutter_text.set_markup(highlighted);
@@ -955,6 +1002,7 @@ export function renderMarkdownWidget(markdown: string, options: MarkdownRenderOp
   const opts: Required<MarkdownRenderOptions> = {
     fontSize: Math.max(10, Math.min(20, Math.round(options.fontSize || 12))),
     contentWidth: Math.max(200, Math.round(options.contentWidth || 320)),
+    theme: options.theme || DEFAULT_DARK_THEME,
     labels: {
       copy: options.labels?.copy || 'Copy',
       copied: options.labels?.copied || 'Copied ✓',

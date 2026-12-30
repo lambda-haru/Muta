@@ -943,8 +943,17 @@ class MutaSettingsWindow(Adw.ApplicationWindow):
                 grp_dirs.add(row)
         page.add(grp_dirs)
 
-        # Network & Clipboard
+        # Console, Network & Clipboard
         grp_io = Adw.PreferencesGroup(title=self._t("pol.group.io"))
+        grp_io.add(
+            self._make_combo_row(
+                self._t("pol.cmd_default.title"),
+                self._decision_options(),
+                str(console.get("default_command", "allow")),
+                lambda v: (console.__setitem__("default_command", v), self._save_policy()),
+                subtitle=self._t("pol.cmd_default.sub"),
+            )
+        )
         grp_io.add(
             self._make_combo_row(
                 self._t("pol.net.title"),
@@ -974,14 +983,6 @@ class MutaSettingsWindow(Adw.ApplicationWindow):
         # Progressive Disclosure: Advanced Rules (Commands & GUI Input)
         grp_adv = Adw.PreferencesGroup()
         exp = Adw.ExpanderRow(title=self._t("pol.adv.title"), subtitle=self._t("pol.adv.sub"))
-        exp.add_row(
-            self._make_combo_row(
-                self._t("pol.cmd_default.title"),
-                self._decision_options(),
-                str(console.get("default_command", "allow")),
-                lambda v: (console.__setitem__("default_command", v), self._save_policy()),
-            )
-        )
         exp.add_row(
             self._make_spin_row(
                 self._t("pol.cmd_timeout.title"),
