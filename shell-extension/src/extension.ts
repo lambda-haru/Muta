@@ -132,6 +132,9 @@ export default class MutaExtension extends Extension {
         this._sidebar?.setPolicy(pol);
         this._updateIndicator();
       },
+      onInstructionsChanged: (inst) => {
+        this._sidebar?.setInstructions(inst);
+      },
       onChatMessage: (role, text, meta) => this._sidebar?.appendChatMessage(role, text, meta),
       onBoostStateChanged: (active, paused) => {
         this._boostActive = active;

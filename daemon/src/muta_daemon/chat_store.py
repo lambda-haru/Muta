@@ -17,6 +17,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from .instructions import ChatThreadInstructions
 from .policy import write_private_text
 
 
@@ -86,6 +87,7 @@ class ChatThread:
     backend_session_id: str = ""
     messages: list[dict[str, Any]] = field(default_factory=list)
     window_contexts: list[dict[str, Any]] = field(default_factory=list)
+    instructions: ChatThreadInstructions = field(default_factory=ChatThreadInstructions)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -98,6 +100,7 @@ class ChatThread:
             "backend_session_id": self.backend_session_id,
             "messages": list(self.messages),
             "window_contexts": list(self.window_contexts),
+            "instructions": self.instructions.to_dict(),
         }
 
     def to_summary(self) -> dict[str, Any]:
@@ -120,6 +123,8 @@ class ChatThread:
             "message_count": len(self.messages),
             "window_count": len(self.window_contexts),
             "window_contexts": list(self.window_contexts),
+            "has_custom_instructions": self.instructions.has_customizations(),
+            "instructions": self.instructions.to_dict(),
             "preview": last_preview,
         }
 
@@ -135,6 +140,7 @@ class ChatThread:
             backend_session_id=str(data.get("backend_session_id") or ""),
             messages=list(data.get("messages") or []),
             window_contexts=_normalize_window_contexts(data.get("window_contexts")),
+            instructions=ChatThreadInstructions.from_dict(data.get("instructions"), strict=False),
         )
 
 
@@ -208,10 +214,15 @@ class ChatStore:
 
     def create_thread(self, driver: str = "agy", model: str = "") -> ChatThread:
         with self._lock:
-            # If the current active thread is already completely empty (no messages, session, or windows), reuse it
+            # If the current active thread is already completely empty (no messages, session, windows, or custom instructions), reuse it
             if self._active_id and self._active_id in self._threads:
                 cur = self._threads[self._active_id]
-                if not cur.messages and not cur.backend_session_id and not cur.window_contexts:
+                if (
+                    not cur.messages
+                    and not cur.backend_session_id
+                    and not cur.window_contexts
+                    and not cur.instructions.has_customizations()
+                ):
                     cur.driver = driver
                     cur.model = model
                     cur.updated_at = time.time()
@@ -274,6 +285,25 @@ class ChatStore:
             t.window_contexts = _normalize_window_contexts(windows)
             self._save_locked()
             return True
+
+    def set_thread_instructions(
+        self,
+        thread_id: str,
+        instructions: ChatThreadInstructions | dict[str, Any],
+    ) -> dict[str, Any] | None:
+        with self._lock:
+            tid = thread_id or self._active_id
+            if not tid or tid not in self._threads:
+                return None
+            parsed = (
+                instructions
+                if isinstance(instructions, ChatThreadInstructions)
+                else ChatThreadInstructions.from_dict(instructions, strict=True)
+            )
+            t = self._threads[tid]
+            t.instructions = parsed
+            self._save_locked()
+            return t.instructions.to_dict()
 
     def get_global_windows(self) -> list[dict[str, Any]]:
         with self._lock:

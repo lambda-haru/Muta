@@ -590,6 +590,74 @@ StScrollView.muta-body-scroll StScrollBar > .vhandle {
   transition-duration: 150ms;
 }
 
+.muta-inst-pill {
+  border-radius: 999px;
+  padding: 3px 9px;
+  font-size: 0.84em;
+  font-weight: 600;
+  transition-duration: 150ms;
+}
+
+.muta-inst-section-head {
+  spacing: 6px;
+}
+
+.muta-inst-mini-btn {
+  border-radius: 6px;
+  padding: 2px 7px;
+  font-size: 0.78em;
+  font-weight: 600;
+  transition-duration: 150ms;
+}
+
+.muta-inst-rules-scroll {
+  max-height: 120px;
+}
+
+.muta-inst-rule-row {
+  spacing: 6px;
+}
+
+.muta-inst-check-off {
+  font-size: 0.92em;
+}
+
+.muta-inst-tag {
+  border-radius: 999px;
+  padding: 1px 6px;
+  font-size: 0.75em;
+  font-weight: 700;
+}
+
+.muta-inst-empty-btn {
+  background-color: transparent;
+  border-radius: 8px;
+  padding: 5px 7px;
+  transition-duration: 150ms;
+}
+
+.muta-inst-empty-label {
+  font-size: 0.84em;
+}
+
+.muta-inst-status-label {
+  font-size: 0.76em;
+}
+
+.muta-inst-entry-scroll {
+  border-radius: 8px;
+  min-height: 54px;
+  max-height: 112px;
+}
+
+.muta-inst-entry {
+  background-color: transparent;
+  border: none;
+  box-shadow: none;
+  padding: 6px 8px;
+  font-size: 0.88em;
+}
+
 .muta-picker-effort-box {
   padding-top: 6px;
   spacing: 5px;
@@ -1523,6 +1591,83 @@ StScrollView.muta-body-scroll StScrollBar > .vhandle:active {
   color: #ffffff;
 }
 
+.muta-inst-pill {
+  background-color: rgba(255, 255, 255, 0.08);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  color: rgba(255, 255, 255, 0.88);
+}
+
+.muta-inst-pill:hover {
+  background-color: rgba(255, 255, 255, 0.14);
+  color: #ffffff;
+}
+
+.muta-inst-pill-active {
+  background-color: st-transparentize(-st-accent-color, 0.82);
+  border: 1px solid st-transparentize(-st-accent-color, 0.55);
+  color: st-mix(-st-accent-color, #ffffff, 65%);
+}
+
+.muta-inst-pill-active:hover {
+  background-color: st-transparentize(-st-accent-color, 0.72);
+  color: #ffffff;
+}
+
+.muta-inst-mini-btn {
+  background-color: rgba(255, 255, 255, 0.08);
+  border: 1px solid transparent;
+  color: rgba(255, 255, 255, 0.76);
+}
+
+.muta-inst-mini-btn:hover {
+  background-color: rgba(255, 255, 255, 0.15);
+  color: #ffffff;
+}
+
+.muta-inst-mini-btn-active {
+  background-color: rgba(246, 97, 81, 0.25);
+  border-color: rgba(246, 97, 81, 0.55);
+  color: #ffb4ab;
+}
+
+.muta-inst-check-off {
+  color: rgba(255, 255, 255, 0.48);
+}
+
+.muta-inst-tag {
+  background-color: rgba(255, 255, 255, 0.1);
+  color: rgba(255, 255, 255, 0.72);
+}
+
+.muta-inst-tag-boost {
+  background-color: rgba(248, 228, 92, 0.14);
+  color: rgba(248, 228, 92, 0.72);
+}
+
+.muta-inst-tag-boost-on {
+  background-color: rgba(248, 228, 92, 0.28);
+  color: #f8e45c;
+}
+
+.muta-inst-empty-btn:hover {
+  background-color: rgba(255, 255, 255, 0.08);
+}
+
+.muta-inst-empty-label,
+.muta-inst-status-label {
+  color: rgba(255, 255, 255, 0.58);
+}
+
+.muta-inst-entry-scroll {
+  background-color: rgba(0, 0, 0, 0.24);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+}
+
+.muta-inst-entry {
+  color: #f6f6f7;
+  caret-color: #ffffff;
+}
+
 .muta-picker-effort-box {
   border-top: 1px solid rgba(255, 255, 255, 0.1);
 }
@@ -2439,6 +2584,82 @@ StScrollView.muta-md-hscroll StScrollBar > .hhandle:hover {
   background-color: st-transparentize(-st-accent-color, 0.78);
 }
 
+.muta-theme-light .muta-inst-pill {
+  background-color: rgba(0, 0, 6, 0.06);
+  border: 1px solid rgba(0, 0, 6, 0.08);
+  color: #222226;
+}
+
+.muta-theme-light .muta-inst-pill:hover {
+  background-color: rgba(0, 0, 6, 0.11);
+  color: #18181b;
+}
+
+.muta-theme-light .muta-inst-pill-active {
+  background-color: st-transparentize(-st-accent-color, 0.86);
+  border: 1px solid st-transparentize(-st-accent-color, 0.56);
+  color: st-darken(-st-accent-color, 10%);
+}
+
+.muta-theme-light .muta-inst-pill-active:hover {
+  background-color: st-transparentize(-st-accent-color, 0.78);
+}
+
+.muta-theme-light .muta-inst-mini-btn {
+  background-color: rgba(0, 0, 6, 0.06);
+  border: 1px solid transparent;
+  color: rgba(0, 0, 6, 0.72);
+}
+
+.muta-theme-light .muta-inst-mini-btn:hover {
+  background-color: rgba(0, 0, 6, 0.12);
+  color: #18181b;
+}
+
+.muta-theme-light .muta-inst-mini-btn-active {
+  background-color: rgba(192, 28, 40, 0.14);
+  border-color: rgba(192, 28, 40, 0.45);
+  color: #a51d2d;
+}
+
+.muta-theme-light .muta-inst-check-off {
+  color: rgba(0, 0, 6, 0.42);
+}
+
+.muta-theme-light .muta-inst-tag {
+  background-color: rgba(0, 0, 6, 0.08);
+  color: rgba(0, 0, 6, 0.65);
+}
+
+.muta-theme-light .muta-inst-tag-boost {
+  background-color: rgba(156, 110, 3, 0.12);
+  color: #815c02;
+}
+
+.muta-theme-light .muta-inst-tag-boost-on {
+  background-color: rgba(156, 110, 3, 0.22);
+  color: #6b4c00;
+}
+
+.muta-theme-light .muta-inst-empty-btn:hover {
+  background-color: rgba(0, 0, 6, 0.06);
+}
+
+.muta-theme-light .muta-inst-empty-label,
+.muta-theme-light .muta-inst-status-label {
+  color: rgba(0, 0, 6, 0.54);
+}
+
+.muta-theme-light .muta-inst-entry-scroll {
+  background-color: rgba(0, 0, 6, 0.04);
+  border: 1px solid rgba(0, 0, 6, 0.14);
+}
+
+.muta-theme-light .muta-inst-entry {
+  color: #18181b;
+  caret-color: #18181b;
+}
+
 .muta-theme-light .muta-picker-effort-box {
   border-top: 1px solid rgba(0, 0, 6, 0.09);
 }
@@ -2712,6 +2933,7 @@ StScrollView.muta-md-hscroll StScrollBar > .hhandle:hover {
 .muta-theme-dark.muta-theme-hc .muta-entry,
 .muta-theme-dark.muta-theme-hc .muta-btn,
 .muta-theme-dark.muta-theme-hc .muta-picker-panel,
+.muta-theme-dark.muta-theme-hc .muta-inst-entry-scroll,
 .muta-quick-menu.muta-theme-dark.muta-theme-hc,
 .muta-context-overlay.muta-theme-dark.muta-theme-hc {
   border-color: rgba(255, 255, 255, 0.45);
@@ -2750,6 +2972,7 @@ StScrollView.muta-md-hscroll StScrollBar > .hhandle:hover {
 .muta-theme-light.muta-theme-hc .muta-entry,
 .muta-theme-light.muta-theme-hc .muta-btn,
 .muta-theme-light.muta-theme-hc .muta-picker-panel,
+.muta-theme-light.muta-theme-hc .muta-inst-entry-scroll,
 .muta-quick-menu.muta-theme-light.muta-theme-hc,
 .muta-context-overlay.muta-theme-light.muta-theme-hc {
   border-color: rgba(0, 0, 6, 0.45);

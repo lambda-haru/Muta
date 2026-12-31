@@ -37,6 +37,13 @@ from .errors import (
     ERR_PERMISSION_DENIED,
     MutaError,
 )
+from .instructions import (
+    ChatThreadInstructions,
+    InstructionsEngine,
+    compose_prompt,
+    driver_kind_for,
+    get_builtin_system_prompt,
+)
 from .policy import PolicyEngine, format_shortcut_keys, is_hard_protected_app
 from .power import PowerManager
 from .sandbox_app import SandboxAppManager
@@ -235,6 +242,23 @@ DAEMON_INTROSPECTION_XML = f"""
       <arg type='s' name='windows_json' direction='in'/>
       <arg type='b' name='ok' direction='out'/>
     </method>
+    <method name='SetChatInstructions'>
+      <arg type='s' name='thread_id' direction='in'/>
+      <arg type='s' name='instructions_json' direction='in'/>
+      <arg type='b' name='ok' direction='out'/>
+    </method>
+    <method name='GetInstructions'>
+      <arg type='s' name='instructions_json' direction='out'/>
+    </method>
+    <method name='UpdateInstructions'>
+      <arg type='s' name='instructions_json' direction='in'/>
+      <arg type='b' name='ok' direction='out'/>
+    </method>
+    <method name='PreviewInstructions'>
+      <arg type='b' name='boost_active' direction='in'/>
+      <arg type='s' name='thread_id' direction='in'/>
+      <arg type='s' name='preview_json' direction='out'/>
+    </method>
     <method name='GetGlobalWindows'>
       <arg type='s' name='windows_json' direction='out'/>
     </method>
@@ -324,6 +348,9 @@ DAEMON_INTROSPECTION_XML = f"""
     <signal name='PolicyChanged'>
       <arg type='s' name='policy_json'/>
     </signal>
+    <signal name='InstructionsChanged'>
+      <arg type='s' name='instructions_json'/>
+    </signal>
     <signal name='ChatMessagePosted'>
       <arg type='s' name='role'/>
       <arg type='s' name='text'/>
@@ -401,6 +428,10 @@ _PRIVILEGED_DBUS_METHODS: frozenset[str] = frozenset({
     "SelectChatThread",
     "DeleteChatThread",
     "SetChatWindows",
+    "SetChatInstructions",
+    "GetInstructions",
+    "UpdateInstructions",
+    "PreviewInstructions",
     "SetGlobalWindows",
 })
 
@@ -445,12 +476,16 @@ class MutaDaemonService:
         self,
         *,
         policy: PolicyEngine | None = None,
+        instructions: InstructionsEngine | None = None,
         audit: AuditLogger | None = None,
         chat_store_path: Path | None = None,
         use_bwrap: bool = True,
         enforce_dbus_caller_auth: bool = True,
     ) -> None:
         self.policy = policy or PolicyEngine()
+        self.instructions = instructions or InstructionsEngine(
+            path=self.policy.path.parent / "instructions.toml"
+        )
         self.audit = audit or AuditLogger()
         self.chats = ChatStore(path=chat_store_path)
         self.console = ConsoleManager(self.policy, self.audit, use_bwrap=use_bwrap)
@@ -486,6 +521,7 @@ class MutaDaemonService:
 
         self.policy.add_listener(self._emit_policy_changed)
         self.policy.add_listener(self._sync_agent_from_policy)
+        self.instructions.add_listener(self._emit_instructions_changed)
         # Apply any persisted agent driver/model/base_url/timeout from policy.toml
         self._sync_agent_from_policy(self.policy.config)
         # Wire native Muta tool executor for all direct API drivers
@@ -1779,6 +1815,34 @@ class MutaDaemonService:
         except Exception:
             pass
 
+    def _instructions_payload_dict(self, cfg: Any | None = None) -> dict[str, Any]:
+        active_cfg = cfg if cfg is not None else self.instructions.config
+        drv_name = self.agents.active_name
+        drv_kind = driver_kind_for(drv_name)
+        return {
+            **active_cfg.to_dict(),
+            "driver_name": drv_name,
+            "driver_kind": drv_kind,
+            "builtin_system_prompt": get_builtin_system_prompt(drv_kind),
+            "builtin_cli_system_prompt": get_builtin_system_prompt("cli"),
+            "builtin_api_system_prompt": get_builtin_system_prompt("api"),
+        }
+
+    def _emit_instructions_changed(self, cfg: Any) -> None:
+        if self._conn is None:
+            return
+        payload = json.dumps(self._instructions_payload_dict(cfg), ensure_ascii=False)
+        try:
+            self._conn.emit_signal(
+                None,
+                DAEMON_OBJ_PATH,
+                DAEMON_IFACE,
+                "InstructionsChanged",
+                GLib.Variant("(s)", (payload,)),
+            )
+        except Exception:
+            pass
+
     def _emit_chat_message(self, role: str, text: str, meta: dict[str, Any]) -> None:
         if self._conn is not None:
             try:
@@ -1796,7 +1860,14 @@ class MutaDaemonService:
         self, _conn: Any, _sender: str, _path: str, _iface: str, _sig: str, params: GLib.Variant
     ) -> None:
         text, attached_ids = params.unpack()
-        self.agents.active().submit(str(text), [int(x) for x in attached_ids], self._emit_chat_message)
+        drv = self.agents.active()
+        thread = self.chats.ensure_active(driver=self.agents.active_name, model=drv.get_model())
+        drv.set_prompt_context(
+            self.instructions.config,
+            thread.instructions,
+            boost_active=self._boost_active,
+        )
+        drv.submit(str(text), [int(x) for x in attached_ids], self._emit_chat_message)
 
     def _on_compositor_approval_resolved(
         self, _conn: Any, _sender: str, _path: str, _iface: str, _sig: str, params: GLib.Variant
@@ -2184,6 +2255,11 @@ class MutaDaemonService:
                 model=drv.get_model(),
             )
             drv.set_session_context(backend_sid, prior_messages)
+            drv.set_prompt_context(
+                self.instructions.config,
+                thread.instructions,
+                boost_active=self._boost_active,
+            )
 
             def _on_thread_msg(role: str, msg_text: str, meta: dict[str, Any]) -> None:
                 enriched = {**meta, "thread_id": thread_id}
@@ -2211,6 +2287,7 @@ class MutaDaemonService:
             d["agent"]["driver"] = drv_name
             d["agent"]["model"] = self.agents.active().get_model()
             self.policy.update_from_dict(d)
+            self._emit_instructions_changed(self.instructions.config)
             return GLib.Variant("(b)", (True,))
 
         if method == "GetAgentDriver":
@@ -2289,6 +2366,78 @@ class MutaDaemonService:
                 raise MutaError(ERR_INVALID_ARGUMENT, "windows_json must be a JSON array")
             ok = self.chats.set_thread_windows(tid, parsed)
             return GLib.Variant("(b)", (ok,))
+
+        if method == "SetChatInstructions":
+            tid = str(args[0]).strip()
+            raw_inst = str(args[1] or "{}")
+            try:
+                parsed = json.loads(raw_inst)
+                saved = self.chats.set_thread_instructions(tid, parsed)
+            except (json.JSONDecodeError, ValueError) as exc:
+                raise MutaError(ERR_INVALID_ARGUMENT, f"Invalid thread instructions: {exc}") from exc
+            if saved is None:
+                return GLib.Variant("(b)", (False,))
+            self.audit.log(
+                "instructions",
+                "set_thread",
+                "allow",
+                actor="user",
+                detail={
+                    "thread_id": tid,
+                    "disable_global": bool(saved.get("disable_global")),
+                    "override_count": len(saved.get("rule_overrides") or {}),
+                    "has_custom_text": bool(str(saved.get("custom_text") or "").strip()),
+                },
+            )
+            return GLib.Variant("(b)", (True,))
+
+        if method == "GetInstructions":
+            payload = self._instructions_payload_dict()
+            return GLib.Variant("(s)", (json.dumps(payload, ensure_ascii=False),))
+
+        if method == "UpdateInstructions":
+            raw_json = str(args[0] or "{}")
+            try:
+                parsed = json.loads(raw_json)
+                cfg = self.instructions.update_from_dict(parsed)
+            except (json.JSONDecodeError, ValueError) as exc:
+                raise MutaError(ERR_INVALID_ARGUMENT, f"Invalid instructions config: {exc}") from exc
+            self.audit.log(
+                "instructions",
+                "update",
+                "allow",
+                actor="user",
+                detail={
+                    "system_prompt_mode": cfg.system_prompt_mode,
+                    "rule_count": len(cfg.rules),
+                    "enabled_count": sum(1 for r in cfg.rules if r.enabled),
+                    "total_bytes": cfg.total_bytes(),
+                },
+            )
+            return GLib.Variant("(b)", (True,))
+
+        if method == "PreviewInstructions":
+            boost_flag = bool(args[0])
+            tid = str(args[1] or "").strip()
+            thread_inst: ChatThreadInstructions | None = None
+            attached_ids: list[int] = []
+            if tid:
+                tdict = self.chats.get_thread(tid)
+                if tdict is not None:
+                    thread_inst = ChatThreadInstructions.from_dict(tdict.get("instructions"), strict=False)
+                    attached_ids = [
+                        int(w["window_id"])
+                        for w in (tdict.get("window_contexts") or [])
+                        if isinstance(w, dict) and w.get("window_id")
+                    ]
+            composed = compose_prompt(
+                self.instructions.config,
+                attached_window_ids=attached_ids,
+                driver_kind=driver_kind_for(self.agents.active_name),
+                thread_instructions=thread_inst,
+                boost_active=boost_flag,
+            )
+            return GLib.Variant("(s)", (json.dumps(composed.to_preview_dict(), ensure_ascii=False),))
 
         if method == "GetGlobalWindows":
             return GLib.Variant("(s)", (json.dumps(self.chats.get_global_windows(), ensure_ascii=False),))

@@ -1,6 +1,6 @@
 # Muta — AI-Integrated Wayland Desktop Environment
 
-[![Version](https://img.shields.io/badge/version-0.5.0-blue.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.6.0-blue.svg)](CHANGELOG.md)
 [![License: GPL v2+](https://img.shields.io/badge/License-GPLv2%2B-green.svg)](LICENSE)
 [![GNOME / Mutter](https://img.shields.io/badge/Mutter%20%2F%20GNOME%20Shell-50.1-informational.svg)](patches/mutter/)
 
@@ -8,7 +8,7 @@
 
 **Muta** is a 4-layer, Mutter 50.1-based Wayland desktop environment for Linux where a **human (`seat0`)** and an **AI agent (`seat1`)** collaborate on the same desktop in parallel—without fighting over the mouse cursor, keyboard focus, or IME.
 
-> **Status (`v0.5.0`)**: Early public preview targeting **GNOME Shell / Mutter 50.1 (Wayland)**. Muta installs into an isolated prefix (`/opt/muta`) and registers its own GDM Wayland session (`Muta AI Desktop (Wayland)`), leaving your stock Ubuntu/GNOME session completely untouched.
+> **Status (`v0.6.0`)**: Early public preview targeting **GNOME Shell / Mutter 50.1 (Wayland)**. Muta installs into an isolated prefix (`/opt/muta`) and registers its own GDM Wayland session (`Muta AI Desktop (Wayland)`), leaving your stock Ubuntu/GNOME session completely untouched.
 
 ---
 
@@ -29,8 +29,8 @@
   - Handing over high-privilege apps (Nautilus or terminal emulators such as Ptyxis) automatically detects the current directory (via `org.freedesktop.FileManager1` D-Bus / `/proc` / AT-SPI2) and seamlessly replaces the window with a **directory-scoped `bwrap` sandbox** (RW or RO): the original window is completely hidden at the compositor level (`inhibit_mapped` + `hide_from_window_list`, keeping Dock at a single window), survives screen lock/suspend, mirrors cleanly into `console_exec`, masks sensitive `$HOME` credential directories (`.ssh`, `.gnupg`, `.aws`, etc.), and checks for running foreground commands on reclaim.
 - **Native GNOME Shell Sidebar, Power Controls & Standalone GTK4/libadwaita Settings**
   - Right-edge overlay/push sidebar revealed via **cursor push pressure (`Meta.Barrier` + `PressureBarrier`)** or the top-bar `Muta` indicator, including **Clamshell (keep-awake)** and **Display Off** controls (screen turns off while AI keeps running, waking instantly on human `seat0` input).
-  - Three tabs (**Windows** with live previews, **Console**, **Chat** with Markdown, thread history, IME-safe multi-line composer, and separated model + thinking-level selectors) with live English/Japanese UI switching, font scaling, and width adjustment.
-  - Standalone **`muta-settings`** app (hard-protected from AI read/input/handover) for policies, folder rules, command regex rules, Boost sandbox policy, sandbox masking, and AI platform selection (`agy`, `codex`, `claude`, `gemini-api`, `claude-api`, `openai-compat`, `mock`).
+  - Three tabs (**Windows** with live previews, **Console**, **Chat** with Markdown, thread history, IME-safe multi-line composer, separated model + thinking-level selectors, and a per-chat custom instructions drawer) with live English/Japanese UI switching, font scaling, and width adjustment.
+  - Standalone **`muta-settings`** app (hard-protected from AI read/input/handover) for policies, folder rules, command regex rules, Boost sandbox policy, sandbox masking, AI platform selection (`agy`, `codex`, `claude`, `gemini-api`, `claude-api`, `openai-compat`, `mock`), and **Custom Instructions**.
 - **Standard MCP Server (`muta-mcp`)**
   - Exposes structured AT-SPI2 observation (with unconditional password field redaction), window capture (including composited right-click popups), batched GUI actions (`desktop_batch_actions`), isolated console execution, Boost full-desktop tools, approval prompts, and real-time `notifications/resources/updated` pushes over stdio MCP.
 
@@ -84,7 +84,7 @@ flowchart TB
 
 ```text
 Muta/
-├── VERSION                # Single source of truth for SemVer (currently 0.5.0)
+├── VERSION                # Single source of truth for SemVer (currently 0.6.0)
 ├── CHANGELOG.md           # Release history
 ├── LICENSE                # GNU General Public License v2.0 or later
 ├── docs/
@@ -239,6 +239,20 @@ To connect any external MCP-compatible client directly to Muta's Layer 4 MCP ser
   }
 }
 ```
+
+### Custom Instructions (Sidebar Chat)
+
+Manage reusable custom instructions across all Sidebar Chat backends (CLI: `agy`, `codex`, `claude`; API: `gemini-api`, `claude-api`, `openai-compat`) at both global and per-thread scopes:
+
+- **Global Rules (`muta-settings` → Custom Instructions)**:
+  - Create multiple named rules with independent ON/OFF toggles and explicit top-to-bottom ordering.
+  - Scope each rule to **Always (Global)** or **Boost Mode Only** so Boost-specific guardrails activate automatically while Boost Mode is enabled.
+  - Stored separately from `policy.toml` in `~/.config/muta/instructions.toml` (`0600` permissions, mtime hot-reload, 64 KB total limit), unaffected by policy profile switches and excluded from sandboxed agent `GetPolicy` calls so disabled/draft rules stay private.
+  - Includes a live **Effective Prompt Preview** (Normal / Boost toggle), an **Advanced** selector for Muta's built-in system prompt (**Append** / **Replace** / **Disable**, always preserving dynamic window/Boost context), and a viewer/copy dialog for the built-in prompt.
+- **Per-Chat-Thread Overrides (Sidebar Chat composer → `Rules` pill)**:
+  - Opens an inline drawer directly above the composer to mute/reset global rules, toggle individual global rules as live deltas (newly added global rules continue to propagate automatically), and add a **chat-specific multi-line addendum** (Enter inserts newline, auto-saved on blur/close/send).
+- **Per-Driver Injection**:
+  - Direct API drivers inject into their native system prompt field; `claude` uses `--append-system-prompt`, `codex` uses `-c developer_instructions=...`, and `agy` injects dynamically per turn so mid-conversation changes and Boost toggles take effect immediately.
 
 ### Sandboxed GUI Handover Support Scope
 

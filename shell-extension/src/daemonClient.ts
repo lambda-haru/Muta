@@ -1,7 +1,14 @@
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 
-import type { BoostSandboxMode, PolicyConfig, PolicyProfile, WindowContextEntry } from './types.js';
+import type {
+  BoostSandboxMode,
+  ChatThreadInstructions,
+  InstructionsConfig,
+  PolicyConfig,
+  PolicyProfile,
+  WindowContextEntry,
+} from './types.js';
 
 const DAEMON_BUS = 'org.muta.AiDesktop.Daemon';
 const DAEMON_PATH = '/org/muta/AiDesktop/Daemon';
@@ -11,6 +18,7 @@ export class DaemonClient {
   private _signalSubs: number[] = [];
   private _nameWatchId = 0;
   private _onPolicyChanged?: (policy: PolicyConfig) => void;
+  private _onInstructionsChanged?: (instructions: InstructionsConfig) => void;
   private _onChatMessage?: (role: string, text: string, meta: Record<string, string>) => void;
   private _onBoostStateChanged?: (active: boolean, paused: boolean, sandboxMode: BoostSandboxMode) => void;
   private _onPowerStateChanged?: (clamshell: boolean, displayOff: boolean) => void;
@@ -18,12 +26,14 @@ export class DaemonClient {
 
   connectSignals(handlers: {
     onPolicyChanged?: (policy: PolicyConfig) => void;
+    onInstructionsChanged?: (instructions: InstructionsConfig) => void;
     onChatMessage?: (role: string, text: string, meta: Record<string, string>) => void;
     onBoostStateChanged?: (active: boolean, paused: boolean, sandboxMode: BoostSandboxMode) => void;
     onPowerStateChanged?: (clamshell: boolean, displayOff: boolean) => void;
     onDaemonReady?: () => void;
   }): void {
     this._onPolicyChanged = handlers.onPolicyChanged;
+    this._onInstructionsChanged = handlers.onInstructionsChanged;
     this._onChatMessage = handlers.onChatMessage;
     this._onBoostStateChanged = handlers.onBoostStateChanged;
     this._onPowerStateChanged = handlers.onPowerStateChanged;
@@ -55,6 +65,25 @@ export class DaemonClient {
             this._onPolicyChanged?.(JSON.parse(jsonStr));
           } catch (e) {
             logError(e, 'Muta: Failed to parse PolicyChanged signal');
+          }
+        }
+      )
+    );
+
+    this._signalSubs.push(
+      Gio.DBus.session.signal_subscribe(
+        DAEMON_BUS,
+        DAEMON_IFACE,
+        'InstructionsChanged',
+        DAEMON_PATH,
+        null,
+        Gio.DBusSignalFlags.NONE,
+        (_conn: any, _sender: string, _path: string, _iface: string, _sig: string, params: any) => {
+          try {
+            const [jsonStr] = params.deepUnpack();
+            this._onInstructionsChanged?.(JSON.parse(jsonStr));
+          } catch (e) {
+            logError(e, 'Muta: Failed to parse InstructionsChanged signal');
           }
         }
       )
@@ -253,6 +282,8 @@ export class DaemonClient {
       message_count: number;
       window_count?: number;
       window_contexts?: WindowContextEntry[];
+      has_custom_instructions?: boolean;
+      instructions?: ChatThreadInstructions;
       preview: string;
     }>;
   }> {
@@ -268,6 +299,7 @@ export class DaemonClient {
     backend_session_id: string;
     messages: Array<{ role: string; text: string; timestamp?: string; meta?: Record<string, string> }>;
     window_contexts?: WindowContextEntry[];
+    instructions?: ChatThreadInstructions;
   }> {
     const [raw] = await this._callAsync('GetChatThread', new GLib.Variant('(s)', [threadId]));
     return JSON.parse(raw);
@@ -281,6 +313,7 @@ export class DaemonClient {
     backend_session_id: string;
     messages: Array<{ role: string; text: string; timestamp?: string; meta?: Record<string, string> }>;
     window_contexts?: WindowContextEntry[];
+    instructions?: ChatThreadInstructions;
   }> {
     const [raw] = await this._callAsync('CreateChatThread', null);
     return JSON.parse(raw);
@@ -294,6 +327,7 @@ export class DaemonClient {
     backend_session_id: string;
     messages: Array<{ role: string; text: string; timestamp?: string; meta?: Record<string, string> }>;
     window_contexts?: WindowContextEntry[];
+    instructions?: ChatThreadInstructions;
   }> {
     const [raw] = await this._callAsync('SelectChatThread', new GLib.Variant('(s)', [threadId]));
     return JSON.parse(raw);
@@ -308,6 +342,19 @@ export class DaemonClient {
     const [ok] = await this._callAsync(
       'SetChatWindows',
       new GLib.Variant('(ss)', [threadId, JSON.stringify(windows)])
+    );
+    return Boolean(ok);
+  }
+
+  async getInstructions(): Promise<InstructionsConfig> {
+    const [raw] = await this._callAsync('GetInstructions', null);
+    return JSON.parse(raw);
+  }
+
+  async setChatInstructions(threadId: string, instructions: ChatThreadInstructions): Promise<boolean> {
+    const [ok] = await this._callAsync(
+      'SetChatInstructions',
+      new GLib.Variant('(ss)', [threadId, JSON.stringify(instructions)])
     );
     return Boolean(ok);
   }

@@ -1,6 +1,6 @@
 # Muta — AI 統合 Wayland デスクトップ環境
 
-[![Version](https://img.shields.io/badge/version-0.5.0-blue.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.6.0-blue.svg)](CHANGELOG.md)
 [![License: GPL v2+](https://img.shields.io/badge/License-GPLv2%2B-green.svg)](LICENSE)
 [![GNOME / Mutter](https://img.shields.io/badge/Mutter%20%2F%20GNOME%20Shell-50.1-informational.svg)](patches/mutter/)
 
@@ -8,7 +8,7 @@
 
 **Muta** は、Linux（Wayland / GNOME Shell 50.1 / Mutter 50.1）上で **人間（`seat0`）** と **AI エージェント（`seat1`）** が、マウスカーソル・キーボードフォーカス・日本語 IME を奪い合わずに同じデスクトップ上で並行作業・共同作業できる 4 層構成の AI 統合デスクトップ環境です。
 
-> **ステータス（`v0.5.0`）**: GNOME Shell / Mutter 50.1（Wayland）向けの初期公開プレビュー版です。Mutter 本体は独立プレフィックス（`/opt/muta`）へ導入し、専用の GDM セッション（`Muta AI Desktop (Wayland)`）として登録するため、既存の Ubuntu / GNOME 環境を一切壊さずに導入・切り替えできます。
+> **ステータス（`v0.6.0`）**: GNOME Shell / Mutter 50.1（Wayland）向けの初期公開プレビュー版です。Mutter 本体は独立プレフィックス（`/opt/muta`）へ導入し、専用の GDM セッション（`Muta AI Desktop (Wayland)`）として登録するため、既存の Ubuntu / GNOME 環境を一切壊さずに導入・切り替えできます。
 
 ---
 
@@ -29,8 +29,8 @@
   - Nautilus や端末エミュレータ（Ptyxis 等）を AI へ渡す際は、現在開いているディレクトリを自動検出（`org.freedesktop.FileManager1` D-Bus / `/proc` / AT-SPI2）し、**そのフォルダだけに閉じた `bwrap` 隔離ウィンドウ（RW / RO）** でシームレスに置き換えます。元のウィンドウはコンポジタ層で完全に非表示化（`inhibit_mapped` + `hide_from_window_list`、Dock 上も 1 ウィンドウのまま）され、画面ロック・サスペンド復帰後も維持されるほか、隔離対象フォルダは `console_exec` へ自動同期され、`$HOME` 許可時の機密ディレクトリ（`.ssh` / `.gnupg` / `.aws` 等）自動マスクや返還時の実行中プロセス検知も備えています。
 - **ネイティブ GNOME Shell サイドバー・電源制御 & GTK4/libadwaita 設定画面**
   - 画面右端への**カーソル押し込み（`Meta.Barrier` + `PressureBarrier`）**、またはトップバーの `Muta` ボタンで開閉するオーバーレイ／プッシュ両対応サイドバー。クイックメニュー（`⋮`）から **Clamshell（スリープ防止）** および **画面消灯（AI 継続・人間操作で即時復帰）** も切り替え可能です。
-  - 3 タブ構成（ライブプレビュー付き **Windows** / **Console** / Markdown・履歴・IME 対応複数行入力・モデル＋思考レベル分離選択付き **Chat**）。日本語／英語の即時切替、フォントサイズ・サイドバー幅のリアルタイム変更に対応。
-  - 独立ウィンドウの **`muta-settings`**（AI からの閲覧・操作・譲渡をハードコードで完全禁止）から、ポリシープロファイル・フォルダ権限・コマンド正規表現ルール・Boost サンドボックス方針・隔離設定・AI プラットフォーム（`agy` / `codex` / `claude` / `gemini-api` / `claude-api` / `openai-compat` / `mock`）を柔軟に設定できます。
+  - 3 タブ構成（ライブプレビュー付き **Windows** / **Console** / Markdown・履歴・IME 対応複数行入力・モデル＋思考レベル分離選択・チャット別カスタム指示ドロワー付き **Chat**）。日本語／英語の即時切替、フォントサイズ・サイドバー幅のリアルタイム変更に対応。
+  - 独立ウィンドウの **`muta-settings`**（AI からの閲覧・操作・譲渡をハードコードで完全禁止）から、ポリシープロファイル・フォルダ権限・コマンド正規表現ルール・Boost サンドボックス方針・隔離設定・AI プラットフォーム（`agy` / `codex` / `claude` / `gemini-api` / `claude-api` / `openai-compat` / `mock`）・**カスタム指示**を柔軟に設定できます。
 - **標準 MCP サーバー（`muta-mcp`）**
   - パスワード欄を無条件秘匿する AT-SPI2 構造化ツリー取得、右クリックメニュー合成対応ウィンドウキャプチャ、一括 GUI 操作（`desktop_batch_actions`）、隔離コンソール実行、Boost 全体操作ツール、承認ダイアログ、およびリアルタイムな `notifications/resources/updated` 通知を stdio MCP として提供します。
 
@@ -84,7 +84,7 @@ flowchart TB
 
 ```text
 Muta/
-├── VERSION                # SemVer の単一情報源（現在 0.5.0）
+├── VERSION                # SemVer の単一情報源（現在 0.6.0）
 ├── CHANGELOG.md           # 変更履歴
 ├── LICENSE                # GNU General Public License v2.0 or later
 ├── docs/
@@ -239,6 +239,20 @@ sudo ./scripts/install-session.sh --system
   }
 }
 ```
+
+### カスタム指示（サイドバーチャット）
+
+サイドバーチャットの全ドライバ（CLI: `agy` / `codex` / `claude`、API: `gemini-api` / `claude-api` / `openai-compat`）に適用されるカスタム指示を、グローバル設定とチャットスレッド単位の 2 階層で管理できます。
+
+- **グローバルルール（`muta-settings` →「カスタム指示」）**:
+  - 複数の名前付きルールを作成し、個別の ON/OFF・上下並び替えで順に連結して適用できます。
+  - 各ルールに適用条件（**常時** / **Boost モード有効時のみ**）を指定でき、Boost 切替に連動して自動反映されます。
+  - 設定は権限ポリシーとは独立した `~/.config/muta/instructions.toml`（権限 `0600`・ホットリロード対応・合計上限 64 KB）に保存され、プロファイル切替の影響を受けず、未有効ルールが隔離エージェントへ露出することもありません。
+  - 通常時／Boost 時を切り替えられる**実効プロンプトプレビュー**と、高度な設定としての **Muta 標準システムプロンプトの切替（追記／置換／無効化）** および標準プロンプト全文の閲覧・コピー機能を備えています（置換・無効化時も共有中ウィンドウ ID 等の動的コンテキストは常に維持されます）。
+- **チャットスレッド個別設定（サイドバー Chat タブ下部「指示」ボタン）**:
+  - モデル選択と同じ引き出しパネル（ドロワー）から、グローバルルールをライブ継承しつつ特定ルールだけ個別 ON/OFF（差分保持のため後から追加されたグローバルルールも自動追従）、グローバルの一括無効化／リセット、および**そのチャット専用の追加指示**（Enter 改行・自動保存）を設定できます。
+- **ドライバ別の注入方式**:
+  - API ドライバは各 API のネイティブシステムプロンプト欄へ、`claude` CLI は `--append-system-prompt`、`codex` CLI は `-c developer_instructions=...`、`agy` CLI は毎ターンの構造化プロンプトセクションとして動的注入されます。
 
 ### 隔離起動（`bwrap` 差し替え）の対応範囲
 

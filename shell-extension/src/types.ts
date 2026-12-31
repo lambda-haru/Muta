@@ -101,3 +101,31 @@ export interface WindowContextEntry {
   title: string;
   login_session: string;
 }
+
+export type SystemPromptMode = 'append' | 'replace' | 'disable';
+export type InstructionRuleScope = 'always' | 'boost';
+
+export interface InstructionRule {
+  id: string;
+  name: string;
+  content: string;
+  enabled: boolean;
+  scope: InstructionRuleScope;
+}
+
+export interface InstructionsConfig {
+  system_prompt_mode: SystemPromptMode;
+  system_prompt_override: string;
+  rules: InstructionRule[];
+  total_bytes?: number;
+  max_bytes?: number;
+  warn_bytes?: number;
+  driver_name?: string;
+  driver_kind?: 'cli' | 'api';
+}
+
+export interface ChatThreadInstructions {
+  disable_global: boolean;
+  rule_overrides: Record<string, boolean>;
+  custom_text: string;
+}

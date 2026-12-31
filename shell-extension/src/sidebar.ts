@@ -23,7 +23,9 @@ import type {
   ApprovalRequest,
   BoostSandboxMode,
   ChatMessage,
+  ChatThreadInstructions,
   HandoverMode,
+  InstructionsConfig,
   PolicyConfig,
   PolicyProfile,
   SandboxDirMode,
@@ -97,6 +99,10 @@ export class MutaSidebar {
   private _chatPickerBox: any = null;
   private _chatModelBtn: any = null;
   private _chatEffortBtn: any = null;
+  private _chatInstBtn: any = null;
+  private _instEntry: any = null;
+  private _instEntryScroll: any = null;
+  private _instStatusLabel: any = null;
   private _chatSendBtn: any = null;
   private _chatSendIcon: any = null;
   private _boostBannerBox: any = null;
@@ -137,6 +143,19 @@ export class MutaSidebar {
   ];
   private _driverInfos: Array<{ name: string; label: string; available: boolean; hint: string; model: string }> = [];
   private _pickerOpen = false;
+  private _instructionsDrawerOpen = false;
+  private _instructionsConfig: InstructionsConfig = {
+    system_prompt_mode: 'append',
+    system_prompt_override: '',
+    rules: [],
+  };
+  private _threadInstructions: ChatThreadInstructions = {
+    disable_global: false,
+    rule_overrides: {},
+    custom_text: '',
+  };
+  private _instEntryDirty = false;
+  private _instSaveTimerId = 0;
   private _modelsLoading = false;
   private _isThinking = false;
   private _thinkingText = 'Thinking';
@@ -158,6 +177,8 @@ export class MutaSidebar {
     message_count: number;
     window_count?: number;
     window_contexts?: WindowContextEntry[];
+    has_custom_instructions?: boolean;
+    instructions?: ChatThreadInstructions;
     preview: string;
   }> = [];
   private _shellLoginSessionId = '';
@@ -508,6 +529,26 @@ export class MutaSidebar {
       ) {
         this._closeModelPicker();
       }
+      // Clicking outside the instructions drawer closes it (ignoring IBus/IME popups while editing)
+      if (
+        this._instructionsDrawerOpen &&
+        !(this._chatPickerBox && this._isPointInsideActor(this._chatPickerBox, ex, ey)) &&
+        !(this._chatInstBtn && this._isPointInsideActor(this._chatInstBtn, ex, ey))
+      ) {
+        let isImePopup = false;
+        let cur: any = event.get_source?.() ?? null;
+        while (cur) {
+          const cls = typeof cur.get_style_class_name === 'function' ? (cur.get_style_class_name() || '') : '';
+          if (cls.includes('candidate-popup') || cls.includes('popup-menu')) {
+            isImePopup = true;
+            break;
+          }
+          cur = cur.get_parent?.() ?? null;
+        }
+        if (!isImePopup) {
+          this._closeInstructionsDrawer();
+        }
+      }
       if (this._isPointInsideActor(this._root, ex, ey)) {
         if (this._hasFocusedTextInput()) {
           let cur: any = event.get_source?.() ?? null;
@@ -516,7 +557,8 @@ export class MutaSidebar {
             if (
               cur instanceof St.Entry ||
               cur instanceof Clutter.Text ||
-              cur === this._chatInputRow
+              cur === this._chatInputRow ||
+              cur === this._instEntryScroll
             ) {
               insideInput = true;
               break;
@@ -583,6 +625,9 @@ export class MutaSidebar {
       if (this._pickerOpen) {
         this._closeModelPicker();
       }
+      if (this._instructionsDrawerOpen) {
+        this._closeInstructionsDrawer();
+      }
       if (this._quickMenuOpen) {
         this._closeQuickMenu();
       }
@@ -605,6 +650,8 @@ export class MutaSidebar {
   }
 
   disable(preserveSandboxes = false): void {
+    this._flushThreadInstructionsNow();
+    this._cancelInstSaveTimer();
     this._disconnectThemeSignals();
     this._cancelAutoHide();
     this._cancelEdgeResumeTimer();
@@ -1058,6 +1105,7 @@ export class MutaSidebar {
     if (this._chatNewBtn && !this._chatNewBtn.is_destroyed?.()) {
       this._chatNewBtn.label = `+ ${this._t('chat.new')}`;
     }
+    this._updateChatComposerControls();
   }
 
   private _persistUiPatch(patch: Partial<NonNullable<PolicyConfig['ui']>>): void {
@@ -1083,6 +1131,27 @@ export class MutaSidebar {
     this._renderBoostBanner();
     this._renderQuickMenu();
     this._renderApprovals();
+    this._updateChatComposerControls();
+    if (this._instructionsDrawerOpen && !this._isInstEntryFocused()) {
+      this._renderActiveDrawer();
+    }
+  }
+
+  setInstructions(instructions: InstructionsConfig): void {
+    this._instructionsConfig = {
+      system_prompt_mode: instructions?.system_prompt_mode ?? 'append',
+      system_prompt_override: instructions?.system_prompt_override ?? '',
+      rules: Array.isArray(instructions?.rules) ? instructions.rules : [],
+      total_bytes: instructions?.total_bytes,
+      max_bytes: instructions?.max_bytes,
+      warn_bytes: instructions?.warn_bytes,
+      driver_name: instructions?.driver_name,
+      driver_kind: instructions?.driver_kind,
+    };
+    this._updateChatComposerControls();
+    if (this._instructionsDrawerOpen && !this._isInstEntryFocused()) {
+      this._renderActiveDrawer();
+    }
   }
 
   setPowerState(clamshell: boolean, displayOff: boolean): void {
@@ -1271,6 +1340,7 @@ export class MutaSidebar {
     } else {
       this._updateTabStyles();
       this._renderChatContextChips();
+      this._updateChatComposerControls();
     }
   }
 
@@ -1585,12 +1655,117 @@ export class MutaSidebar {
     return sessionIds.size;
   }
 
+  private _normalizeThreadInstructions(raw?: ChatThreadInstructions): ChatThreadInstructions {
+    const overrides: Record<string, boolean> = {};
+    if (raw && raw.rule_overrides && typeof raw.rule_overrides === 'object') {
+      for (const [k, v] of Object.entries(raw.rule_overrides)) {
+        if (k) overrides[k] = Boolean(v);
+      }
+    }
+    return {
+      disable_global: Boolean(raw?.disable_global),
+      rule_overrides: overrides,
+      custom_text: String(raw?.custom_text ?? ''),
+    };
+  }
+
+  private _isInstEntryFocused(): boolean {
+    if (!this._instEntry || this._instEntry.is_destroyed?.()) return false;
+    const focus = global.stage.get_key_focus?.();
+    return Boolean(focus && (focus === this._instEntry || focus === this._instEntry.clutter_text));
+  }
+
+  private _cancelInstSaveTimer(): void {
+    if (this._instSaveTimerId) {
+      GLib.source_remove(this._instSaveTimerId);
+      this._instSaveTimerId = 0;
+    }
+  }
+
+  private _setInstStatusText(key: string): void {
+    if (this._instStatusLabel && !this._instStatusLabel.is_destroyed?.()) {
+      this._instStatusLabel.text = key ? this._t(key) : '';
+    }
+  }
+
+  private _scheduleThreadInstructionsSave(): void {
+    this._cancelInstSaveTimer();
+    this._setInstStatusText('chat.inst_saving');
+    this._instSaveTimerId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 600, () => {
+      this._instSaveTimerId = 0;
+      this._flushThreadInstructionsNow();
+      return GLib.SOURCE_REMOVE;
+    });
+  }
+
+  private _flushThreadInstructionsNow(targetThreadId?: string, force = false): Promise<void> {
+    this._cancelInstSaveTimer();
+    if (this._instEntry && !this._instEntry.is_destroyed?.()) {
+      const liveText = this._instEntry.get_text();
+      if (liveText !== this._threadInstructions.custom_text) {
+        this._threadInstructions.custom_text = liveText;
+        this._instEntryDirty = true;
+      }
+    }
+    const tid = targetThreadId ?? this._activeThreadId;
+    if (!tid || (!this._instEntryDirty && !force)) {
+      return Promise.resolve();
+    }
+    this._instEntryDirty = false;
+    const snapshot: ChatThreadInstructions = {
+      disable_global: Boolean(this._threadInstructions.disable_global),
+      rule_overrides: { ...this._threadInstructions.rule_overrides },
+      custom_text: this._threadInstructions.custom_text,
+    };
+    this._setInstStatusText('chat.inst_saving');
+    return this._daemon
+      .setChatInstructions(tid, snapshot)
+      .then(() => {
+        this._setInstStatusText('chat.inst_saved');
+        this._updateChatComposerControls();
+      })
+      .catch((e) => {
+        logError(e, 'Muta: setChatInstructions failed');
+      });
+  }
+
+  private _activeInstructionSummary(): {
+    activeCount: number;
+    hasThreadCustom: boolean;
+    hasOverrides: boolean;
+    modeModified: boolean;
+  } {
+    const rules = this._instructionsConfig.rules || [];
+    const ti = this._threadInstructions;
+    let activeCount = 0;
+    if (!ti.disable_global) {
+      for (const r of rules) {
+        const eff = Object.prototype.hasOwnProperty.call(ti.rule_overrides, r.id)
+          ? ti.rule_overrides[r.id]
+          : r.enabled;
+        if (!eff) continue;
+        if (r.scope === 'boost' && !this._boostActive) continue;
+        if (!String(r.content || '').trim()) continue;
+        activeCount++;
+      }
+    }
+    const hasCustomText = Boolean(ti.custom_text.trim());
+    if (hasCustomText) {
+      activeCount++;
+    }
+    const hasOverrides = ti.disable_global || Object.keys(ti.rule_overrides).length > 0;
+    const hasThreadCustom = hasOverrides || hasCustomText;
+    const modeModified = this._instructionsConfig.system_prompt_mode !== 'append';
+    return { activeCount, hasThreadCustom, hasOverrides, modeModified };
+  }
+
   private _applyLoadedThread(
     thread: {
       id: string;
       title: string;
       messages: Array<{ role: string; text: string; timestamp?: string; meta?: Record<string, string> }>;
       window_contexts?: WindowContextEntry[];
+      instructions?: ChatThreadInstructions;
     },
     applyWindows = true
   ): void {
@@ -1602,6 +1777,9 @@ export class MutaSidebar {
       timestamp: m.timestamp || '',
       meta: m.meta || {},
     }));
+    this._cancelInstSaveTimer();
+    this._instEntryDirty = false;
+    this._threadInstructions = this._normalizeThreadInstructions(thread.instructions);
 
     if (applyWindows) {
       const restored = this._filterLiveEntries(thread.window_contexts);
@@ -1615,6 +1793,10 @@ export class MutaSidebar {
     }
 
     this._updateChatTopBar();
+    this._updateChatComposerControls();
+    if (this._instructionsDrawerOpen) {
+      this._renderActiveDrawer();
+    }
     this.render();
   }
 
@@ -1667,12 +1849,18 @@ export class MutaSidebar {
         t.preview,
         t.driver,
         t.has_backend_session,
+        Boolean(t.has_custom_instructions),
       ]),
     ]);
   }
 
   private _selectChatThread(threadId: string): void {
     if (!threadId || this._selectingThreadId === threadId) return;
+    this._flushThreadInstructionsNow(this._activeThreadId);
+    if (this._instructionsDrawerOpen) {
+      this._instructionsDrawerOpen = false;
+      this._renderActiveDrawer();
+    }
     if (this._activeThreadId && this._contextBootstrapped && !this._compositor.isBoostActive()) {
       this._persistSessionWindows(this._activeThreadId);
     }
@@ -1716,6 +1904,7 @@ export class MutaSidebar {
   }
 
   private _startNewChatThread(): void {
+    this._flushThreadInstructionsNow(this._activeThreadId);
     if (this._activeThreadId && this._contextBootstrapped && !this._compositor.isBoostActive()) {
       this._persistSessionWindows(this._activeThreadId);
     }
@@ -1724,6 +1913,8 @@ export class MutaSidebar {
     this._historyRefreshGen++;
     this._historyOpen = false;
     this._pickerOpen = false;
+    this._instructionsDrawerOpen = false;
+    this._renderActiveDrawer();
     this._daemon
       .createChatThread()
       .then((t) => {
@@ -1733,8 +1924,10 @@ export class MutaSidebar {
       .catch(() => {
         this._chatLog = [];
         this._activeThreadTitle = '新しいチャット';
+        this._threadInstructions = this._normalizeThreadInstructions();
         this._sessionWindows.clear();
         this._applyActiveWindowContextToCompositor();
+        this._updateChatComposerControls();
         this.render();
       });
   }
@@ -1801,12 +1994,15 @@ export class MutaSidebar {
   private _sendChatPrompt(rawText: string): void {
     const text = rawText.trim();
     if (!text) return;
+    const savePromise = this._flushThreadInstructionsNow();
     if (this._chatEntry) {
       this._chatEntry.set_text('');
     }
     this._pickerOpen = false;
+    this._instructionsDrawerOpen = false;
     this._historyOpen = false;
-    this._renderModelPicker();
+    this._renderActiveDrawer();
+    this._updateChatComposerControls();
     if (this._activeThreadTitle === '新しいチャット') {
       const oneLine = text.replace(/\s+/g, ' ');
       this._activeThreadTitle = oneLine.length <= 42 ? oneLine : `${oneLine.slice(0, 41)}…`;
@@ -1816,9 +2012,11 @@ export class MutaSidebar {
       .getManagedWindows()
       .filter((w) => w.owner !== 'OWNER_USER' || w.readable)
       .map((w) => w.id);
-    this._daemon.submitChat(text, aiIds).catch((err) => {
-      this._stopThinking();
-      this.appendChatMessage('system', `Failed to send: ${err}`, { status: 'error' });
+    savePromise.finally(() => {
+      this._daemon.submitChat(text, aiIds).catch((err) => {
+        this._stopThinking();
+        this.appendChatMessage('system', `Failed to send: ${err}`, { status: 'error' });
+      });
     });
   }
 
@@ -1896,6 +2094,17 @@ export class MutaSidebar {
       } else {
         this._chatEffortBtn.visible = false;
       }
+    }
+    if (this._chatInstBtn && !this._chatInstBtn.is_destroyed?.()) {
+      const summary = this._activeInstructionSummary();
+      const baseLbl = this._t('chat.inst_pill');
+      const countPart = summary.activeCount > 0 ? ` (${summary.activeCount})` : '';
+      const dotPart = summary.hasThreadCustom ? ' •' : '';
+      this._chatInstBtn.label = `${baseLbl}${countPart}${dotPart} ${this._instructionsDrawerOpen ? '▴' : '▾'}`;
+      const highlighted = summary.activeCount > 0 || summary.hasThreadCustom || summary.modeModified;
+      this._chatInstBtn.style_class = highlighted
+        ? 'muta-inst-pill muta-inst-pill-active'
+        : 'muta-inst-pill';
     }
     if (this._chatSendBtn && !this._chatSendBtn.is_destroyed?.()) {
       if (this._chatSendIcon && !this._chatSendIcon.is_destroyed?.()) {
@@ -2073,14 +2282,328 @@ export class MutaSidebar {
     if (!this._pickerOpen) return;
     this._pickerOpen = false;
     this._updateChatComposerControls();
-    this._renderModelPicker();
+    this._renderActiveDrawer();
+  }
+
+  private _closeInstructionsDrawer(): void {
+    if (!this._instructionsDrawerOpen) return;
+    this._flushThreadInstructionsNow();
+    this._instructionsDrawerOpen = false;
+    this._instEntry = null;
+    this._instEntryScroll = null;
+    this._instStatusLabel = null;
+    this._updateChatComposerControls();
+    this._renderActiveDrawer();
+  }
+
+  private _renderActiveDrawer(): void {
+    if (this._pickerOpen) {
+      this._renderModelPicker();
+    } else if (this._instructionsDrawerOpen) {
+      this._renderInstructionsDrawer();
+    } else if (this._chatPickerBox && !this._chatPickerBox.is_destroyed?.()) {
+      this._chatPickerBox.visible = false;
+      this._chatPickerBox.destroy_all_children();
+      this._instEntry = null;
+      this._instEntryScroll = null;
+      this._instStatusLabel = null;
+    }
+  }
+
+  private _renderInstructionsDrawer(): void {
+    if (!this._chatPickerBox || this._chatPickerBox.is_destroyed?.()) return;
+    this._chatPickerBox.visible = this._instructionsDrawerOpen;
+    this._chatPickerBox.destroy_all_children();
+    this._instEntry = null;
+    this._instEntryScroll = null;
+    this._instStatusLabel = null;
+    if (!this._instructionsDrawerOpen) return;
+
+    const ti = this._threadInstructions;
+    const rules = this._instructionsConfig.rules || [];
+
+    // 1. Header: Title + Open Global Settings + Close
+    const top = new St.BoxLayout({ style_class: 'muta-picker-header', x_expand: true });
+    top.add_child(
+      new St.Label({
+        text: this._t('chat.inst_drawer_title'),
+        style_class: 'muta-picker-title',
+        x_expand: true,
+        y_align: Clutter.ActorAlign.CENTER,
+      })
+    );
+    const settingsBtn = new St.Button({
+      child: new St.Icon({ icon_name: 'preferences-system-symbolic', style_class: 'muta-picker-icon' }),
+      style_class: 'muta-picker-icon-btn',
+    });
+    settingsBtn.connect('clicked', () => {
+      this._closeInstructionsDrawer();
+      this._daemon.openSettings('instructions').catch((e) => logError(e, 'Muta: openSettings failed'));
+    });
+    const closeBtn = new St.Button({
+      child: new St.Icon({ icon_name: 'window-close-symbolic', style_class: 'muta-picker-icon' }),
+      style_class: 'muta-picker-icon-btn',
+    });
+    closeBtn.connect('clicked', () => this._closeInstructionsDrawer());
+    top.add_child(settingsBtn);
+    top.add_child(closeBtn);
+    this._chatPickerBox.add_child(top);
+
+    // 2. Global Rules section with per-thread delta toggles & one-click Mute Global / Reset
+    const rulesHeader = new St.BoxLayout({ style_class: 'muta-inst-section-head', x_expand: true });
+    rulesHeader.add_child(
+      new St.Label({
+        text: this._t('chat.inst_global_label'),
+        style_class: 'muta-picker-sublabel',
+        x_expand: true,
+        y_align: Clutter.ActorAlign.CENTER,
+      })
+    );
+    const hasOverrides = ti.disable_global || Object.keys(ti.rule_overrides).length > 0;
+    if (hasOverrides) {
+      const resetBtn = new St.Button({
+        label: this._t('chat.inst_reset_global'),
+        style_class: 'muta-inst-mini-btn',
+      });
+      resetBtn.connect('clicked', () => {
+        ti.disable_global = false;
+        ti.rule_overrides = {};
+        this._instEntryDirty = true;
+        this._flushThreadInstructionsNow(this._activeThreadId, true);
+        this._renderInstructionsDrawer();
+      });
+      rulesHeader.add_child(resetBtn);
+    }
+    if (rules.length > 0) {
+      const muteBtn = new St.Button({
+        label: this._t('chat.inst_mute_global'),
+        style_class: ti.disable_global ? 'muta-inst-mini-btn muta-inst-mini-btn-active' : 'muta-inst-mini-btn',
+      });
+      muteBtn.connect('clicked', () => {
+        ti.disable_global = !ti.disable_global;
+        this._instEntryDirty = true;
+        this._flushThreadInstructionsNow(this._activeThreadId, true);
+        this._renderInstructionsDrawer();
+      });
+      rulesHeader.add_child(muteBtn);
+    }
+    this._chatPickerBox.add_child(rulesHeader);
+
+    if (rules.length === 0) {
+      const emptyBtn = new St.Button({
+        style_class: 'muta-inst-empty-btn',
+        x_expand: true,
+      });
+      const emptyLbl = new St.Label({
+        text: this._t('chat.inst_global_empty'),
+        style_class: 'muta-inst-empty-label',
+        x_expand: true,
+      });
+      emptyLbl.clutter_text.line_wrap = true;
+      emptyBtn.set_child(emptyLbl);
+      emptyBtn.connect('clicked', () => {
+        this._closeInstructionsDrawer();
+        this._daemon.openSettings('instructions').catch((e) => logError(e, 'Muta: openSettings failed'));
+      });
+      this._chatPickerBox.add_child(emptyBtn);
+    } else if (ti.disable_global) {
+      const mutedLbl = new St.Label({
+        text: this._t('chat.inst_muted_note'),
+        style_class: 'muta-inst-empty-label',
+        x_expand: true,
+      });
+      mutedLbl.clutter_text.line_wrap = true;
+      this._chatPickerBox.add_child(mutedLbl);
+    } else {
+      const rulesScroll = new St.ScrollView({
+        style_class: 'muta-inst-rules-scroll',
+        x_expand: true,
+        overlay_scrollbars: true,
+      });
+      const rulesList = new St.BoxLayout({ vertical: true, style_class: 'muta-picker-list', x_expand: true });
+      for (const r of rules) {
+        const hasDelta = Object.prototype.hasOwnProperty.call(ti.rule_overrides, r.id);
+        const effEnabled = hasDelta ? ti.rule_overrides[r.id] : r.enabled;
+        const itemBtn = new St.Button({
+          style_class: effEnabled ? 'muta-picker-item muta-picker-item-active' : 'muta-picker-item',
+          x_expand: true,
+        });
+        const row = new St.BoxLayout({ style_class: 'muta-inst-rule-row', x_expand: true });
+        row.add_child(
+          new St.Label({
+            text: effEnabled ? '☑' : '☐',
+            style_class: effEnabled ? 'muta-picker-check' : 'muta-inst-check-off',
+            y_align: Clutter.ActorAlign.CENTER,
+          })
+        );
+        const nameLbl = new St.Label({
+          text: r.name,
+          style_class: 'muta-picker-item-label',
+          x_expand: true,
+          y_align: Clutter.ActorAlign.CENTER,
+        });
+        nameLbl.clutter_text.line_wrap = false;
+        row.add_child(nameLbl);
+        if (r.scope === 'boost') {
+          row.add_child(
+            new St.Label({
+              text: this._t('chat.inst_boost_tag'),
+              style_class: this._boostActive
+                ? 'muta-inst-tag muta-inst-tag-boost-on'
+                : 'muta-inst-tag muta-inst-tag-boost',
+              y_align: Clutter.ActorAlign.CENTER,
+            })
+          );
+        }
+        if (hasDelta) {
+          row.add_child(
+            new St.Label({
+              text: this._t('chat.inst_custom_tag'),
+              style_class: 'muta-inst-tag',
+              y_align: Clutter.ActorAlign.CENTER,
+            })
+          );
+        }
+        itemBtn.set_child(row);
+        itemBtn.connect('clicked', () => {
+          const nextVal = !effEnabled;
+          if (nextVal === r.enabled) {
+            delete ti.rule_overrides[r.id];
+          } else {
+            ti.rule_overrides[r.id] = nextVal;
+          }
+          this._instEntryDirty = true;
+          this._flushThreadInstructionsNow(this._activeThreadId, true);
+          this._renderInstructionsDrawer();
+        });
+        rulesList.add_child(itemBtn);
+      }
+      rulesScroll.set_child(rulesList);
+      this._chatPickerBox.add_child(rulesScroll);
+    }
+
+    // 3. Thread-Specific Addendum Section (Enter = newline, debounced auto-save + Clear button)
+    const threadSec = new St.BoxLayout({
+      vertical: true,
+      style_class: 'muta-picker-effort-box',
+      x_expand: true,
+    });
+    const threadHdr = new St.BoxLayout({ style_class: 'muta-inst-section-head', x_expand: true });
+    threadHdr.add_child(
+      new St.Label({
+        text: this._t('chat.inst_thread_label'),
+        style_class: 'muta-picker-sublabel',
+        x_expand: true,
+        y_align: Clutter.ActorAlign.CENTER,
+      })
+    );
+    this._instStatusLabel = new St.Label({
+      text: ti.custom_text.trim() ? this._t('chat.inst_saved') : '',
+      style_class: 'muta-inst-status-label',
+      y_align: Clutter.ActorAlign.CENTER,
+    });
+    threadHdr.add_child(this._instStatusLabel);
+
+    const clearBtn = new St.Button({
+      label: this._t('chat.inst_clear'),
+      style_class: 'muta-inst-mini-btn',
+      visible: Boolean(ti.custom_text.length > 0),
+    });
+    clearBtn.connect('clicked', () => {
+      ti.custom_text = '';
+      if (this._instEntry && !this._instEntry.is_destroyed?.()) {
+        this._instEntry.set_text('');
+      }
+      clearBtn.visible = false;
+      this._instEntryDirty = true;
+      this._flushThreadInstructionsNow(this._activeThreadId, true);
+    });
+    threadHdr.add_child(clearBtn);
+    threadSec.add_child(threadHdr);
+
+    this._instEntryScroll = new St.ScrollView({
+      style_class: 'muta-inst-entry-scroll',
+      x_expand: true,
+      y_expand: false,
+      hscrollbar_policy: St.PolicyType.NEVER,
+      vscrollbar_policy: St.PolicyType.AUTOMATIC,
+      overlay_scrollbars: true,
+      reactive: true,
+    });
+    this._instEntryScroll.connect('button-press-event', () => {
+      this._instEntry?.clutter_text?.grab_key_focus();
+      return Clutter.EVENT_PROPAGATE;
+    });
+
+    const entryWrap = new St.BoxLayout({ vertical: true, x_expand: true, y_expand: false });
+    this._instEntry = new St.Entry({
+      text: ti.custom_text,
+      hint_text: this._t('chat.inst_thread_hint'),
+      style_class: 'muta-inst-entry',
+      x_expand: true,
+      y_expand: false,
+      y_align: Clutter.ActorAlign.START,
+      can_focus: true,
+      reactive: true,
+    });
+    const ct = this._instEntry.clutter_text;
+    ct.single_line_mode = false;
+    ct.activatable = false; // Enter inserts newline; IBus IME commit still handled first
+    ct.line_wrap = true;
+    ct.line_wrap_mode = 2; // Pango.WrapMode.WORD_CHAR
+    ct.ellipsize = 0; // Pango.EllipsizeMode.NONE
+    ct.y_align = Clutter.ActorAlign.START;
+    try {
+      this._instEntry.hint_actor?.set_y_align?.(Clutter.ActorAlign.START);
+    } catch {
+      // Ignore if hint_actor unavailable
+    }
+
+    this._instEntry.connect('button-press-event', () => {
+      this._instEntry?.clutter_text?.grab_key_focus();
+      return Clutter.EVENT_PROPAGATE;
+    });
+    ct.connect('text-changed', () => {
+      if (!this._instEntry || this._instEntry.is_destroyed?.()) return;
+      const val = this._instEntry.get_text();
+      if (val === this._threadInstructions.custom_text) return;
+      this._threadInstructions.custom_text = val;
+      this._instEntryDirty = true;
+      clearBtn.visible = val.length > 0;
+      this._updateChatComposerControls();
+      this._scheduleThreadInstructionsSave();
+    });
+    ct.connect('key-focus-out', () => {
+      this._flushThreadInstructionsNow();
+    });
+    ct.connect_after('key-press-event', (_actor: any, ev: any) => {
+      if (ev.get_key_symbol() === Clutter.KEY_Escape) {
+        global.stage.set_key_focus(null);
+        this._closeInstructionsDrawer();
+        return Clutter.EVENT_STOP;
+      }
+      return Clutter.EVENT_PROPAGATE;
+    });
+
+    entryWrap.add_child(this._instEntry);
+    this._instEntryScroll.set_child(entryWrap);
+    threadSec.add_child(this._instEntryScroll);
+    this._chatPickerBox.add_child(threadSec);
   }
 
   private _renderModelPicker(): void {
     if (!this._chatPickerBox || this._chatPickerBox.is_destroyed?.()) return;
-    this._chatPickerBox.visible = this._pickerOpen;
+    if (!this._pickerOpen) {
+      if (this._instructionsDrawerOpen) {
+        this._renderInstructionsDrawer();
+      } else {
+        this._chatPickerBox.visible = false;
+        this._chatPickerBox.destroy_all_children();
+      }
+      return;
+    }
+    this._chatPickerBox.visible = true;
     this._chatPickerBox.destroy_all_children();
-    if (!this._pickerOpen) return;
 
     // 1. Header + Refresh (Platform switching lives in Settings window)
     const top = new St.BoxLayout({ style_class: 'muta-picker-header', x_expand: true });
@@ -2205,6 +2728,7 @@ export class MutaSidebar {
         this._chatContextNeedsOverlay &&
         this._visible &&
         !this._pickerOpen &&
+        !this._instructionsDrawerOpen &&
         !this._historyOpen &&
         !this._quickMenuOpen
       ) {
@@ -2382,6 +2906,10 @@ export class MutaSidebar {
       style_class: 'muta-model-pill',
     });
     this._chatModelBtn.connect('clicked', () => {
+      if (this._instructionsDrawerOpen) {
+        this._flushThreadInstructionsNow();
+        this._instructionsDrawerOpen = false;
+      }
       this._pickerOpen = !this._pickerOpen;
       if (this._pickerOpen) {
         this._hideContextOverlay();
@@ -2390,7 +2918,7 @@ export class MutaSidebar {
       if (this._pickerOpen && this._availableModels.length <= 1) {
         this._loadAgentModels(false);
       } else {
-        this._renderModelPicker();
+        this._renderActiveDrawer();
       }
     });
     bar.add_child(this._chatModelBtn);
@@ -2410,6 +2938,24 @@ export class MutaSidebar {
     });
     bar.add_child(this._chatEffortBtn);
     bar.add_child(new St.Widget({ x_expand: true }));
+
+    // Custom Instructions drawer pill on the right of composer bar
+    this._chatInstBtn = new St.Button({
+      label: `${this._t('chat.inst_pill')} ▾`,
+      style_class: 'muta-inst-pill',
+    });
+    this._chatInstBtn.connect('clicked', () => {
+      if (this._instructionsDrawerOpen) {
+        this._closeInstructionsDrawer();
+        return;
+      }
+      this._pickerOpen = false;
+      this._hideContextOverlay();
+      this._instructionsDrawerOpen = true;
+      this._updateChatComposerControls();
+      this._renderActiveDrawer();
+    });
+    bar.add_child(this._chatInstBtn);
 
     card.add_child(bar);
     this._footerBox.add_child(card);
@@ -4283,7 +4829,8 @@ export class MutaSidebar {
 
       const winCount = this._liveWindowCountForThread(t);
       const winPart = winCount > 0 ? ` · ${this._t('chat.history_wins', { n: winCount })}` : '';
-      const metaLine = `${t.updated_label} · ${this._t('chat.history_count', { n: t.message_count })}${winPart} · ${t.driver}${t.has_backend_session ? ` · ${this._t('chat.history_ctx')}` : ''}`;
+      const instPart = t.has_custom_instructions ? ` · ${this._t('chat.history_inst')}` : '';
+      const metaLine = `${t.updated_label} · ${this._t('chat.history_count', { n: t.message_count })}${winPart}${instPart} · ${t.driver}${t.has_backend_session ? ` · ${this._t('chat.history_ctx')}` : ''}`;
       card.add_child(new St.Label({ text: metaLine, style_class: 'muta-history-meta' }));
 
       // Make the entire card clickable (excluding the × delete button) with drag tolerance
@@ -4356,6 +4903,10 @@ export class MutaSidebar {
         this._policy = null;
         this._updateHeaderLabels();
       });
+    this._daemon
+      .getInstructions()
+      .then((inst) => this.setInstructions(inst))
+      .catch(() => {});
     this._daemon
       .getPowerState()
       .then((st) => this.setPowerState(st.clamshell, st.displayOff))

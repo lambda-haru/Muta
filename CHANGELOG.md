@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0] - 2027-01-01
+
+### Added
+- **Custom Instructions for Sidebar Chat (`daemon/src/muta_daemon/instructions.py`, `daemon/src/muta_daemon/chat_store.py`, `daemon/src/muta_daemon/agent_driver.py`, `daemon/src/muta_daemon/dbus_service.py`, `daemon/src/muta_daemon/settings_app.py`, `daemon/src/muta_daemon/i18n.py`, `shell-extension/src/sidebar.ts`, `shell-extension/src/daemonClient.ts`, `shell-extension/src/extension.ts`, `shell-extension/src/types.ts`, `shell-extension/src/i18n.ts`, `shell-extension/stylesheet.css`, `daemon/tests/test_instructions.py`)**:
+  - Added an isolated global custom instructions engine persisted to `~/.config/muta/instructions.toml` (`0600` atomic writes, mtime hot-reload, 64 KB total limit), independent of `policy.toml` and permission profile switches, supporting multiple ordered named rules with individual ON/OFF toggles, `always` / `boost` scopes, and 3 built-in system prompt modes (`append`, `replace` with dedicated base text, and `disable`) while always preserving dynamic window/Boost context.
+  - Added per-chat-thread instruction persistence in `ChatStore` (`disable_global`, live-inheriting per-rule `rule_overrides` deltas, and `custom_text`) and unified prompt composition across all Sidebar Chat drivers (`claude` via `--append-system-prompt`, `codex` via `-c developer_instructions=...`, `agy` via per-turn dynamic prompt injection, native system prompts on `gemini-api` / `claude-api` / `openai-compat`, and metadata reporting on `mock`).
+  - Added privileged D-Bus APIs (`GetInstructions`, `UpdateInstructions`, `PreviewInstructions`, `SetChatInstructions`) and `InstructionsChanged` signal restricted to `_PRIVILEGED_DBUS_METHODS` and excluded from `AGENT_DBUS_PROXY_DAEMON_METHODS` so disabled/draft rules are never exposed to sandboxed agents.
+  - Added a dedicated **Custom Instructions** page in `muta-settings` (GTK4 / libadwaita, JA/EN) with `Adw.Dialog` rule creation/editing, reordering, Boost badges, Normal/Boost effective prompt preview, built-in system prompt viewer/copy, and replacement editor.
+  - Added a compact composer-bar `Rules` pill and inline collapsible drawer in the GNOME Shell sidebar (Dark / Light / High Contrast, JA/EN) for per-chat global-rule delta toggles, one-click mute/reset, auto-saved multi-line chat-specific addendum (Enter for newline), quick jump to `muta-settings`, and custom-instruction indicators in chat history cards.
+  - Documented the Custom Instructions feature in `README.md` and `README.ja.md`, and added 10 unit/integration/security tests in `daemon/tests/test_instructions.py`.
+
 ## [0.5.0] - 2026-12-30
 
 ### Added

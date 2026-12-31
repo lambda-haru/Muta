@@ -31,6 +31,14 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from .instructions import (
+    ChatThreadInstructions,
+    ComposedPrompt,
+    DriverKind,
+    InstructionsConfig,
+    compose_prompt,
+    driver_kind_for,
+)
 from .policy import mask_privilege_escalation_binaries, write_private_text
 
 EventCallback = Callable[[str, str, dict[str, Any]], None]
@@ -299,54 +307,39 @@ def _clean_agent_env() -> dict[str, str]:
     return env
 
 
+def _format_history_block(history_messages: list[dict[str, Any]] | None) -> str:
+    if not history_messages:
+        return ""
+    lines: list[str] = []
+    for m in history_messages[-10:]:
+        role = str(m.get("role") or "")
+        msg = str(m.get("text") or "").strip()
+        if role in ("user", "assistant") and msg:
+            lines.append(f"{role.capitalize()}: {msg[:800]}")
+    if not lines:
+        return ""
+    return "Recent conversation context:\n" + "\n".join(lines)
+
+
 def _build_desktop_prompt(
     text: str,
     attached_window_ids: list[int],
     history_messages: list[dict[str, Any]] | None = None,
+    *,
+    instructions_config: InstructionsConfig | None = None,
+    thread_instructions: ChatThreadInstructions | None = None,
+    boost_active: bool = False,
 ) -> str:
-    system_hint = (
-        "You are controlling the Muta AI Desktop via the `muta-desktop` MCP server. "
-        "GUI-FIRST PRINCIPLE: Start with `desktop_list_windows` (and `desktop_get_status` when checking Boost Mode, "
-        "policy, or allowed dirs). When the user has shared GUI windows (especially editors like VS Code, document apps, "
-        "or browsers), observe and edit DIRECTLY on those GUI windows instead of editing files behind the scenes via "
-        "`console_exec` — this keeps your work visible, preserves Ctrl+Z undo history, unsaved buffers, and LSP state, "
-        "and respects shared-window boundaries. "
-        "READING GUI TEXT WITHOUT OCR: Use `desktop_read_window_text(window_id, line_numbers=True, start_line=..., end_line=...)` "
-        "for non-destructive AT-SPI2 full-text reading (works on readable OWNER_USER windows too), or "
-        "`desktop_clipboard(action='copy_from_window', window_id=..., select_all=True, line_numbers=True, ...)` to read "
-        "virtualized editors like VS Code / Electron verbatim (safely isolates human clipboard). "
-        "EDITING GUI TEXT (3 PATTERNS): "
-        "(1) Logical location (`old_text`/`new_text`, `start_line`/`end_line`, `insert_at_line`, or `full_text`): use "
-        "`desktop_edit_window_text` (100% GUI, strict match validation, single Ctrl+Z undo, automatic paste verification, "
-        "`save=False` by default so the user can review). "
-        "(2) Current cursor or user selection: call `desktop_clipboard(action='copy_from_window', window_id=..., select_all=False)` "
-        "to inspect the selection, then `desktop_type_text` to insert/replace in-place without Ctrl+A. "
-        "(3) Visual coordinate click + cursor key movement (Home/End/Ctrl+End/arrows) + typing/paste: combine in one "
-        "`desktop_batch_actions` call. "
-        "For visual/interactive inspection use `desktop_get_a11y_tree(window_id)`, `desktop_click_ref`, and/or "
-        "`desktop_capture_window(window_id, overlay_som=True)`. "
-        "WHEN TO USE `console_exec`: Use `console_exec` for builds/compiles, searches, explicit command requests, or "
-        "bulk file sorting/renaming/moving when a sandboxed Nautilus/Terminal window reports `sandbox_dir` with "
-        "`console_mounted: true`. Only if a task genuinely cannot be completed via the shared GUI and requires direct "
-        "file access, referencing an unmounted host directory under `$HOME` (quote paths with spaces) or a network "
-        "command in `console_exec` prompts the user for approval."
+    composed = compose_prompt(
+        instructions_config,
+        attached_window_ids=attached_window_ids,
+        driver_kind="cli",
+        thread_instructions=thread_instructions,
+        boost_active=boost_active,
     )
-    ctx_line = (
-        f"Currently visible/AI-managed window IDs: {attached_window_ids}"
-        if attached_window_ids
-        else "No windows are currently handed to AI (call `desktop_list_windows` or `console_exec` as needed)."
-    )
-    history_block = ""
-    if history_messages:
-        lines: list[str] = []
-        for m in history_messages[-10:]:
-            role = str(m.get("role") or "")
-            msg = str(m.get("text") or "").strip()
-            if role in ("user", "assistant") and msg:
-                lines.append(f"{role.capitalize()}: {msg[:800]}")
-        if lines:
-            history_block = "\n\nRecent conversation context:\n" + "\n".join(lines)
-    return f"{system_hint}\n{ctx_line}{history_block}\n\nUser request:\n{text}"
+    history_block = _format_history_block(history_messages)
+    parts = [p for p in (composed.system_prompt, history_block, f"User request:\n{text}") if p]
+    return "\n\n".join(parts)
 
 
 # ---------------------------------------------------------------------------
@@ -1062,39 +1055,20 @@ MUTA_API_TOOL_SPECS: tuple[dict[str, Any], ...] = (
 )
 
 
-def _build_api_system_prompt(attached_window_ids: list[int]) -> str:
-    ctx = (
-        f"Currently visible/AI-managed window IDs: {attached_window_ids}."
-        if attached_window_ids
-        else "No windows are currently handed to AI (call `desktop_list_windows`, `desktop_get_status`, or `console_exec` as needed)."
-    )
-    return (
-        "You are Muta AI Desktop assistant with direct access to desktop GUI and sandboxed console tools. "
-        f"{ctx}\n"
-        "- Discovery: Call `desktop_list_windows` to inspect visible windows (id, title, app_id, owner, geometry, sandbox_dir) "
-        "and `desktop_get_status` when you need Boost Mode status, permission profile, allowed console directories, or active sessions.\n"
-        "- GUI-first principle: Whenever the user has shared GUI windows (especially editors like VS Code, document apps, or browsers), "
-        "observe and edit DIRECTLY inside those GUI windows rather than modifying files behind the scenes via `console_exec`. "
-        "This keeps your edits visible on screen, preserves Ctrl+Z undo history, unsaved buffers, and LSP diagnostics, and stays inside shared window boundaries.\n"
-        "- Reading GUI text without OCR: Prefer `desktop_read_window_text(window_id, line_numbers=True, start_line=..., end_line=...)` "
-        "for non-destructive AT-SPI2 full-text reading (works on readable OWNER_USER windows too). For virtualized editors like VS Code / Electron "
-        "(OWNER_AI / OWNER_SHARED), use `desktop_clipboard(mode='copy_from_window', window_id=..., select_all=True, line_numbers=True, ...)` to read verbatim.\n"
-        "- Editing GUI text (3 patterns):\n"
-        "  1. Exact logical edits (`old_text`/`new_text`, `start_line`/`end_line`, `insert_at_line`, or `full_text`): use `desktop_edit_window_text` "
-        "(100% GUI, strict match validation, 1 Ctrl+Z undo step, automatic paste verification, `save=False` by default so the user can review).\n"
-        "  2. Current cursor or user selection: call `desktop_clipboard(mode='copy_from_window', window_id=..., select_all=False)` to inspect the selection, "
-        "then `desktop_type_text` to insert/replace in-place without Ctrl+A.\n"
-        "  3. Visual coordinate click + cursor key movement (Home/End/Ctrl+End/arrows) + typing/paste: combine in one `desktop_batch_actions` call.\n"
-        "- Visual & A11y inspection: Prefer `desktop_get_a11y_tree` + `desktop_click_ref` before coordinate clicks; use "
-        "`desktop_capture_window(overlay_som=True)` (`format='png'` for small text/math) and `desktop_zoom_region` when visual verification is needed.\n"
-        "- When to use `console_exec`: Use `console_exec` for builds/compiles, searches, explicit command requests, or bulk file sorting/renaming/moving "
-        "when a sandboxed Nautilus/Terminal window reports `sandbox_dir` with `console_mounted: true`. Only if a task genuinely cannot be completed via "
-        "shared GUI windows and requires direct file access, referencing an unmounted host directory under `$HOME` (quote paths with spaces) or a network "
-        "command (when `console.network='ask'`) triggers user approval.\n"
-        "- Approval & Boost Mode: Use `desktop_request_approval` before risky/ambiguous actions. When Boost Mode is active, "
-        "`desktop_launch_app`, `desktop_capture_screen`, `desktop_window_manage`, and `desktop_global_shortcut` are available.\n"
-        "- Efficiency: Avoid redundant tool loops or excessive parallel calls in one turn; conclude with a clear answer once done."
-    )
+def _build_api_system_prompt(
+    attached_window_ids: list[int],
+    *,
+    instructions_config: InstructionsConfig | None = None,
+    thread_instructions: ChatThreadInstructions | None = None,
+    boost_active: bool = False,
+) -> str:
+    return compose_prompt(
+        instructions_config,
+        attached_window_ids=attached_window_ids,
+        driver_kind="api",
+        thread_instructions=thread_instructions,
+        boost_active=boost_active,
+    ).system_prompt
 
 
 def _uppercase_schema_types(obj: Any) -> Any:
@@ -1178,6 +1152,9 @@ class AgentDriver(ABC):
         self.model: str = ""
         self._session_id: str = ""
         self._history_messages: list[dict[str, Any]] = []
+        self._instructions_config: InstructionsConfig | None = None
+        self._thread_instructions: ChatThreadInstructions | None = None
+        self._boost_active: bool = False
 
     def is_available(self) -> bool:
         return True
@@ -1187,6 +1164,33 @@ class AgentDriver(ABC):
 
     def set_model(self, model_id: str) -> None:
         self.model = model_id.strip()
+
+    def set_prompt_context(
+        self,
+        instructions_config: InstructionsConfig | None = None,
+        thread_instructions: ChatThreadInstructions | None = None,
+        *,
+        boost_active: bool = False,
+    ) -> None:
+        """Bind custom instructions & Boost state before submitting a turn."""
+        self._instructions_config = instructions_config
+        self._thread_instructions = thread_instructions
+        self._boost_active = bool(boost_active)
+
+    def _compose_prompt(
+        self,
+        attached_window_ids: list[int],
+        *,
+        driver_kind: DriverKind | None = None,
+    ) -> ComposedPrompt:
+        kind = driver_kind or driver_kind_for(self.name)
+        return compose_prompt(
+            self._instructions_config,
+            attached_window_ids=attached_window_ids,
+            driver_kind=kind,
+            thread_instructions=self._thread_instructions,
+            boost_active=self._boost_active,
+        )
 
     def set_session_context(
         self,
@@ -1242,7 +1246,15 @@ class MockAgentDriver(AgentDriver):
         attached_window_ids: list[int],
         on_message: EventCallback,
     ) -> None:
-        meta = {"driver": self.name, "model": "mock-echo", "attached_window_ids": attached_window_ids}
+        composed = self._compose_prompt(attached_window_ids, driver_kind="cli")
+        meta = {
+            "driver": self.name,
+            "model": "mock-echo",
+            "attached_window_ids": attached_window_ids,
+            "system_prompt_mode": composed.system_prompt_mode,
+            "active_instruction_rules": composed.active_rule_names,
+            "has_thread_instructions": composed.has_thread_custom_text,
+        }
         reply = f"[mock-agent] Received prompt: {text}"
         if attached_window_ids:
             reply += f" (attached windows: {attached_window_ids})"
@@ -1620,7 +1632,13 @@ class AgyCliDriver(_SubprocessCliDriver):
             )
             return
 
-        prompt = _build_desktop_prompt(text, attached_window_ids)
+        prompt = _build_desktop_prompt(
+            text,
+            attached_window_ids,
+            instructions_config=self._instructions_config,
+            thread_instructions=self._thread_instructions,
+            boost_active=self._boost_active,
+        )
         with self._lock:
             conv_id = self._session_id
 
@@ -1924,8 +1942,11 @@ class CodexCliDriver(_SubprocessCliDriver):
             )
             return
 
-        # Inject thread history so multi-turn chats remain coherent in codex exec (FUNC-09)
-        prompt = _build_desktop_prompt(text, attached_window_ids, history_messages=self._history_messages)
+        # Pass composed system prompt + custom instructions via Codex `developer_instructions`
+        # and keep user prompt focused on thread history + current request (FUNC-09).
+        composed = self._compose_prompt(attached_window_ids, driver_kind="cli")
+        history_block = _format_history_block(self._history_messages)
+        prompt = f"{history_block}\n\nUser request:\n{text}" if history_block else text
         mcp_bin = _mcp_server_binary()
         # JSON-escape TOML string values to prevent TOML injection (SEC-01 / FUNC-09)
         argv = [
@@ -1935,6 +1956,8 @@ class CodexCliDriver(_SubprocessCliDriver):
             "-c",
             f"mcp_servers.muta-desktop.command={json.dumps(mcp_bin)}",
         ]
+        if composed.system_prompt:
+            argv.extend(["-c", f"developer_instructions={json.dumps(composed.system_prompt, ensure_ascii=False)}"])
         selected = self.get_model()
         if selected:
             if "@" in selected:
@@ -2176,13 +2199,14 @@ class ClaudeCliDriver(_SubprocessCliDriver):
             return
 
         workspace = self._ensure_workspace()
-        prompt = _build_desktop_prompt(text, attached_window_ids)
+        composed = self._compose_prompt(attached_window_ids, driver_kind="cli")
         mcp_cfg = str(workspace / ".agents" / "mcp_config.json")
         with self._lock:
             resume_sid = self._session_id
 
         # Disable all built-in host tools (`--tools ""`) and allow ONLY Muta MCP tools (SEC-01).
-        # Use `--output-format json` + `--resume <session_id>` instead of blind `-c` (FUNC-09).
+        # Pass Muta base + dynamic context + custom instructions via `--append-system-prompt`
+        # so `--resume` conversations never duplicate system prompt text inside user turns.
         argv = [
             exe,
             "--dangerously-skip-permissions",
@@ -2194,9 +2218,10 @@ class ClaudeCliDriver(_SubprocessCliDriver):
             mcp_cfg,
             "--output-format",
             "json",
-            "-p",
-            prompt,
         ]
+        if composed.system_prompt:
+            argv.extend(["--append-system-prompt", composed.system_prompt])
+        argv.extend(["-p", text])
         if resume_sid:
             argv.extend(["--resume", resume_sid])
         selected = self.get_model()
@@ -2673,14 +2698,15 @@ class GeminiApiDriver(_BaseApiDriver):
             with self._lock:
                 contents = [*self._history, {"role": "user", "parts": [{"text": text}]}]
 
-            sys_text = _build_api_system_prompt(attached_window_ids)
+            sys_text = self._compose_prompt(attached_window_ids, driver_kind="api").system_prompt
 
             def _post_gemini(req_contents: list[dict[str, Any]], *, include_tools: bool) -> tuple[list[dict[str, Any]], bool]:
                 self._prune_gemini_inline_images(req_contents)
                 payload_body: dict[str, Any] = {
-                    "systemInstruction": {"parts": [{"text": sys_text}]},
                     "contents": req_contents,
                 }
+                if sys_text:
+                    payload_body["systemInstruction"] = {"parts": [{"text": sys_text}]}
                 if include_tools:
                     payload_body["tools"] = self._tool_declarations()
                 if thinking_cfg is not None:
@@ -3038,7 +3064,7 @@ class ClaudeApiDriver(_BaseApiDriver):
             with self._lock:
                 messages: list[dict[str, Any]] = [*self._history, {"role": "user", "content": text}]
 
-            sys_text = _build_api_system_prompt(attached_window_ids)
+            sys_text = self._compose_prompt(attached_window_ids, driver_kind="api").system_prompt
             tools = _to_anthropic_tools(MUTA_API_TOOL_SPECS)
 
             def _post_claude(req_messages: list[dict[str, Any]], *, include_tools: bool) -> list[dict[str, Any]]:
@@ -3048,9 +3074,10 @@ class ClaudeApiDriver(_BaseApiDriver):
                 payload_body: dict[str, Any] = {
                     "model": model_id,
                     "max_tokens": max_tokens,
-                    "system": sys_text,
                     "messages": req_messages,
                 }
+                if sys_text:
+                    payload_body["system"] = sys_text
                 if include_tools:
                     payload_body["tools"] = tools
                 if budget > 0 and ClaudeCliDriver._supports_effort(model_id):
@@ -3412,13 +3439,13 @@ class OpenAiCompatApiDriver(_BaseApiDriver):
             url = f"{self.base_url}/chat/completions"
             read_timeout = self._read_timeout_sec(120)
             max_steps = self._max_tool_steps(50)
-            sys_text = _build_api_system_prompt(attached_window_ids)
+            sys_text = self._compose_prompt(attached_window_ids, driver_kind="api").system_prompt
             with self._lock:
-                messages: list[dict[str, Any]] = [
-                    {"role": "system", "content": sys_text},
-                    *self._history,
-                    {"role": "user", "content": text},
-                ]
+                messages: list[dict[str, Any]] = []
+                if sys_text:
+                    messages.append({"role": "system", "content": sys_text})
+                messages.extend(self._history)
+                messages.append({"role": "user", "content": text})
             tools = _to_openai_tools(MUTA_API_TOOL_SPECS)
 
             def _post_openai(req_messages: list[dict[str, Any]], *, include_tools: bool) -> dict[str, Any]:
