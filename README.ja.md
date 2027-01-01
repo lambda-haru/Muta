@@ -1,6 +1,6 @@
 # Muta — AI 統合 Wayland デスクトップ環境
 
-[![Version](https://img.shields.io/badge/version-0.6.0-blue.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.6.1-blue.svg)](CHANGELOG.md)
 [![License: GPL v2+](https://img.shields.io/badge/License-GPLv2%2B-green.svg)](LICENSE)
 [![GNOME / Mutter](https://img.shields.io/badge/Mutter%20%2F%20GNOME%20Shell-50.1-informational.svg)](patches/mutter/)
 
@@ -8,7 +8,7 @@
 
 **Muta** は、Linux（Wayland / GNOME Shell 50.1 / Mutter 50.1）上で **人間（`seat0`）** と **AI エージェント（`seat1`）** が、マウスカーソル・キーボードフォーカス・日本語 IME を奪い合わずに同じデスクトップ上で並行作業・共同作業できる 4 層構成の AI 統合デスクトップ環境です。
 
-> **ステータス（`v0.6.0`）**: GNOME Shell / Mutter 50.1（Wayland）向けの初期公開プレビュー版です。Mutter 本体は独立プレフィックス（`/opt/muta`）へ導入し、専用の GDM セッション（`Muta AI Desktop (Wayland)`）として登録するため、既存の Ubuntu / GNOME 環境を一切壊さずに導入・切り替えできます。
+> **ステータス（`v0.6.1`）**: GNOME Shell / Mutter 50.1（Wayland）向けの初期公開プレビュー版です。Mutter 本体は独立プレフィックス（`/opt/muta`）へ導入し、専用の GDM セッション（`Muta AI Desktop (Wayland)`）として登録するため、既存の Ubuntu / GNOME 環境を一切壊さずに導入・切り替えできます。
 
 ---
 
@@ -84,7 +84,7 @@ flowchart TB
 
 ```text
 Muta/
-├── VERSION                # SemVer の単一情報源（現在 0.6.0）
+├── VERSION                # SemVer の単一情報源（現在 0.6.1）
 ├── CHANGELOG.md           # 変更履歴
 ├── LICENSE                # GNU General Public License v2.0 or later
 ├── docs/

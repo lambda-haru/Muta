@@ -451,11 +451,43 @@ function createAutoHScrollView(
   let lockedNever = false;
   let lastOverflow: boolean | null = null;
   let syncIdleId = 0;
+  const sigIds: Array<[any, number]> = [];
+
+  // St.ScrollBar's built-in scroll-event class handler unconditionally stops
+  // propagation (even for vertical wheel/touchpad scrolling on a horizontal
+  // scrollbar), trapping parent chat scroll whenever the pointer passes over
+  // the scrollbar. Stop emission before StScrollBar's default handler runs so
+  // scroll events bubble to `scroll` (for intentional horizontal scroll) and
+  // then to the parent chat ScrollView for vertical scroll, while preserving
+  // scrollbar click/drag interaction.
+  const scrollBars: any[] = [];
+  if (typeof scroll.get_children === 'function') {
+    for (const c of scroll.get_children()) {
+      if (c instanceof St.ScrollBar) scrollBars.push(c);
+    }
+  }
+  if (scrollBars.length === 0) {
+    const hbar = scroll.get_hscroll_bar?.();
+    if (hbar) scrollBars.push(hbar);
+  }
+  for (const bar of scrollBars) {
+    sigIds.push([
+      bar,
+      bar.connect('scroll-event', (actor: any) => {
+        GObject.signal_stop_emission_by_name(actor, 'scroll-event');
+        return Clutter.EVENT_PROPAGATE;
+      }),
+    ]);
+  }
 
   // Handle ONLY intentional horizontal scrolling (left/right, Shift+wheel, or horizontal
   // smooth swipe) on hadjustment; let all vertical scrolling propagate to parent chat ScrollView.
   scroll.connect('scroll-event', (_actor: any, event: any) => {
     if (lockedNever || !lastOverflow) {
+      return Clutter.EVENT_PROPAGATE;
+    }
+    const emulatedFlag = Clutter.EventFlags?.FLAG_POINTER_EMULATED ?? 0;
+    if (emulatedFlag && (Number(event.get_flags?.() ?? 0) & emulatedFlag) !== 0) {
       return Clutter.EVENT_PROPAGATE;
     }
     const adj = scroll.hadjustment;
@@ -541,7 +573,6 @@ function createAutoHScrollView(
   };
 
   const hadj = scroll.hadjustment;
-  const sigIds: Array<[any, number]> = [];
   if (hadj) {
     sigIds.push([hadj, hadj.connect('notify::upper', scheduleSync)]);
     sigIds.push([hadj, hadj.connect('notify::page-size', scheduleSync)]);

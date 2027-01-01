@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.1] - 2027-01-01
+
+### Fixed
+- **Chat Vertical Scroll Trapping on Horizontal Scrollbars (`shell-extension/src/markdown.ts`)**:
+  - Intercepted `scroll-event` on `St.ScrollBar` child actors inside `createAutoHScrollView()` via `GObject.signal_stop_emission_by_name()` and returned `Clutter.EVENT_PROPAGATE`, preventing GNOME Shell's default `StScrollBar` handler from swallowing vertical wheel/touchpad scroll events when the pointer slowly passes over a code block, display math, or table horizontal scrollbar while keeping click/drag and intentional horizontal scrolling intact.
+  - Ignored `CLUTTER_EVENT_FLAG_POINTER_EMULATED` compatibility scroll events in `createAutoHScrollView()` so smooth horizontal scrolling is not double-applied alongside emulated discrete events.
+
 ## [0.6.0] - 2027-01-01
 
 ### Added
