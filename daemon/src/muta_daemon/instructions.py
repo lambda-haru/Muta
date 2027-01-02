@@ -53,11 +53,17 @@ BUILTIN_CLI_SYSTEM_PROMPT: str = (
     "`desktop_batch_actions` call. "
     "For visual/interactive inspection use `desktop_get_a11y_tree(window_id)`, `desktop_click_ref`, and/or "
     "`desktop_capture_window(window_id, overlay_som=True)`. "
+    "WINDOW OVERLAY COMMUNICATION: When window overlays are enabled, use `desktop_window_overlay` to draw transparent "
+    "click-through text callouts, images (PNG/JPEG/WebP or inline SVG), highlight boxes (`rect`), circles, arrows, or "
+    "lines directly onto any readable/AI/Shared window to visually guide or inform the user without modifying the app. "
     "WHEN TO USE `console_exec`: Use `console_exec` for builds/compiles, searches, explicit command requests, or "
     "bulk file sorting/renaming/moving when a sandboxed Nautilus/Terminal window reports `sandbox_dir` with "
     "`console_mounted: true`. Only if a task genuinely cannot be completed via the shared GUI and requires direct "
     "file access, referencing an unmounted host directory under `$HOME` (quote paths with spaces) or a network "
-    "command in `console_exec` prompts the user for approval."
+    "command in `console_exec` prompts the user for approval. "
+    "ASKING THE USER & PROGRESS: Use `desktop_ask_user` whenever you need clarification, a choice, or a manual user "
+    "action (e.g. login, 2FA, CAPTCHA, manual UI selection) so you can continue cleanly after their response. "
+    "Use `chat_report_progress` during multi-step tasks to narrate brief, clear progress updates in the user's language."
 )
 
 BUILTIN_API_SYSTEM_PROMPT: str = (
@@ -78,13 +84,19 @@ BUILTIN_API_SYSTEM_PROMPT: str = (
     "  3. Visual coordinate click + cursor key movement (Home/End/Ctrl+End/arrows) + typing/paste: combine in one `desktop_batch_actions` call.\n"
     "- Visual & A11y inspection: Prefer `desktop_get_a11y_tree` + `desktop_click_ref` before coordinate clicks; use "
     "`desktop_capture_window(overlay_som=True)` (`format='png'` for small text/math) and `desktop_zoom_region` when visual verification is needed.\n"
+    "- Window overlays: When window overlays are enabled, use `desktop_window_overlay` to draw transparent click-through "
+    "text callouts, images (PNG/JPEG/WebP or inline SVG), highlight boxes (`rect`), circles, arrows, or lines onto readable/AI/Shared "
+    "windows to guide or communicate visually with the user.\n"
     "- When to use `console_exec`: Use `console_exec` for builds/compiles, searches, explicit command requests, or bulk file sorting/renaming/moving "
     "when a sandboxed Nautilus/Terminal window reports `sandbox_dir` with `console_mounted: true`. Only if a task genuinely cannot be completed via "
     "shared GUI windows and requires direct file access, referencing an unmounted host directory under `$HOME` (quote paths with spaces) or a network "
     "command (when `console.network='ask'`) triggers user approval.\n"
-    "- Approval & Boost Mode: Use `desktop_request_approval` before risky/ambiguous actions. When Boost Mode is active, "
+    "- Approval & Boost Mode: Use `desktop_request_approval` before risky/ambiguous actions, and use `desktop_ask_user` "
+    "whenever you need user clarification, a choice, or a manual user action (such as login, 2FA, CAPTCHA, or manual UI selection) "
+    "so you can continue cleanly after their response. When Boost Mode is active, "
     "`desktop_launch_app`, `desktop_capture_screen`, `desktop_window_manage`, and `desktop_global_shortcut` are available.\n"
-    "- Efficiency: Avoid redundant tool loops or excessive parallel calls in one turn; conclude with a clear answer once done."
+    "- Progress narration: Use `chat_report_progress` (or brief narration alongside tool calls) to explain what you are doing during multi-step tasks.\n"
+    "- Efficiency: Avoid redundant tool loops; conclude with a clear, well-structured answer once the goal is completed."
 )
 
 _API_DRIVER_NAMES: frozenset[str] = frozenset({"gemini-api", "claude-api", "openai-compat"})
@@ -151,16 +163,26 @@ class ChatThreadInstructions:
     disable_global: bool = False
     rule_overrides: dict[str, bool] = field(default_factory=dict)
     custom_text: str = ""
+    allow_overlay: bool | None = None
+    autonomous_mode: bool | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "disable_global": bool(self.disable_global),
             "rule_overrides": {str(k): bool(v) for k, v in self.rule_overrides.items()},
             "custom_text": self.custom_text,
+            "allow_overlay": None if self.allow_overlay is None else bool(self.allow_overlay),
+            "autonomous_mode": None if self.autonomous_mode is None else bool(self.autonomous_mode),
         }
 
     def has_customizations(self) -> bool:
-        return bool(self.disable_global or self.rule_overrides or self.custom_text.strip())
+        return bool(
+            self.disable_global
+            or self.rule_overrides
+            or self.custom_text.strip()
+            or self.allow_overlay is not None
+            or self.autonomous_mode is not None
+        )
 
     def byte_size(self) -> int:
         return _utf8_bytes(self.custom_text)
@@ -190,11 +212,53 @@ class ChatThreadInstructions:
                 )
             custom_text = _truncate_utf8(custom_text, MAX_TOTAL_INSTRUCTIONS_BYTES)
 
+        raw_overlay = data.get("allow_overlay")
+        allow_overlay: bool | None = None
+        if raw_overlay is not None:
+            if isinstance(raw_overlay, bool):
+                allow_overlay = raw_overlay
+            elif strict:
+                raise ValueError("allow_overlay must be a boolean or null")
+            else:
+                allow_overlay = bool(raw_overlay)
+
+        raw_auto = data.get("autonomous_mode")
+        autonomous_mode: bool | None = None
+        if raw_auto is not None:
+            if isinstance(raw_auto, bool):
+                autonomous_mode = raw_auto
+            elif strict:
+                raise ValueError("autonomous_mode must be a boolean or null")
+            else:
+                autonomous_mode = bool(raw_auto)
+
         return cls(
             disable_global=disable_global,
             rule_overrides=overrides,
             custom_text=custom_text,
+            allow_overlay=allow_overlay,
+            autonomous_mode=autonomous_mode,
         )
+
+
+def resolve_overlay_allowed(
+    default_allowed: bool,
+    thread_instructions: ChatThreadInstructions | None = None,
+) -> bool:
+    """Resolve effective window-overlay permission from global policy default + per-chat toggle."""
+    if thread_instructions is not None and thread_instructions.allow_overlay is not None:
+        return bool(thread_instructions.allow_overlay)
+    return bool(default_allowed)
+
+
+def resolve_autonomous_mode(
+    default_autonomous: bool,
+    thread_instructions: ChatThreadInstructions | None = None,
+) -> bool:
+    """Resolve effective autonomous task-completion mode from global policy default + per-chat toggle."""
+    if thread_instructions is not None and thread_instructions.autonomous_mode is not None:
+        return bool(thread_instructions.autonomous_mode)
+    return bool(default_autonomous)
 
 
 @dataclass
@@ -414,6 +478,8 @@ class ComposedPrompt:
     system_prompt_mode: SystemPromptMode
     driver_kind: DriverKind
     boost_active: bool
+    overlay_allowed: bool | None = None
+    autonomous_mode: bool = False
 
     def total_bytes(self) -> int:
         return _utf8_bytes(self.system_prompt)
@@ -433,6 +499,8 @@ class ComposedPrompt:
             "system_prompt_mode": self.system_prompt_mode,
             "driver_kind": self.driver_kind,
             "boost_active": self.boost_active,
+            "overlay_allowed": self.overlay_allowed,
+            "autonomous_mode": self.autonomous_mode,
             "total_chars": len(self.system_prompt),
             "total_bytes": self.total_bytes(),
             "custom_chars": len(self.custom_section),
@@ -482,6 +550,8 @@ def build_dynamic_context(
     *,
     driver_kind: DriverKind = "cli",
     boost_active: bool = False,
+    overlay_allowed: bool | None = None,
+    autonomous_mode: bool = False,
 ) -> str:
     if attached_window_ids:
         ctx = f"Currently visible/AI-managed window IDs: {attached_window_ids}"
@@ -497,6 +567,23 @@ def build_dynamic_context(
             ctx = "No windows are currently handed to AI (call `desktop_list_windows` or `console_exec` as needed)."
     if boost_active:
         ctx += "\nBoost Mode is currently ACTIVE."
+    if overlay_allowed is True:
+        ctx += "\nWindow overlay annotations (`desktop_window_overlay`) are ENABLED for this chat."
+    elif overlay_allowed is False:
+        ctx += "\nWindow overlay annotations (`desktop_window_overlay`) are DISABLED for this chat."
+    if autonomous_mode:
+        ctx += (
+            "\nAUTONOMOUS TASK MODE IS ACTIVE:\n"
+            "- Complete the user's request thoroughly end-to-end (plan -> investigate/execute -> verify -> synthesize final result) "
+            "without stopping prematurely.\n"
+            "- Narrate concise progress updates in the user's language (using `chat_report_progress` or brief text alongside tool calls) "
+            "so the user can follow what you are doing, what you found, and what comes next.\n"
+            "- If you need user input, a decision, credentials/login, CAPTCHA, or a manual step on a window, call `desktop_ask_user` "
+            "(`kind='question'` for questions/choices, or `kind='action'` with `window_id` for manual handoff — keep `keep_readable=false` "
+            "for private logins/auth, or set `keep_readable=true` only when visual guidance is needed) and continue using their response. "
+            "If the user declines/cancels a request, adapt with an alternative approach instead of failing immediately.\n"
+            "- When multiple independent read/research/console steps can run together, issue parallel tool calls where appropriate."
+        )
     return ctx
 
 
@@ -526,6 +613,8 @@ def compose_prompt(
     driver_kind: DriverKind = "cli",
     thread_instructions: ChatThreadInstructions | None = None,
     boost_active: bool = False,
+    overlay_allowed: bool | None = None,
+    autonomous_mode: bool = False,
 ) -> ComposedPrompt:
     """Compose the unified system prompt in exact agreed order:
 
@@ -540,6 +629,8 @@ def compose_prompt(
         attached_window_ids,
         driver_kind=driver_kind,
         boost_active=boost_active,
+        overlay_allowed=overlay_allowed,
+        autonomous_mode=autonomous_mode,
     )
     active_rules = resolve_active_rules(cfg, thread_instructions, boost_active=boost_active)
     thread_text = thread_instructions.custom_text if thread_instructions is not None else ""
@@ -561,4 +652,6 @@ def compose_prompt(
         system_prompt_mode=cfg.system_prompt_mode,
         driver_kind=driver_kind,
         boost_active=boost_active,
+        overlay_allowed=overlay_allowed,
+        autonomous_mode=autonomous_mode,
     )

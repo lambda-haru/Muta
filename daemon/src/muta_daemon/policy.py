@@ -51,14 +51,64 @@ HARD_PROTECTED_APPS: tuple[str, ...] = (
 _SENSITIVE_HOME_FILES: frozenset[str] = frozenset({
     ".bashrc",
     ".bash_profile",
+    ".bash_login",
+    ".bash_logout",
     ".profile",
     ".zshrc",
+    ".zshenv",
     ".zprofile",
+    ".zlogin",
+    ".xprofile",
+    ".inputrc",
+    ".gitconfig",
     ".netrc",
     ".git-credentials",
     ".npmrc",
     ".pypirc",
 })
+
+# Auto-execution / session persistence subpaths that MUST be masked even when not yet
+# created on disk whenever $HOME (or their ancestor) is mounted RW (SEC-03 / SEC-16).
+_WRITABLE_HOME_PERSISTENCE_DIRS: frozenset[str] = frozenset({
+    ".ssh",
+    ".config/systemd",
+    ".config/autostart",
+    ".config/environment.d",
+    ".config/git",
+    ".config/xdg-desktop-portal",
+    ".local/bin",
+    ".local/share/dbus-1",
+    ".local/share/gnome-shell",
+    ".local/share/applications",
+})
+
+_WRITABLE_HOME_PERSISTENCE_FILES: frozenset[str] = frozenset({
+    ".bashrc",
+    ".bash_profile",
+    ".bash_login",
+    ".bash_logout",
+    ".profile",
+    ".zshrc",
+    ".zshenv",
+    ".zprofile",
+    ".zlogin",
+    ".xprofile",
+    ".inputrc",
+    ".gitconfig",
+})
+
+# Login bash reads ~/.bash_profile or ~/.bash_login BEFORE ~/.profile and stops at the
+# first match; initializing them with a ~/.profile delegation guard preserves Ubuntu login behavior.
+_LOGIN_PROFILE_DELEGATION_FILES: frozenset[str] = frozenset({
+    ".bash_profile",
+    ".bash_login",
+})
+_LOGIN_PROFILE_DELEGATION_TEXT = (
+    "# Muta sandbox protection mountpoint (delegates to ~/.profile)\n"
+    'if [ -r "$HOME/.profile" ]; then\n'
+    '  . "$HOME/.profile"\n'
+    "fi\n"
+)
 
 _DIR_MODE_SORT_ORDER: dict[str, int] = {"rw": 0, "ro": 1, "deny": 2}
 
@@ -137,6 +187,7 @@ def append_bwrap_directory_mounts(
     home_resolved = home_dir.resolve()
 
     mounted_roots: list[Path] = []
+    writable_roots: list[Path] = []
     for rule in sorted_rules:
         resolved = rule.normalized_path()
         target = str(resolved)
@@ -148,9 +199,12 @@ def append_bwrap_directory_mounts(
         elif resolved.exists():
             if first_allowed_dir is None:
                 first_allowed_dir = target
-            flag = "--bind" if (rule.mode == "rw" and allow_write) else "--ro-bind"
+            is_rw = rule.mode == "rw" and allow_write
+            flag = "--bind" if is_rw else "--ro-bind"
             args.extend([flag, target, target])
             mounted_roots.append(resolved)
+            if is_rw:
+                writable_roots.append(resolved)
             try:
                 home_resolved.relative_to(resolved)
                 home_covered = True
@@ -159,23 +213,64 @@ def append_bwrap_directory_mounts(
 
     if home_covered and mask_sensitive:
         seen_masked: set[str] = set()
-        for rel in sensitive_home_dirs:
+        # Always include mandatory persistence paths even when loading an older policy.toml (SEC-16)
+        ordered_rels: list[str] = list(sensitive_home_dirs)
+        existing_rel_set = {r.strip().lstrip("/") for r in ordered_rels if r.strip()}
+        for mandatory in (*sorted(_WRITABLE_HOME_PERSISTENCE_DIRS), *sorted(_WRITABLE_HOME_PERSISTENCE_FILES)):
+            if mandatory not in existing_rel_set:
+                ordered_rels.append(mandatory)
+                existing_rel_set.add(mandatory)
+
+        def _under_any(p: Path, roots: list[Path]) -> bool:
+            return any(p == r or r in p.parents for r in roots)
+
+        def _ensure_persistence_target(target_path: Path, rel_key: str) -> None:
+            if rel_key in _WRITABLE_HOME_PERSISTENCE_DIRS:
+                try:
+                    target_path.mkdir(parents=True, exist_ok=True)
+                    os.chmod(target_path, 0o700)
+                except OSError:
+                    pass
+            elif rel_key in _WRITABLE_HOME_PERSISTENCE_FILES:
+                try:
+                    init_txt = (
+                        _LOGIN_PROFILE_DELEGATION_TEXT
+                        if rel_key in _LOGIN_PROFILE_DELEGATION_FILES
+                        else ""
+                    )
+                    write_private_text(target_path, init_txt)
+                except OSError:
+                    pass
+
+        for rel in ordered_rels:
             rel_clean = rel.strip().lstrip("/")
             if not rel_clean:
                 continue
             sp_raw = home_resolved / rel_clean
-            # Never pass --tmpfs / --ro-bind for non-existent paths under a bind-mounted $HOME:
-            # 1. When $HOME is mounted RO, bwrap fails with `Can't mkdir ...: Read-only file system`.
-            # 2. When $HOME is mounted RW, bwrap creates empty junk dirs/files on the user's real $HOME.
-            if not sp_raw.exists():
-                continue
+            raw_is_link = sp_raw.is_symlink()
+            if not sp_raw.exists() and not raw_is_link:
+                # Under RO $HOME, never emit non-existent mountpoints (would crash bwrap with EROFS).
+                # Under RW $HOME, ensure & mask only auto-execution persistence dirs/files (SEC-16)
+                # while leaving optional tool dirs (.aws, .kube, etc.) untouched to avoid clutter.
+                if _under_any(sp_raw, writable_roots) and (
+                    rel_clean in _WRITABLE_HOME_PERSISTENCE_DIRS
+                    or rel_clean in _WRITABLE_HOME_PERSISTENCE_FILES
+                ):
+                    _ensure_persistence_target(sp_raw, rel_clean)
+                if not sp_raw.exists():
+                    continue
+
             sp = sp_raw.resolve(strict=False)
-            if sp_raw.is_symlink():
+            if raw_is_link:
                 # Only mask a symlink target if the target itself is inside a mounted root;
                 # otherwise the target is already unreachable inside the sandbox.
-                in_mounted = any(sp == r or r in sp.parents for r in mounted_roots)
-                if not in_mounted:
+                if not _under_any(sp, mounted_roots):
                     continue
+                if not sp.exists() and _under_any(sp, writable_roots):
+                    _ensure_persistence_target(sp, rel_clean)
+                if not sp.exists():
+                    continue
+
             sp_str = str(sp)
             if sp_str in seen_masked:
                 continue
@@ -320,13 +415,23 @@ def _default_sensitive_home_dirs() -> list[str]:
         # Session persistence / host-escape vectors when $HOME is mounted RW
         ".bashrc",
         ".bash_profile",
+        ".bash_login",
+        ".bash_logout",
         ".profile",
         ".zshrc",
+        ".zshenv",
         ".zprofile",
+        ".zlogin",
+        ".xprofile",
+        ".inputrc",
+        ".gitconfig",
         ".config/systemd",
+        ".config/environment.d",
+        ".config/git",
         ".local/share/dbus-1",
         ".config/autostart",
         ".local/share/gnome-shell",
+        ".local/share/applications",
         ".local/bin",
         ".config/xdg-desktop-portal",
     ]
@@ -372,6 +477,7 @@ class ConsolePolicy:
 @dataclass
 class WindowPolicy:
     ai_read_scope: ReadScope = "flagged_only"
+    ai_overlay_default: bool = True
     app_read_rules: list[AppRule] = field(default_factory=list)
     shared_passthrough_apps: list[str] = field(default_factory=list)
     shared_auto_resume_sec: int = 0
@@ -456,6 +562,10 @@ class AgentPolicy:
     timeout_sec: int = 0
     openai_base_url: str = "http://127.0.0.1:8080/v1"
     claude_base_url: str = "https://api.anthropic.com"
+    autonomous_default: bool = False
+    autonomous_max_cycles: int = 10
+    max_parallel_threads: int = 3
+    history_ttl_days: int = 30
 
 
 @dataclass
@@ -491,6 +601,7 @@ class PolicyConfig:
                 ),
                 windows=WindowPolicy(
                     ai_read_scope="flagged_only",
+                    ai_overlay_default=False,
                     app_read_rules=_default_password_manager_rules(),
                     shared_passthrough_apps=[],
                     shared_auto_resume_sec=0,
@@ -521,15 +632,14 @@ class PolicyConfig:
                     default_command="allow",
                     default_timeout_ms=60000,
                     command_rules=[
-                        PatternRule(
-                            r"rm\s+-[a-zA-Z]*r[a-zA-Z]*f[a-zA-Z]*\s+/(?:\s|$)",
-                            "deny",
-                            "Refusing recursive delete of root",
-                        ),
+                        r
+                        for r in _default_balanced_command_rules()
+                        if r.decision == "deny"
                     ],
                 ),
                 windows=WindowPolicy(
                     ai_read_scope="flagged_only",
+                    ai_overlay_default=True,
                     app_read_rules=_default_password_manager_rules(),
                     shared_passthrough_apps=[],
                     shared_auto_resume_sec=0,
@@ -563,6 +673,7 @@ class PolicyConfig:
             ),
             windows=WindowPolicy(
                 ai_read_scope="flagged_only",
+                ai_overlay_default=True,
                 app_read_rules=_default_password_manager_rules(),
                 shared_passthrough_apps=[],
                 shared_auto_resume_sec=0,
@@ -592,6 +703,9 @@ class PolicyConfig:
                 "timeout_sec": self.agent.timeout_sec,
                 "openai_base_url": self.agent.openai_base_url,
                 "claude_base_url": self.agent.claude_base_url,
+                "autonomous_default": self.agent.autonomous_default,
+                "max_parallel_threads": self.agent.max_parallel_threads,
+                "history_ttl_days": self.agent.history_ttl_days,
             },
             "boost": {
                 "sandbox_mode": self.boost.sandbox_mode,
@@ -605,6 +719,7 @@ class PolicyConfig:
             },
             "windows": {
                 "ai_read_scope": self.windows.ai_read_scope,
+                "ai_overlay_default": self.windows.ai_overlay_default,
                 "app_read_rules": [asdict(r) for r in self.windows.app_read_rules],
                 "shared_passthrough_apps": list(self.windows.shared_passthrough_apps),
                 "shared_auto_resume_sec": self.windows.shared_auto_resume_sec,
@@ -670,6 +785,14 @@ class PolicyConfig:
                 val = str(a["claude_base_url"]).strip()
                 if val:
                     base.agent.claude_base_url = val
+            if "autonomous_default" in a:
+                base.agent.autonomous_default = bool(a["autonomous_default"])
+            if "autonomous_max_cycles" in a:
+                base.agent.autonomous_max_cycles = max(0, min(100, int(a["autonomous_max_cycles"])))
+            if "max_parallel_threads" in a:
+                base.agent.max_parallel_threads = max(1, min(10, int(a["max_parallel_threads"])))
+            if "history_ttl_days" in a:
+                base.agent.history_ttl_days = max(0, min(3650, int(a["history_ttl_days"])))
 
         if "boost" in data and isinstance(data["boost"], dict):
             b = data["boost"]
@@ -713,6 +836,8 @@ class PolicyConfig:
                 if scope not in VALID_READ_SCOPES:
                     raise ValueError(f"Invalid ai_read_scope: {scope}")
                 base.windows.ai_read_scope = scope
+            if "ai_overlay_default" in w:
+                base.windows.ai_overlay_default = bool(w["ai_overlay_default"])
             if "app_read_rules" in w:
                 base.windows.app_read_rules = [
                     AppRule(
@@ -805,6 +930,10 @@ class PolicyConfig:
             f"timeout_sec = {self.agent.timeout_sec}",
             f"openai_base_url = {_toml_str(self.agent.openai_base_url)}",
             f"claude_base_url = {_toml_str(self.agent.claude_base_url)}",
+            f"autonomous_default = {'true' if self.agent.autonomous_default else 'false'}",
+            f"autonomous_max_cycles = {self.agent.autonomous_max_cycles}",
+            f"max_parallel_threads = {self.agent.max_parallel_threads}",
+            f"history_ttl_days = {self.agent.history_ttl_days}",
             "",
             "[boost]",
             f"sandbox_mode = {_toml_str(self.boost.sandbox_mode)}",
@@ -816,6 +945,7 @@ class PolicyConfig:
             "",
             "[windows]",
             f"ai_read_scope = {_toml_str(self.windows.ai_read_scope)}",
+            f"ai_overlay_default = {'true' if self.windows.ai_overlay_default else 'false'}",
             f"shared_passthrough_apps = {_toml_list(self.windows.shared_passthrough_apps)}",
             f"shared_auto_resume_sec = {self.windows.shared_auto_resume_sec}",
             f"nautilus_handover_mode = {_toml_str(self.windows.nautilus_handover_mode)}",
@@ -1043,6 +1173,9 @@ class PolicyEngine:
                 timeout_sec=self._config.agent.timeout_sec,
                 openai_base_url=self._config.agent.openai_base_url,
                 claude_base_url=self._config.agent.claude_base_url,
+                autonomous_default=self._config.agent.autonomous_default,
+                max_parallel_threads=self._config.agent.max_parallel_threads,
+                history_ttl_days=self._config.agent.history_ttl_days,
             )
             old_boost = BoostPolicy(sandbox_mode=self._config.boost.sandbox_mode)
             self._config = PolicyConfig.for_profile(profile)
@@ -1083,6 +1216,8 @@ class PolicyEngine:
             return self._eval_window_read(cfg, ctx)
         if action == "gui.input":
             return self._eval_gui_input(cfg, ctx)
+        if action == "gui.overlay":
+            return self._eval_gui_overlay(cfg, ctx)
         if action == "gui.shortcut":
             return self._eval_gui_shortcut(cfg, ctx)
         if action == "gui.clipboard_read":
@@ -1205,6 +1340,38 @@ class PolicyEngine:
             "OWNER_USER window is not flagged ai_readable",
             "window.read_scope",
             error_code="ERR_PERMISSION_DENIED",
+        )
+
+    def _eval_gui_overlay(self, cfg: PolicyConfig, ctx: dict[str, Any]) -> PolicyEvaluation:
+        # 1. Protected apps, denied read rules, and window visibility are strictly enforced first
+        read_ev = self._eval_window_read(cfg, ctx)
+        if read_ev.decision == "deny":
+            return read_ev
+
+        # 2. Check per-chat override if supplied, otherwise global windows.ai_overlay_default
+        raw_override = ctx.get("overlay_enabled")
+        if raw_override is None:
+            enabled = bool(cfg.windows.ai_overlay_default)
+            source = "windows.ai_overlay_default"
+        else:
+            enabled = bool(raw_override)
+            source = "chat.allow_overlay"
+
+        if not enabled:
+            return PolicyEvaluation(
+                "deny",
+                "AI window overlay drawing is disabled (enable in Settings or the chat Custom Instructions toggle)",
+                source,
+                error_code="ERR_PERMISSION_DENIED",
+            )
+
+        if read_ev.decision == "ask":
+            return read_ev
+
+        return PolicyEvaluation(
+            "allow",
+            "Window overlay permitted",
+            source,
         )
 
     def _eval_gui_input(self, cfg: PolicyConfig, ctx: dict[str, Any]) -> PolicyEvaluation:

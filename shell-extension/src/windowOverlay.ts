@@ -2,7 +2,16 @@ import GLib from 'gi://GLib';
 import St from 'gi://St';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 
-import type { WindowInfo } from './types.js';
+import {
+  drawOverlayItems,
+  prepareOverlayItem,
+  summarizePreparedItem,
+  type PreparedOverlayItem,
+} from './overlayRenderer.js';
+import type { OverlayItem, WindowInfo } from './types.js';
+
+const MAX_ANNOTATION_ITEMS_PER_WINDOW = 64;
+const MAX_ANNOTATION_WINDOWS = 32;
 
 interface SignalHandle {
   obj: any;
@@ -18,12 +27,26 @@ interface BorderEntry {
   signals: SignalHandle[];
 }
 
+interface AnnotationEntry {
+  windowId: number;
+  actor: any;
+  metaWindow: any;
+  trackedWinActor: any;
+  winActorVisibleSigId: number;
+  signals: SignalHandle[];
+  items: PreparedOverlayItem[];
+  logicalW: number;
+  logicalH: number;
+  expiryTimerId: number;
+}
+
 // Half of the 4px CSS border width so the stroke straddles the window edge
 // (2px outside + 2px inside), absorbing ±1-2px fractional-scaling / CSD rounding drift.
 const BORDER_OUTSET_PX = 2;
 
 export class WindowOverlayManager {
   private _borders = new Map<number, BorderEntry>();
+  private _annotations = new Map<number, AnnotationEntry>();
   private _aiCursor: any = null;
   private _aiCursorWindowId = 0;
   private _aiCursorWindow: any = null;
@@ -31,6 +54,19 @@ export class WindowOverlayManager {
   private _globalSignals: SignalHandle[] = [];
   private _inOverview = false;
   private _unredirectDisabled = false;
+  private _onOverlayChanged: (() => void) | null = null;
+
+  setOnOverlayChanged(cb: (() => void) | null): void {
+    this._onOverlayChanged = cb;
+  }
+
+  private _notifyOverlayChanged(): void {
+    try {
+      this._onOverlayChanged?.();
+    } catch {
+      // Ignore callback error
+    }
+  }
 
   private _connectGlobal(obj: any, sig: string, cb: (...args: any[]) => any): void {
     if (!obj || typeof obj.connect !== 'function') return;
@@ -106,6 +142,12 @@ export class WindowOverlayManager {
       this._destroyEntry(entry);
     }
     this._borders.clear();
+
+    for (const entry of this._annotations.values()) {
+      this._destroyAnnotationEntry(entry);
+    }
+    this._annotations.clear();
+
     if (this._aiCursor) {
       this._aiCursor.destroy();
       this._aiCursor = null;
@@ -145,6 +187,14 @@ export class WindowOverlayManager {
         if (entry.actor && !entry.actor.is_destroyed?.() && entry.actor.visible) {
           anyVisible = true;
           break;
+        }
+      }
+      if (!anyVisible) {
+        for (const entry of this._annotations.values()) {
+          if (entry.actor && !entry.actor.is_destroyed?.() && entry.actor.visible) {
+            anyVisible = true;
+            break;
+          }
         }
       }
     }
@@ -194,6 +244,9 @@ export class WindowOverlayManager {
   private _refreshAllBorders(): void {
     for (const entry of this._borders.values()) {
       this._syncRect(entry, false);
+    }
+    for (const entry of this._annotations.values()) {
+      this._syncAnnotationRect(entry, false);
     }
     this._syncUnredirectInhibition();
   }
@@ -304,17 +357,29 @@ export class WindowOverlayManager {
     if (syncUnredirect) this._syncUnredirectInhibition();
   }
 
-  syncWindows(windows: WindowInfo[]): void {
+  syncWindows(
+    windows: WindowInfo[],
+    readScopeAll = false,
+    isExcludedFromAi?: (win: WindowInfo) => boolean
+  ): void {
     const activeIds = new Set<number>();
+    const visibleToAiIds = new Set<number>();
 
     for (const w of windows) {
+      const excluded = Boolean(isExcludedFromAi?.(w));
+      if (!excluded && w.metaWindow && (w.owner !== 'OWNER_USER' || w.readable || readScopeAll)) {
+        visibleToAiIds.add(w.id);
+      }
+
       let styleClass = '';
-      if (w.owner === 'OWNER_AI') {
-        styleClass = 'muta-win-border-ai';
-      } else if (w.owner === 'OWNER_SHARED') {
-        styleClass = w.paused ? 'muta-win-border-paused' : 'muta-win-border-shared';
-      } else if (w.readable) {
-        styleClass = 'muta-win-border-readable';
+      if (!excluded) {
+        if (w.owner === 'OWNER_AI') {
+          styleClass = 'muta-win-border-ai';
+        } else if (w.owner === 'OWNER_SHARED') {
+          styleClass = w.paused ? 'muta-win-border-paused' : 'muta-win-border-shared';
+        } else if (w.readable) {
+          styleClass = 'muta-win-border-readable';
+        }
       }
 
       if (!styleClass || !w.metaWindow) {
@@ -390,6 +455,18 @@ export class WindowOverlayManager {
       }
     }
 
+    // Automatically clear overlays on windows that closed or are no longer visible to AI
+    let annotationsMutated = false;
+    for (const [id, entry] of Array.from(this._annotations.entries())) {
+      if (!visibleToAiIds.has(id)) {
+        this._destroyAnnotationEntry(entry);
+        this._annotations.delete(id);
+        annotationsMutated = true;
+      } else {
+        this._syncAnnotationRect(entry, false);
+      }
+    }
+
     this._syncUnredirectInhibition();
 
     if (this._aiCursorWindowId && !activeIds.has(this._aiCursorWindowId)) {
@@ -397,6 +474,464 @@ export class WindowOverlayManager {
     } else {
       this._syncAiCursorStacking();
     }
+
+    if (annotationsMutated) {
+      this._notifyOverlayChanged();
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Per-Window Transparent Click-Through Annotation Overlays (Text/Image/Shapes)
+  // -------------------------------------------------------------------------
+
+  private _detachAnnotationWinActorSignal(entry: AnnotationEntry): void {
+    if (entry.trackedWinActor && entry.winActorVisibleSigId) {
+      try {
+        entry.trackedWinActor.disconnect(entry.winActorVisibleSigId);
+      } catch {
+        // Actor already finalized
+      }
+    }
+    entry.trackedWinActor = null;
+    entry.winActorVisibleSigId = 0;
+  }
+
+  private _ensureAnnotationWinActorSignal(entry: AnnotationEntry, winActor: any): void {
+    if (entry.trackedWinActor === winActor) return;
+    this._detachAnnotationWinActorSignal(entry);
+    if (!winActor || winActor.is_destroyed?.()) return;
+    try {
+      entry.trackedWinActor = winActor;
+      entry.winActorVisibleSigId = winActor.connect('notify::visible', () => {
+        this._syncAnnotationRect(entry);
+      });
+    } catch {
+      entry.trackedWinActor = null;
+      entry.winActorVisibleSigId = 0;
+    }
+  }
+
+  private _cancelAnnotationTimer(entry: AnnotationEntry): void {
+    if (entry.expiryTimerId) {
+      GLib.source_remove(entry.expiryTimerId);
+      entry.expiryTimerId = 0;
+    }
+  }
+
+  private _destroyAnnotationEntry(entry: AnnotationEntry): void {
+    this._cancelAnnotationTimer(entry);
+    this._detachAnnotationWinActorSignal(entry);
+    for (const s of entry.signals) {
+      try {
+        s.obj.disconnect(s.id);
+      } catch {
+        // Ignore already disconnected signal
+      }
+    }
+    entry.signals = [];
+    entry.items = [];
+    if (entry.actor && !entry.actor.is_destroyed?.()) {
+      entry.actor.destroy();
+    }
+  }
+
+  private _scheduleAnnotationExpiry(entry: AnnotationEntry): void {
+    this._cancelAnnotationTimer(entry);
+    const now = Date.now();
+    let earliest = 0;
+    for (const it of entry.items) {
+      if (it.expiresAtMs > 0) {
+        if (earliest === 0 || it.expiresAtMs < earliest) {
+          earliest = it.expiresAtMs;
+        }
+      }
+    }
+    if (earliest <= 0) return;
+
+    const delayMs = Math.max(16, Math.round(earliest - now));
+    entry.expiryTimerId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, delayMs, () => {
+      entry.expiryTimerId = 0;
+      const curNow = Date.now();
+      const alive = entry.items.filter((it) => it.expiresAtMs <= 0 || it.expiresAtMs > curNow);
+      if (alive.length === 0) {
+        const stored = this._annotations.get(entry.windowId);
+        if (stored === entry) {
+          this._destroyAnnotationEntry(entry);
+          this._annotations.delete(entry.windowId);
+          this._syncUnredirectInhibition();
+          this._notifyOverlayChanged();
+        }
+        return GLib.SOURCE_REMOVE;
+      }
+      if (alive.length !== entry.items.length) {
+        entry.items = alive;
+        entry.actor?.queue_repaint?.();
+        this._notifyOverlayChanged();
+      }
+      this._scheduleAnnotationExpiry(entry);
+      return GLib.SOURCE_REMOVE;
+    });
+  }
+
+  private _syncAnnotationRect(entry: AnnotationEntry, syncUnredirect = true): void {
+    const win = entry.metaWindow;
+    const winActor = win?.get_compositor_private?.();
+    this._ensureAnnotationWinActorSignal(entry, winActor);
+
+    if (!this._isWindowVisibleOnActiveView(win) || entry.items.length === 0) {
+      entry.actor.hide();
+      if (syncUnredirect) this._syncUnredirectInhibition();
+      return;
+    }
+
+    const borderEntry = this._borders.get(entry.windowId);
+    const anchor =
+      borderEntry?.actor && !borderEntry.actor.is_destroyed?.() && borderEntry.actor.get_parent?.() === global.window_group
+        ? borderEntry.actor
+        : winActor;
+
+    if (anchor && anchor.get_parent?.() === global.window_group) {
+      if (entry.actor.get_parent?.() !== global.window_group) {
+        entry.actor.get_parent?.()?.remove_child?.(entry.actor);
+        global.window_group.add_child(entry.actor);
+      }
+      try {
+        global.window_group.set_child_above_sibling(entry.actor, anchor);
+      } catch {
+        // Ignore concurrent stacking change
+      }
+    }
+
+    const rect = win.get_frame_rect();
+    const w = Math.max(1, Math.round(rect.width));
+    const h = Math.max(1, Math.round(rect.height));
+    const sizeChanged = w !== entry.logicalW || h !== entry.logicalH;
+    entry.logicalW = w;
+    entry.logicalH = h;
+    entry.actor.set_position(Math.round(rect.x), Math.round(rect.y));
+    entry.actor.set_size(w, h);
+    entry.actor.show();
+    if (sizeChanged) {
+      entry.actor.queue_repaint();
+    }
+    if (syncUnredirect) this._syncUnredirectInhibition();
+  }
+
+  private _createAnnotationEntry(win: WindowInfo): AnnotationEntry {
+    const mw = win.metaWindow;
+    const area = new St.DrawingArea({
+      style_class: 'muta-ai-annotation-overlay',
+      reactive: false,
+      can_focus: false,
+    });
+    global.window_group.add_child(area);
+
+    const entry: AnnotationEntry = {
+      windowId: win.id,
+      actor: area,
+      metaWindow: mw,
+      trackedWinActor: null,
+      winActorVisibleSigId: 0,
+      signals: [],
+      items: [],
+      logicalW: 0,
+      logicalH: 0,
+      expiryTimerId: 0,
+    };
+
+    area.connect('repaint', (drawingArea: any) => {
+      const cr = drawingArea.get_context();
+      try {
+        const [surfW, surfH] = drawingArea.get_surface_size();
+        const lw = entry.logicalW > 0 ? entry.logicalW : surfW;
+        const lh = entry.logicalH > 0 ? entry.logicalH : surfH;
+        if (surfW <= 0 || surfH <= 0 || lw <= 0 || lh <= 0 || entry.items.length === 0) {
+          return;
+        }
+        cr.save();
+        cr.scale(surfW / lw, surfH / lh);
+        drawOverlayItems(cr, lw, lh, entry.items);
+        cr.restore();
+      } catch (err) {
+        try {
+          logError(err, 'Muta: Error repainting window annotation overlay');
+        } catch {
+          // Ignore
+        }
+      } finally {
+        cr.$dispose?.();
+      }
+    });
+
+    const onWindowSignal = () => this._syncAnnotationRect(entry);
+    for (const sigName of [
+      'position-changed',
+      'size-changed',
+      'workspace-changed',
+      'raised',
+      'shown',
+      'highest-scale-monitor-changed',
+      'notify::minimized',
+      'notify::maximized-horizontally',
+      'notify::maximized-vertically',
+      'notify::fullscreen',
+      'notify::main-monitor',
+    ]) {
+      try {
+        entry.signals.push({ obj: mw, id: mw.connect(sigName, onWindowSignal) });
+      } catch {
+        // Ignore unsupported signal
+      }
+    }
+    try {
+      entry.signals.push({
+        obj: mw,
+        id: mw.connect('unmanaged', () => {
+          const cur = this._annotations.get(win.id);
+          if (cur === entry) {
+            this._destroyAnnotationEntry(cur);
+            this._annotations.delete(win.id);
+            this._syncUnredirectInhibition();
+            this._notifyOverlayChanged();
+          }
+        }),
+      });
+    } catch {
+      // Ignore
+    }
+
+    this._annotations.set(win.id, entry);
+    return entry;
+  }
+
+  setWindowOverlay(
+    win: WindowInfo,
+    items: OverlayItem[],
+    mode: 'set' | 'add' = 'set'
+  ): Record<string, any> {
+    const nowMs = Date.now();
+    const prepared = items.map((spec) => prepareOverlayItem(spec, nowMs));
+
+    let entry = this._annotations.get(win.id);
+    if (mode === 'set' && prepared.length === 0) {
+      if (entry) {
+        this._destroyAnnotationEntry(entry);
+        this._annotations.delete(win.id);
+        this._syncUnredirectInhibition();
+        this._notifyOverlayChanged();
+      }
+      return {
+        ok: true,
+        window_id: win.id,
+        mode,
+        item_count: 0,
+        items: [],
+        backend: 'gnome_shell_cairo',
+      };
+    }
+
+    if (!entry) {
+      if (this._annotations.size >= MAX_ANNOTATION_WINDOWS) {
+        const oldestKey = this._annotations.keys().next().value;
+        if (oldestKey !== undefined) {
+          const oldEntry = this._annotations.get(oldestKey);
+          if (oldEntry) this._destroyAnnotationEntry(oldEntry);
+          this._annotations.delete(oldestKey);
+        }
+      }
+      entry = this._createAnnotationEntry(win);
+    }
+
+    if (mode === 'add') {
+      const merged = entry.items.filter((it) => it.expiresAtMs <= 0 || it.expiresAtMs > nowMs);
+      const byId = new Map<string, number>();
+      merged.forEach((it, i) => byId.set(it.spec.id, i));
+      for (const item of prepared) {
+        const idx = byId.get(item.spec.id);
+        if (idx !== undefined) {
+          merged[idx] = item;
+        } else {
+          byId.set(item.spec.id, merged.length);
+          merged.push(item);
+        }
+      }
+      entry.items =
+        merged.length > MAX_ANNOTATION_ITEMS_PER_WINDOW
+          ? merged.slice(-MAX_ANNOTATION_ITEMS_PER_WINDOW)
+          : merged;
+    } else {
+      entry.items = prepared.slice(0, MAX_ANNOTATION_ITEMS_PER_WINDOW);
+    }
+
+    if (entry.items.length === 0) {
+      this._destroyAnnotationEntry(entry);
+      this._annotations.delete(win.id);
+      this._syncUnredirectInhibition();
+      this._notifyOverlayChanged();
+      return {
+        ok: true,
+        window_id: win.id,
+        mode,
+        item_count: 0,
+        items: [],
+        backend: 'gnome_shell_cairo',
+      };
+    }
+
+    this._scheduleAnnotationExpiry(entry);
+    this._syncAnnotationRect(entry, true);
+    entry.actor.queue_repaint();
+    this._syncAiCursorStacking();
+    this._notifyOverlayChanged();
+
+    return {
+      ok: true,
+      window_id: win.id,
+      mode,
+      item_count: entry.items.length,
+      items: entry.items.map((it) => summarizePreparedItem(it, nowMs)),
+      backend: 'gnome_shell_cairo',
+    };
+  }
+
+  clearWindowOverlay(windowId: number, itemIds: string[] = []): Record<string, any> {
+    const nowMs = Date.now();
+    const idSet = new Set(itemIds.filter(Boolean));
+
+    if (windowId === 0) {
+      const clearedWindows = this._annotations.size;
+      let clearedItems = 0;
+      for (const entry of this._annotations.values()) {
+        clearedItems += entry.items.length;
+        this._destroyAnnotationEntry(entry);
+      }
+      this._annotations.clear();
+      this._syncUnredirectInhibition();
+      if (clearedWindows > 0) {
+        this._notifyOverlayChanged();
+      }
+      return {
+        ok: true,
+        window_id: 0,
+        cleared_windows: clearedWindows,
+        cleared_items: clearedItems,
+        remaining_count: 0,
+        backend: 'gnome_shell_cairo',
+      };
+    }
+
+    const entry = this._annotations.get(windowId);
+    if (!entry) {
+      return {
+        ok: true,
+        window_id: windowId,
+        cleared_items: 0,
+        remaining_count: 0,
+        items: [],
+        backend: 'gnome_shell_cairo',
+      };
+    }
+
+    if (idSet.size === 0) {
+      const removed = entry.items.length;
+      this._destroyAnnotationEntry(entry);
+      this._annotations.delete(windowId);
+      this._syncUnredirectInhibition();
+      this._notifyOverlayChanged();
+      return {
+        ok: true,
+        window_id: windowId,
+        cleared_items: removed,
+        remaining_count: 0,
+        items: [],
+        backend: 'gnome_shell_cairo',
+      };
+    }
+
+    const kept = entry.items.filter((it) => !idSet.has(it.spec.id));
+    const removed = entry.items.length - kept.length;
+    if (kept.length === 0) {
+      this._destroyAnnotationEntry(entry);
+      this._annotations.delete(windowId);
+      this._syncUnredirectInhibition();
+      if (removed > 0) this._notifyOverlayChanged();
+      return {
+        ok: true,
+        window_id: windowId,
+        cleared_items: removed,
+        remaining_count: 0,
+        items: [],
+        backend: 'gnome_shell_cairo',
+      };
+    }
+
+    entry.items = kept;
+    this._scheduleAnnotationExpiry(entry);
+    entry.actor.queue_repaint();
+    if (removed > 0) this._notifyOverlayChanged();
+    return {
+      ok: true,
+      window_id: windowId,
+      cleared_items: removed,
+      remaining_count: kept.length,
+      items: kept.map((it) => summarizePreparedItem(it, nowMs)),
+      backend: 'gnome_shell_cairo',
+    };
+  }
+
+  listWindowOverlays(windowId = 0, allowedIds?: Set<number>): Record<string, any> {
+    const nowMs = Date.now();
+    if (windowId > 0) {
+      const entry = this._annotations.get(windowId);
+      const items =
+        entry && (!allowedIds || allowedIds.has(windowId))
+          ? entry.items
+              .filter((it) => it.expiresAtMs <= 0 || it.expiresAtMs > nowMs)
+              .map((it) => summarizePreparedItem(it, nowMs))
+          : [];
+      return {
+        window_id: windowId,
+        item_count: items.length,
+        items,
+        backend: 'gnome_shell_cairo',
+      };
+    }
+
+    const windows: Array<Record<string, any>> = [];
+    for (const [wid, entry] of this._annotations.entries()) {
+      if (allowedIds && !allowedIds.has(wid)) continue;
+      const items = entry.items
+        .filter((it) => it.expiresAtMs <= 0 || it.expiresAtMs > nowMs)
+        .map((it) => summarizePreparedItem(it, nowMs));
+      if (items.length > 0) {
+        windows.push({
+          window_id: wid,
+          item_count: items.length,
+          items,
+        });
+      }
+    }
+    return {
+      windows,
+      backend: 'gnome_shell_cairo',
+    };
+  }
+
+  hasWindowOverlay(windowId: number): boolean {
+    const entry = this._annotations.get(windowId);
+    return Boolean(entry && entry.items.length > 0);
+  }
+
+  getWindowOverlayCount(windowId: number): number {
+    const entry = this._annotations.get(windowId);
+    return entry ? entry.items.length : 0;
+  }
+
+  hasAnyWindowOverlay(): boolean {
+    for (const entry of this._annotations.values()) {
+      if (entry.items.length > 0) return true;
+    }
+    return false;
   }
 
   private _cancelAiCursorTimer(): void {
@@ -419,8 +954,12 @@ export class WindowOverlayManager {
       this._aiCursor.hide();
       return;
     }
+    const annEntry = this._annotations.get(this._aiCursorWindowId);
     const borderEntry = this._borders.get(this._aiCursorWindowId);
-    const anchor = borderEntry?.actor ?? this._aiCursorWindow.get_compositor_private?.();
+    const anchor =
+      (annEntry?.actor && !annEntry.actor.is_destroyed?.() ? annEntry.actor : null) ??
+      borderEntry?.actor ??
+      this._aiCursorWindow.get_compositor_private?.();
     if (anchor && anchor.get_parent?.() === global.window_group) {
       if (this._aiCursor.get_parent?.() !== global.window_group) {
         this._aiCursor.get_parent?.()?.remove_child?.(this._aiCursor);

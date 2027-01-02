@@ -438,6 +438,120 @@ StScrollView.muta-body-scroll StScrollBar > .vhandle {
   transition-duration: 150ms;
 }
 
+/* Autonomous Activity Log, Mid-Run Queue Cards, HITL Ask & Conflict Cards */
+.muta-load-older-btn {
+  border-radius: 9px;
+  padding: 6px 10px;
+  font-size: 0.86em;
+  font-weight: 600;
+  transition-duration: 150ms;
+}
+
+.muta-activity-toggle {
+  border-radius: 8px;
+  padding: 4px 8px;
+  font-size: 0.84em;
+  font-weight: 600;
+  text-align: left;
+  transition-duration: 150ms;
+}
+
+.muta-activity-list {
+  border-radius: 8px;
+  padding: 6px 8px;
+  spacing: 4px;
+}
+
+.muta-activity-live {
+  padding-top: 5px;
+  spacing: 3px;
+}
+
+.muta-activity-item {
+  font-size: 0.84em;
+}
+
+.muta-chat-queue-box {
+  spacing: 4px;
+  padding-bottom: 2px;
+}
+
+.muta-queue-header {
+  font-size: 0.8em;
+  font-weight: 700;
+  padding-left: 2px;
+}
+
+.muta-queue-card {
+  border-radius: 10px;
+  padding: 5px 8px;
+  spacing: 6px;
+}
+
+.muta-queue-idx {
+  font-size: 0.78em;
+  font-weight: 700;
+}
+
+.muta-queue-text {
+  font-size: 0.88em;
+}
+
+.muta-queue-steer-btn {
+  border-radius: 6px;
+  padding: 2px 7px;
+  font-size: 0.78em;
+  font-weight: 700;
+  transition-duration: 150ms;
+}
+
+.muta-queue-del-btn {
+  background-color: transparent;
+  border-radius: 6px;
+  padding: 1px 6px;
+  font-size: 0.95em;
+  transition-duration: 150ms;
+}
+
+.muta-card-ask,
+.muta-card-conflict,
+.muta-card-queued-banner {
+  border-radius: 12px;
+  padding: 10px 12px;
+  spacing: 7px;
+}
+
+.muta-ask-handoff-banner {
+  border-radius: 8px;
+  padding: 6px 8px;
+  font-size: 0.86em;
+  font-weight: 600;
+}
+
+.muta-ask-choice-btn {
+  border-radius: 9px;
+  padding: 7px 10px;
+  text-align: left;
+  transition-duration: 150ms;
+}
+
+.muta-ask-entry {
+  font-size: 0.94em;
+}
+
+.muta-history-pin-btn {
+  background-color: transparent;
+  border-radius: 6px;
+  padding: 1px 5px;
+  font-size: 0.9em;
+  transition-duration: 150ms;
+}
+
+.muta-history-ttl {
+  font-size: 0.76em;
+  font-weight: 600;
+}
+
 /* Composer, Context Chips & Model Picker */
 .muta-chat-composer {
   padding: 6px 10px 0 10px;
@@ -1166,6 +1280,33 @@ StScrollView.muta-body-scroll StScrollBar > .vhandle:active {
   color: #8ff0a4;
 }
 
+.muta-badge-overlay {
+  background-color: rgba(145, 65, 172, 0.28);
+  border: 1px solid rgba(220, 138, 221, 0.55);
+  color: #e5b8f4;
+  margin-right: 4px;
+}
+
+.muta-inst-tag-overlay-on {
+  background-color: rgba(46, 194, 126, 0.24);
+  color: #8ff0a4;
+}
+
+.muta-inst-tag-overlay-off {
+  background-color: rgba(224, 27, 36, 0.22);
+  color: #ff9c8f;
+}
+
+.muta-inst-tag-auto-on {
+  background-color: rgba(53, 132, 228, 0.26);
+  color: #99c1f1;
+}
+
+.muta-inst-tag-auto-off {
+  background-color: rgba(255, 255, 255, 0.1);
+  color: rgba(255, 255, 255, 0.62);
+}
+
 .muta-badge-ai {
   background-color: rgba(53, 132, 228, 0.28);
   color: #99c1f1;
@@ -1333,6 +1474,44 @@ StScrollView.muta-body-scroll StScrollBar > .vhandle:active {
   color: #ff9c8f;
 }
 
+.muta-history-pin-btn {
+  color: rgba(255, 255, 255, 0.42);
+}
+
+.muta-history-pin-btn:hover {
+  background-color: rgba(255, 255, 255, 0.1);
+  color: #ffffff;
+}
+
+.muta-history-pin-active {
+  background-color: st-transparentize(-st-accent-color, 0.78);
+  color: st-mix(-st-accent-color, #ffffff, 65%);
+}
+
+.muta-history-status-running {
+  background-color: rgba(53, 132, 228, 0.26);
+  color: #99c1f1;
+}
+
+.muta-history-status-waiting {
+  background-color: rgba(229, 165, 10, 0.28);
+  color: #f8e45c;
+}
+
+.muta-history-status-queued {
+  background-color: rgba(145, 65, 172, 0.26);
+  color: #e8b8f0;
+}
+
+.muta-history-status-unread {
+  background-color: rgba(46, 194, 126, 0.26);
+  color: #8ff0a4;
+}
+
+.muta-history-ttl {
+  color: #f8e45c;
+}
+
 .muta-chat-welcome-title {
   color: #ffffff;
 }
@@ -1438,6 +1617,114 @@ StScrollView.muta-body-scroll StScrollBar > .vhandle:active {
   background-color: #c01c28;
   border-color: transparent;
   color: #ffffff;
+}
+
+.muta-load-older-btn {
+  background-color: rgba(255, 255, 255, 0.07);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  color: rgba(255, 255, 255, 0.85);
+}
+
+.muta-load-older-btn:hover {
+  background-color: rgba(255, 255, 255, 0.13);
+  color: #ffffff;
+}
+
+.muta-activity-toggle {
+  background-color: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  color: rgba(255, 255, 255, 0.78);
+}
+
+.muta-activity-toggle:hover {
+  background-color: rgba(255, 255, 255, 0.12);
+  color: #ffffff;
+}
+
+.muta-activity-list {
+  background-color: rgba(0, 0, 0, 0.22);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.muta-activity-live {
+  border-top: 1px solid rgba(255, 255, 255, 0.1);
+}
+
+.muta-activity-item {
+  color: rgba(255, 255, 255, 0.76);
+}
+
+.muta-activity-item-err {
+  color: #ff9c8f;
+}
+
+.muta-queue-header {
+  color: rgba(255, 255, 255, 0.62);
+}
+
+.muta-queue-card {
+  background-color: #2e2e32;
+  border: 1px solid st-transparentize(-st-accent-color, 0.55);
+}
+
+.muta-queue-idx {
+  color: st-mix(-st-accent-color, #ffffff, 65%);
+}
+
+.muta-queue-text {
+  color: #f6f6f7;
+}
+
+.muta-queue-steer-btn {
+  background-color: st-transparentize(-st-accent-color, 0.74);
+  border: 1px solid st-transparentize(-st-accent-color, 0.45);
+  color: #ffffff;
+}
+
+.muta-queue-steer-btn:hover {
+  background-color: -st-accent-color;
+  color: -st-accent-fg-color;
+}
+
+.muta-queue-del-btn {
+  color: rgba(255, 255, 255, 0.55);
+}
+
+.muta-queue-del-btn:hover {
+  background-color: rgba(224, 27, 36, 0.24);
+  color: #ff9c8f;
+}
+
+.muta-card-ask {
+  background-color: #2e2e32;
+  border: 1px solid rgba(246, 211, 45, 0.62);
+  box-shadow: 0 1px 4px rgba(0, 0, 6, 0.3);
+}
+
+.muta-ask-handoff-banner {
+  background-color: rgba(53, 132, 228, 0.16);
+  border: 1px solid rgba(98, 160, 234, 0.45);
+  color: #cde1fa;
+}
+
+.muta-ask-choice-btn {
+  background-color: rgba(255, 255, 255, 0.07);
+  border: 1px solid rgba(255, 255, 255, 0.13);
+}
+
+.muta-ask-choice-btn:hover {
+  background-color: st-transparentize(-st-accent-color, 0.78);
+  border-color: st-transparentize(-st-accent-color, 0.45);
+}
+
+.muta-card-conflict {
+  background-color: #2e2e32;
+  border: 1px solid rgba(255, 163, 72, 0.65);
+}
+
+.muta-card-queued-banner {
+  background-color: rgba(145, 65, 172, 0.16);
+  border: 1px solid rgba(192, 97, 203, 0.48);
 }
 
 .muta-context-chip {
@@ -2160,6 +2447,33 @@ StScrollView.muta-md-hscroll StScrollBar > .hhandle:hover {
   color: #1f7a4c;
 }
 
+.muta-theme-light .muta-badge-overlay {
+  background-color: rgba(145, 65, 172, 0.14);
+  border: 1px solid rgba(145, 65, 172, 0.42);
+  color: #613583;
+  margin-right: 4px;
+}
+
+.muta-theme-light .muta-inst-tag-overlay-on {
+  background-color: rgba(38, 162, 105, 0.16);
+  color: #1f7a4c;
+}
+
+.muta-theme-light .muta-inst-tag-overlay-off {
+  background-color: rgba(224, 27, 36, 0.12);
+  color: #a51d2d;
+}
+
+.muta-theme-light .muta-inst-tag-auto-on {
+  background-color: rgba(53, 132, 228, 0.16);
+  color: #1a5fb4;
+}
+
+.muta-theme-light .muta-inst-tag-auto-off {
+  background-color: rgba(0, 0, 6, 0.08);
+  color: rgba(0, 0, 6, 0.58);
+}
+
 .muta-theme-light .muta-badge-ai {
   background-color: rgba(53, 132, 228, 0.16);
   color: #1a5fb4;
@@ -2326,6 +2640,44 @@ StScrollView.muta-md-hscroll StScrollBar > .hhandle:hover {
   color: #c01c28;
 }
 
+.muta-theme-light .muta-history-pin-btn {
+  color: rgba(0, 0, 6, 0.42);
+}
+
+.muta-theme-light .muta-history-pin-btn:hover {
+  background-color: rgba(0, 0, 6, 0.08);
+  color: #18181b;
+}
+
+.muta-theme-light .muta-history-pin-active {
+  background-color: st-transparentize(-st-accent-color, 0.84);
+  color: st-darken(-st-accent-color, 10%);
+}
+
+.muta-theme-light .muta-history-status-running {
+  background-color: rgba(53, 132, 228, 0.16);
+  color: #1a5fb4;
+}
+
+.muta-theme-light .muta-history-status-waiting {
+  background-color: rgba(229, 165, 10, 0.22);
+  color: #8a5a00;
+}
+
+.muta-theme-light .muta-history-status-queued {
+  background-color: rgba(129, 61, 156, 0.15);
+  color: #613583;
+}
+
+.muta-theme-light .muta-history-status-unread {
+  background-color: rgba(38, 162, 105, 0.16);
+  color: #1f7a4c;
+}
+
+.muta-theme-light .muta-history-ttl {
+  color: #9c6e03;
+}
+
 .muta-theme-light .muta-chat-welcome-title {
   color: #18181b;
 }
@@ -2431,6 +2783,114 @@ StScrollView.muta-md-hscroll StScrollBar > .hhandle:hover {
   background-color: #e01b24;
   border-color: transparent;
   color: #ffffff;
+}
+
+.muta-theme-light .muta-load-older-btn {
+  background-color: rgba(0, 0, 6, 0.05);
+  border: 1px solid rgba(0, 0, 6, 0.12);
+  color: rgba(0, 0, 6, 0.78);
+}
+
+.muta-theme-light .muta-load-older-btn:hover {
+  background-color: rgba(0, 0, 6, 0.1);
+  color: #18181b;
+}
+
+.muta-theme-light .muta-activity-toggle {
+  background-color: rgba(0, 0, 6, 0.045);
+  border: 1px solid rgba(0, 0, 6, 0.09);
+  color: rgba(0, 0, 6, 0.72);
+}
+
+.muta-theme-light .muta-activity-toggle:hover {
+  background-color: rgba(0, 0, 6, 0.09);
+  color: #18181b;
+}
+
+.muta-theme-light .muta-activity-list {
+  background-color: #f3f3f5;
+  border: 1px solid rgba(0, 0, 6, 0.09);
+}
+
+.muta-theme-light .muta-activity-live {
+  border-top: 1px solid rgba(0, 0, 6, 0.09);
+}
+
+.muta-theme-light .muta-activity-item {
+  color: rgba(0, 0, 6, 0.72);
+}
+
+.muta-theme-light .muta-activity-item-err {
+  color: #a51d2d;
+}
+
+.muta-theme-light .muta-queue-header {
+  color: rgba(0, 0, 6, 0.56);
+}
+
+.muta-theme-light .muta-queue-card {
+  background-color: #ffffff;
+  border: 1px solid st-transparentize(-st-accent-color, 0.52);
+}
+
+.muta-theme-light .muta-queue-idx {
+  color: st-darken(-st-accent-color, 10%);
+}
+
+.muta-theme-light .muta-queue-text {
+  color: #222226;
+}
+
+.muta-theme-light .muta-queue-steer-btn {
+  background-color: st-transparentize(-st-accent-color, 0.84);
+  border: 1px solid st-transparentize(-st-accent-color, 0.5);
+  color: st-darken(-st-accent-color, 10%);
+}
+
+.muta-theme-light .muta-queue-steer-btn:hover {
+  background-color: -st-accent-color;
+  color: -st-accent-fg-color;
+}
+
+.muta-theme-light .muta-queue-del-btn {
+  color: rgba(0, 0, 6, 0.48);
+}
+
+.muta-theme-light .muta-queue-del-btn:hover {
+  background-color: rgba(224, 27, 36, 0.14);
+  color: #c01c28;
+}
+
+.muta-theme-light .muta-card-ask {
+  background-color: #ffffff;
+  border: 1px solid rgba(205, 147, 9, 0.65);
+  box-shadow: 0 1px 3px rgba(0, 0, 6, 0.08);
+}
+
+.muta-theme-light .muta-ask-handoff-banner {
+  background-color: rgba(53, 132, 228, 0.1);
+  border: 1px solid rgba(53, 132, 228, 0.36);
+  color: #1a5fb4;
+}
+
+.muta-theme-light .muta-ask-choice-btn {
+  background-color: rgba(0, 0, 6, 0.04);
+  border: 1px solid rgba(0, 0, 6, 0.12);
+}
+
+.muta-theme-light .muta-ask-choice-btn:hover {
+  background-color: st-transparentize(-st-accent-color, 0.86);
+  border-color: st-transparentize(-st-accent-color, 0.48);
+}
+
+.muta-theme-light .muta-card-conflict {
+  background-color: #ffffff;
+  border: 1px solid rgba(198, 70, 0, 0.52);
+}
+
+.muta-theme-light .muta-card-queued-banner {
+  background-color: rgba(129, 61, 156, 0.1);
+  border: 1px solid rgba(129, 61, 156, 0.38);
 }
 
 .muta-theme-light .muta-context-chip {
@@ -2934,6 +3394,11 @@ StScrollView.muta-md-hscroll StScrollBar > .hhandle:hover {
 .muta-theme-dark.muta-theme-hc .muta-btn,
 .muta-theme-dark.muta-theme-hc .muta-picker-panel,
 .muta-theme-dark.muta-theme-hc .muta-inst-entry-scroll,
+.muta-theme-dark.muta-theme-hc .muta-queue-card,
+.muta-theme-dark.muta-theme-hc .muta-card-ask,
+.muta-theme-dark.muta-theme-hc .muta-card-conflict,
+.muta-theme-dark.muta-theme-hc .muta-card-queued-banner,
+.muta-theme-dark.muta-theme-hc .muta-activity-list,
 .muta-quick-menu.muta-theme-dark.muta-theme-hc,
 .muta-context-overlay.muta-theme-dark.muta-theme-hc {
   border-color: rgba(255, 255, 255, 0.45);
@@ -2973,6 +3438,11 @@ StScrollView.muta-md-hscroll StScrollBar > .hhandle:hover {
 .muta-theme-light.muta-theme-hc .muta-btn,
 .muta-theme-light.muta-theme-hc .muta-picker-panel,
 .muta-theme-light.muta-theme-hc .muta-inst-entry-scroll,
+.muta-theme-light.muta-theme-hc .muta-queue-card,
+.muta-theme-light.muta-theme-hc .muta-card-ask,
+.muta-theme-light.muta-theme-hc .muta-card-conflict,
+.muta-theme-light.muta-theme-hc .muta-card-queued-banner,
+.muta-theme-light.muta-theme-hc .muta-activity-list,
 .muta-quick-menu.muta-theme-light.muta-theme-hc,
 .muta-context-overlay.muta-theme-light.muta-theme-hc {
   border-color: rgba(0, 0, 6, 0.45);
@@ -3049,6 +3519,11 @@ StScrollView.muta-md-hscroll StScrollBar > .hhandle:hover {
   border-radius: 7px;
   background-color: #3584e4;
   border: 2px solid #ffffff;
+}
+
+.muta-ai-annotation-overlay {
+  background-color: transparent;
+  border: none;
 }
 
 .muta-edge-trigger {

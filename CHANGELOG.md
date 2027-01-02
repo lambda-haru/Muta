@@ -7,6 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0] - 2027-01-02
+
+### Added
+- **Multi-Thread Parallel Chat Execution, Window Locks, Steering & Autonomous Mode (`daemon/src/muta_daemon/thread_orchestrator.py`, `daemon/src/muta_daemon/chat_store.py`, `daemon/src/muta_daemon/agent_driver.py`, `daemon/src/muta_daemon/dbus_service.py`, `shell-extension/src/sidebar.ts`, `daemon/tests/test_autonomous_chat.py`)**:
+  - Added `ChatThreadOrchestrator` supporting parallel background chat threads (configurable `agent.max_parallel_threads`), Boost-mode serial auto-queueing, per-thread window write locks with conflict resolution (`ask` / `wait` / `exclude`), per-thread console sessions (`thread_<id>`), mid-run message queueing & immediate interrupt-and-steer, pinned threads, and inactivity TTL pruning (`agent.history_ttl_days`).
+  - Added human-in-the-loop `desktop_ask_user` (question / manual action with temporary ownership handoff) and `chat_report_progress` across Daemon, MCP, and Sidebar Chat UI, plus autonomous multi-cycle execution with configurable cycle cap (`agent.autonomous_max_cycles`, default `10`) and anti-injection history compaction.
+- **Click-Through Transparent Window Overlays (`daemon/src/muta_daemon/overlay.py`, `shell-extension/src/overlayRenderer.ts`, `shell-extension/src/windowOverlay.ts`, `daemon/tests/test_overlay.py`, `shell-extension/tests/overlay_gjs_test.mjs`)**:
+  - Added `desktop_window_overlay` (`set` / `add` / `remove` / `clear` / `list`) rendering Cairo/Pango/librsvg annotations (`text`, `rect`, `circle`, `arrow`, `line`, `image`/inline SVG) clipped to permitted windows with per-chat/global enable controls, TTL expiry, and Layer 2/3 SVG sanitization (`<style>` child-element rejection and `<use>` cycle/fanout guards).
+- **Second Comprehensive Security & Functional Audit (`docs/AUDIT_v2.md`, `daemon/tests/test_security_and_audit_fixes.py`)**:
+  - Re-verified all 24 items from `docs/AUDIT.md`, audited all post-`v0.3.0` features, and remediated all 23 detected/regressed findings (`SEC-13`–`SEC-25`, `FUNC-13`–`FUNC-22`) with automated regression tests.
+
+### Security
+- **Layer 1 Isolated `seat1` Clipboard, Auth Dialog & Environment Hardening (`patches/mutter/`, `scripts/build-mutter.sh`, `scripts/setup-dev.sh`)**:
+  - Implemented `seat1`-isolated Wayland paste (`MetaAiBytesOffer`) and client selection capture in Mutter C so Wayland native windows never touch human `seat0` `St.Clipboard`; gated XWayland fallback and `desktop_clipboard(scope="user")` behind explicit interactive user approval (`once` / `thread` / `deny`) (`SEC-19`).
+  - Blocked `OWNER_AI` auto-inheritance for authentication dialogs (Polkit / GCR / Keyring) and XWayland/`transient_for`/`xdg_activation` paths (`SEC-21`), prevented single-window Shared resume from clearing global emergency lock (`FUNC-17`), stripped `/opt/muta` from `LD_LIBRARY_PATH` / `GI_TYPELIB_PATH` in `MetaLaunchContext`, and kept `/opt/muta` owned by `root:root` (`SEC-25`).
+- **Layer 2 `Compositor` Caller Auth, Thread Isolation & Handoff Privacy Blocklist (`shell-extension/src/compositorDbus.ts`, `shell-extension/src/windowOverlay.ts`, `shell-extension/src/windowMenuPatch.ts`, `shell-extension/src/sidebar.ts`)**:
+  - Converted exported `Compositor` D-Bus methods to async `invocation`-verified dispatch restricting management/handoff/host-clipboard APIs to `muta-daemon` and AI APIs to verified `muta-daemon` / `muta-mcp` / thread-scoped `xdg-dbus-proxy`, and routed `applyWindowContextMap` through `_isBoostExcludedApp` and `HandoverManager` (`SEC-20`).
+  - Enforced per-thread window write locks, `conflict_mode="exclude"` read/write blocks, per-thread `MUTA_THREAD_TOKEN` / `xdg-dbus-proxy` attribution, `thread_<id>` console isolation, and `ClearWindowOverlay(0)` scoping (`SEC-17`).
+  - Hardened `desktop_ask_user` handoff across both `OWNER_AI` and `OWNER_SHARED` (including Boost Mode) with a global hard privacy blocklist (blocking all threads, `ai_read_scope="all_windows"`, AT-SPI2, external MCP, and blacking out rects in `CaptureScreen`), owner-epoch verification on restore, and never auto-reclaiming on `cancelled` or `StopChat` (`SEC-18`).
+- **Layer 3/4 AT-SPI2, Lockscreen, CLI Sandbox, `$HOME` Masking & Portal Hardening (`daemon/src/muta_daemon/`, `mcp-server/src/muta_mcp/`)**:
+  - Enforced compositor-authoritative window metadata and `excluded_windows` filtering in `GetA11ySnapshot` / `ReadA11yText` (`SEC-13`) and fail-closed behavior during screen lock or offline Compositor (`SEC-14`).
+  - Mounted CLI agent workspaces read-only per thread, stacked `--ro-bind` guards over executable CLI config/hook/plugin paths in-place without copying credentials, sandboxed `agy models` inside `bwrap`, and restricted Codex `model_catalog_json` under `~/.codex/` (`SEC-15`).
+  - Hardened `$HOME` RW persistence masking for uncreated dotfiles/symlinks (`SEC-16`), anti-injection compaction preserving Custom Instructions (`SEC-22`), split PTY `ConsoleSendInput` line reconstruction & network enforcement, `--clearenv` for GUI/portal `bwrap`, and fail-closed `OWNER_AI` resolution in `file_chooser_portal.py` (`SEC-24`).
+
+### Fixed
+- **Concurrency, Responsiveness & UI Consistency (`FUNC-13`–`FUNC-22`)**:
+  - Moved overlay RPCs onto worker threads to prevent GLib MainLoop deadlocks (`FUNC-13`), added immediate cancellation for `batch_actions` sleeps, approvals, `console_exec`, and CLI stop (`SIGTERM -> SIGKILL`) (`FUNC-14`), released `_seat1_lock` during sleeps and approval waits (`FUNC-15`), serialized concurrent `ask_user` calls per thread (`FUNC-16`), purged orchestrator & thread console state on `DeleteChatThread` / TTL prune (`FUNC-19`), validated HTTP API base URLs with a 32 MiB response limit (`FUNC-20`), locked `deny`-rule apps in window menus/sidebar (`FUNC-21`), and synced Sidebar Console & external terminal attach to the active chat thread's `thread_<id>` session (`FUNC-22`).
+
 ## [0.6.1] - 2027-01-01
 
 ### Fixed

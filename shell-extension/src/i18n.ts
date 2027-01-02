@@ -91,6 +91,7 @@ const STRINGS: Record<string, Record<ResolvedLang, string>> = {
   'win.title': { ja: 'ウィンドウ一覧', en: 'Managed Windows' },
   'win.empty': { ja: '管理対象のウィンドウはありません。', en: 'No open windows.' },
   'win.protected': { ja: '保護済み', en: 'Protected' },
+  'win.denied': { ja: 'ポリシー拒否', en: 'Policy Denied' },
   'win.full_host': { ja: 'フル権限', en: 'FULL HOST' },
   'win.paused': { ja: '一時停止中', en: 'PAUSED' },
   'win.readable': { ja: '読取可', en: 'Read' },
@@ -100,6 +101,9 @@ const STRINGS: Record<string, Record<ResolvedLang, string>> = {
   'win.btn.read': { ja: 'Read', en: 'Read' },
   'win.btn.global': { ja: '🌐 Global', en: '🌐 Global' },
   'win.badge.global': { ja: '🌐 GLOBAL', en: '🌐 GLOBAL' },
+  'win.badge.overlay': { ja: '✦ OVERLAY ({n})', en: '✦ OVERLAY ({n})' },
+  'win.btn.clear_overlay': { ja: 'オーバーレイ消去', en: 'Clear Overlay' },
+  'win.btn.clear_all_overlays': { ja: '全オーバーレイ消去', en: 'Clear Overlays' },
   'win.btn.min': { ja: '最小化', en: 'Min' },
   'win.btn.unmin': { ja: '復元', en: 'Show' },
   // Handover cards
@@ -146,6 +150,8 @@ const STRINGS: Record<string, Record<ResolvedLang, string>> = {
   },
   // Approvals
   'appr.approve': { ja: '許可', en: 'Approve' },
+  'appr.allow_once': { ja: '今回のみ許可', en: 'Allow Once' },
+  'appr.allow_thread': { ja: 'このスレッド中は許可', en: 'Allow for This Chat' },
   'appr.deny': { ja: '拒否', en: 'Deny' },
   'appr.reclaim_all': { ja: 'すべて User へ戻す', en: 'Reclaim all to User' },
   'appr.wait': { ja: '再接続を待つ', en: 'Wait for reconnect' },
@@ -155,6 +161,7 @@ const STRINGS: Record<string, Record<ResolvedLang, string>> = {
   'appr.path.rw_persist': { ja: 'RW (永続)', en: 'RW (Persist)' },
   // Console tab
   'con.title': { ja: '隔離コンソール (bwrap)', en: 'Isolated Console (bwrap)' },
+  'con.title_thread': { ja: '隔離コンソール ({id})', en: 'Isolated Console ({id})' },
   'con.open_term': { ja: '端末で開く', en: 'Open Terminal' },
   'con.empty': {
     ja: '(待機中。下の入力欄から実行するか外部端末で開けます)',
@@ -215,6 +222,63 @@ const STRINGS: Record<string, Record<ResolvedLang, string>> = {
   'chat.inst_reset_global': { ja: '戻す', en: 'Reset' },
   'chat.inst_boost_tag': { ja: 'Boost', en: 'Boost' },
   'chat.inst_custom_tag': { ja: '個別', en: 'Custom' },
+  'chat.inst_overlay_label': { ja: 'ウィンドウオーバーレイ', en: 'Window Overlay' },
+  'chat.inst_overlay_on': { ja: '許可', en: 'ON' },
+  'chat.inst_overlay_off': { ja: '無効', en: 'OFF' },
+  'chat.inst_auto_label': { ja: '自律タスク完遂モード', en: 'Autonomous Task Mode' },
+  'chat.inst_auto_on': { ja: 'ON', en: 'ON' },
+  'chat.inst_auto_off': { ja: 'OFF', en: 'OFF' },
+  // Autonomous progress log, mid-run queue & immediate steer
+  'chat.activity_log_title': { ja: '作業ログ ({n}件)', en: 'Activity Log ({n})' },
+  'chat.activity_live_title': { ja: '作業中 ({n}ステップ)', en: 'Working ({n} steps)' },
+  'chat.queued_header': { ja: '追記キュー ({n})', en: 'Queued Follow-ups ({n})' },
+  'chat.queued_send_now': { ja: '即時送信', en: 'Send Now' },
+  'chat.queued_waiting_boost': {
+    ja: '⏳ Boost モード実行中のため順番待ちしています（前のスレッド完了後に自動開始）',
+    en: '⏳ Queued while another thread runs in Boost Mode (starts automatically next)',
+  },
+  'chat.queued_waiting_limit': {
+    ja: '⏳ 並列実行上限に達しているため順番待ちしています（空き次第自動開始）',
+    en: '⏳ Queued at parallel execution limit (starts automatically when a slot opens)',
+  },
+  'chat.queued_waiting_window': {
+    ja: '⏳ ウィンドウ使用中のスレッド完了を待っています（解放され次第自動開始）',
+    en: '⏳ Waiting for another thread to release overlapping windows (starts automatically)',
+  },
+  // Human-in-the-loop question / action handoff card
+  'chat.ask_question_title': { ja: '❓ AI からの質問', en: '❓ Question from AI' },
+  'chat.ask_action_title': { ja: '🖐️ ユーザー操作のお願い', en: '🖐️ Manual Action Requested' },
+  'chat.ask_handoff_private': {
+    ja: '🔒 「{win}」をプライバシー保護のため User（非閲覧）へ一時切替しました。完了後に自動で AI へ戻ります。',
+    en: '🔒 Temporarily switched "{win}" to private User mode. Ownership will restore to AI when done.',
+  },
+  'chat.ask_handoff_shared': {
+    ja: '🤝 「{win}」を Shared（一時停止）へ一時切替しました。完了後に自動で AI へ戻ります。',
+    en: '🤝 Temporarily switched "{win}" to paused Shared mode. Ownership will restore to AI when done.',
+  },
+  'chat.ask_done_btn': { ja: '操作完了して続行', en: 'Done & Continue' },
+  'chat.ask_submit_btn': { ja: '回答を送信', en: 'Send Answer' },
+  'chat.ask_cancel_btn': { ja: '見送る / キャンセル', en: 'Decline / Cancel' },
+  'chat.ask_hint': { ja: '回答を入力（下のチャット欄からも送信可）…', en: 'Type your reply (or send from chat input below)…' },
+  'chat.ask_notify_title': { ja: 'Muta AI が応答を待っています', en: 'Muta AI is waiting for your input' },
+  // Overlapping window conflict prompt
+  'chat.conflict_title': { ja: '🔒 他スレッドがウィンドウを使用中', en: '🔒 Window Locked by Another Thread' },
+  'chat.conflict_desc': {
+    ja: '以下のウィンドウは別スレッドが実行中のためロックされています：\n{list}',
+    en: 'These windows are locked by currently running thread(s):\n{list}',
+  },
+  'chat.conflict_wait': { ja: '完了待ちでキュー開始', en: 'Queue & Wait for Completion' },
+  'chat.conflict_exclude': { ja: '重複ウィンドウを除いて即開始', en: 'Start Now Without Overlapping Windows' },
+  // History badges, pin, TTL & pagination
+  'chat.history_running': { ja: '● 実行中', en: '● Running' },
+  'chat.history_waiting': { ja: '❓ 回答待ち', en: '❓ Waiting' },
+  'chat.history_queued': { ja: '⏳ 待機中', en: '⏳ Queued' },
+  'chat.history_unread': { ja: '● 未読', en: '● Unread' },
+  'chat.history_pin': { ja: '📌', en: '📌' },
+  'chat.history_unpin': { ja: 'ピン留め中', en: 'Pinned' },
+  'chat.history_expires_days': { ja: 'あと{d}日', en: '{d}d left' },
+  'chat.history_expires_today': { ja: 'まもなく削除', en: 'Expires soon' },
+  'chat.load_older': { ja: '↑ 過去のメッセージを読み込む（残り {n} 件）', en: '↑ Load older messages ({n} more)' },
   'chat.inst_thread_label': { ja: 'このチャット専用の追加指示', en: 'Chat-Specific Addendum' },
   'chat.inst_thread_hint': {
     ja: 'このチャットだけの前提や出力形式を記述（Enter で改行・自動保存）…',
@@ -237,6 +301,7 @@ const STRINGS: Record<string, Record<ResolvedLang, string>> = {
   'wmenu.switch_shared': { ja: 'Shared に切替', en: 'Switch to Shared' },
   'wmenu.resume_ai': { ja: 'AI を再開', en: 'Resume AI' },
   'wmenu.allow_read': { ja: 'AI に読み取り許可', en: 'Allow AI to Read' },
+  'wmenu.clear_overlay': { ja: 'オーバーレイを消去', en: 'Clear Overlay' },
   'wmenu.minimize': { ja: '最小化', en: 'Hide' },
   'wmenu.move': { ja: '移動', en: 'Move' },
 };

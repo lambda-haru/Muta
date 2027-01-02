@@ -42,6 +42,10 @@ export interface PolicyConfig {
     timeout_sec: number;
     openai_base_url?: string;
     claude_base_url?: string;
+    autonomous_default?: boolean;
+    autonomous_max_cycles?: number;
+    max_parallel_threads?: number;
+    history_ttl_days?: number;
   };
   boost?: {
     sandbox_mode: BoostSandboxMode;
@@ -55,6 +59,7 @@ export interface PolicyConfig {
   };
   windows: {
     ai_read_scope: 'flagged_only' | 'all_windows';
+    ai_overlay_default?: boolean;
     app_read_rules: Array<{ app_id_pattern: string; decision: Decision; reason: string }>;
     shared_passthrough_apps: string[];
     shared_auto_resume_sec: number;
@@ -86,11 +91,65 @@ export interface ApprovalRequest {
   detail: Record<string, string>;
 }
 
+export interface ActivityLogItem {
+  kind: string;
+  text: string;
+  timestamp?: string;
+  tool?: string;
+  status?: string;
+  detail?: string;
+}
+
+export interface QueuedChatMessage {
+  id: string;
+  text: string;
+  created_at: number;
+}
+
+export interface UserQuestionRequest {
+  question_id: string;
+  thread_id: string;
+  kind: 'question' | 'action';
+  prompt: string;
+  choices: string[];
+  allow_free_text: boolean;
+  window_id: number;
+  keep_readable: boolean;
+  action_label: string;
+  handoff_applied: boolean;
+  handoff_target_owner: string;
+  handoff_window_title: string;
+  created_at: number;
+}
+
+export type ThreadRunStateKind = 'idle' | 'running' | 'waiting_user' | 'queued';
+
+export interface ThreadRuntimeState {
+  thread_id: string;
+  state: ThreadRunStateKind;
+  thinking_text: string;
+  progress_items: ActivityLogItem[];
+  queued_messages: QueuedChatMessage[];
+  pending_question: UserQuestionRequest | null;
+  locked_window_ids: number[];
+  unread: boolean;
+  queue_reason: string;
+}
+
+export interface WindowConflictItem {
+  window_id: number;
+  holder_thread_id: string;
+  holder_title: string;
+}
+
 export interface ChatMessage {
+  id?: string;
   role: string;
   text: string;
   meta: Record<string, string>;
   timestamp?: string;
+  activity_log?: ActivityLogItem[];
+  question_card?: Record<string, any>;
 }
 
 export interface WindowContextEntry {
@@ -128,4 +187,117 @@ export interface ChatThreadInstructions {
   disable_global: boolean;
   rule_overrides: Record<string, boolean>;
   custom_text: string;
+  allow_overlay?: boolean | null;
+  autonomous_mode?: boolean | null;
 }
+
+export type RgbaTuple = [number, number, number, number];
+
+export interface OverlayItemBase {
+  id: string;
+  type: 'text' | 'image' | 'rect' | 'circle' | 'arrow' | 'line';
+  opacity: number;
+  z_index: number;
+  ttl_ms: number;
+}
+
+export interface OverlayTextItem extends OverlayItemBase {
+  type: 'text';
+  x: number;
+  y: number;
+  text: string;
+  font_size: number;
+  bold: boolean;
+  italic: boolean;
+  monospace: boolean;
+  color_rgba: RgbaTuple;
+  bg_rgba: RgbaTuple | null;
+  border_rgba: RgbaTuple | null;
+  border_width: number;
+  padding: number;
+  border_radius: number;
+  max_width: number;
+  align: 'left' | 'center' | 'right';
+  anchor: 'top_left' | 'top_right' | 'bottom_left' | 'bottom_right' | 'center';
+  shadow: boolean;
+}
+
+export interface OverlayImageItem extends OverlayItemBase {
+  type: 'image';
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  natural_width: number;
+  natural_height: number;
+  image_kind: 'svg' | 'png_base64';
+  svg?: string;
+  png_base64?: string;
+  fit: 'contain' | 'cover' | 'fill';
+  border_radius: number;
+  bg_rgba: RgbaTuple | null;
+  border_rgba: RgbaTuple | null;
+  border_width: number;
+}
+
+export interface OverlayRectItem extends OverlayItemBase {
+  type: 'rect';
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  color_rgba: RgbaTuple;
+  fill_rgba: RgbaTuple | null;
+  stroke_width: number;
+  border_radius: number;
+  dashed: boolean;
+  label: string;
+  label_color_rgba: RgbaTuple;
+  label_bg_rgba: RgbaTuple | null;
+}
+
+export interface OverlayCircleItem extends OverlayItemBase {
+  type: 'circle';
+  cx: number;
+  cy: number;
+  rx: number;
+  ry: number;
+  color_rgba: RgbaTuple;
+  fill_rgba: RgbaTuple | null;
+  stroke_width: number;
+  dashed: boolean;
+  label: string;
+  label_color_rgba: RgbaTuple;
+  label_bg_rgba: RgbaTuple | null;
+}
+
+export interface OverlayArrowItem extends OverlayItemBase {
+  type: 'arrow';
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+  color_rgba: RgbaTuple;
+  stroke_width: number;
+  head_size: number;
+  dashed: boolean;
+  label: string;
+  label_color_rgba: RgbaTuple;
+  label_bg_rgba: RgbaTuple | null;
+}
+
+export interface OverlayLineItem extends OverlayItemBase {
+  type: 'line';
+  points: Array<[number, number]>;
+  color_rgba: RgbaTuple;
+  stroke_width: number;
+  dashed: boolean;
+}
+
+export type OverlayItem =
+  | OverlayTextItem
+  | OverlayImageItem
+  | OverlayRectItem
+  | OverlayCircleItem
+  | OverlayArrowItem
+  | OverlayLineItem;

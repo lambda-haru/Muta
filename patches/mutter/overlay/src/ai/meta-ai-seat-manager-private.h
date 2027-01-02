@@ -4,10 +4,13 @@
 
 #pragma once
 
+#include <wayland-server.h>
+
 #include "clutter/clutter.h"
 #include "meta/display.h"
 #include "meta/meta-ai-seat-manager.h"
 #include "meta/window.h"
+#include "wayland/meta-wayland-data-source.h"
 #include "wayland/meta-wayland-types.h"
 
 MetaAiSeatManager * meta_ai_seat_manager_new (MetaDisplay *display);
@@ -38,6 +41,13 @@ void meta_ai_seat_manager_on_window_created (MetaAiSeatManager *manager,
 /* Called from meta_window_unmanage() so weak/focus/surface refs never dangle. */
 void meta_ai_seat_manager_on_window_unmanaged (MetaAiSeatManager *manager,
                                                MetaWindow        *window);
+
+/* Called from meta-wayland-data-device.c to capture AI Ctrl+C selection into seat1
+ * without modifying or leaking seat0's MetaSelection / St.Clipboard (SEC-19).
+ */
+gboolean meta_ai_seat_manager_try_intercept_selection (MetaAiSeatManager     *manager,
+                                                       struct wl_client      *client,
+                                                       MetaWaylandDataSource *source);
 
 /* Internal MetaWindow state helpers (defined in core/window.c) */
 void meta_window_set_ai_state_internal (MetaWindow       *window,

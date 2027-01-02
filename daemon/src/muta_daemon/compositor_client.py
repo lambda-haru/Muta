@@ -8,6 +8,7 @@ from gi.repository import Gio, GLib
 
 from .capture import RawFrame, decode_memfd_rgba
 from .errors import (
+    ERR_APPROVAL_REQUIRED,
     ERR_BACKEND_UNAVAILABLE,
     ERR_NOT_FOUND,
     ERR_PAUSED_BY_USER,
@@ -20,6 +21,8 @@ def _muta_error_from_glib(exc: GLib.Error, context: str) -> MutaError:
     msg = exc.message or str(exc)
     if "ERR_PERMISSION_DENIED" in msg:
         return MutaError(ERR_PERMISSION_DENIED, msg)
+    if "ERR_APPROVAL_REQUIRED" in msg:
+        return MutaError(ERR_APPROVAL_REQUIRED, msg)
     if "ERR_PAUSED_BY_USER" in msg:
         return MutaError(ERR_PAUSED_BY_USER, msg)
     if "ERR_NOT_FOUND" in msg:
@@ -88,6 +91,17 @@ class CompositorClient:
             return []
         (windows,) = self._call("ListWindows")
         return list(windows)
+
+    def list_excluded_windows(self) -> list[dict[str, Any]]:
+        if not self.is_available():
+            return []
+        try:
+            (windows,) = self._call("ListExcludedWindows")
+            return list(windows)
+        except MutaError as exc:
+            if "UnknownMethod" in str(exc):
+                return []
+            raise
 
     def get_window_by_id(self, window_id: int) -> dict[str, Any] | None:
         for w in self.list_windows():
@@ -175,6 +189,40 @@ class CompositorClient:
         )
         return str(text)
 
+    def commit_text(self, window_id: int, text: str) -> None:
+        self._call(
+            "CommitText",
+            GLib.Variant("(ts)", (int(window_id), str(text))),
+            timeout_ms=5000,
+        )
+
+    def commit_text_host_clipboard(self, window_id: int, text: str) -> None:
+        self._call(
+            "CommitTextHostClipboard",
+            GLib.Variant("(ts)", (int(window_id), str(text))),
+            timeout_ms=5000,
+        )
+
+    def copy_text_from_window_host_clipboard(self, window_id: int, select_all: bool = False) -> str:
+        (text,) = self._call(
+            "CopyTextFromWindowHostClipboard",
+            GLib.Variant("(tb)", (int(window_id), bool(select_all))),
+            timeout_ms=5000,
+        )
+        return str(text)
+
+    def get_user_clipboard(self) -> str:
+        (text,) = self._call("GetUserClipboard", timeout_ms=5000)
+        return str(text)
+
+    def set_user_clipboard(self, text: str) -> bool:
+        (ok,) = self._call(
+            "SetUserClipboard",
+            GLib.Variant("(s)", (str(text),)),
+            timeout_ms=5000,
+        )
+        return bool(ok)
+
     def inject_pointer_move(self, window_id: int, rel_x: float, rel_y: float) -> None:
         self._call("InjectPointerMove", GLib.Variant("(tdd)", (int(window_id), float(rel_x), float(rel_y))))
 
@@ -252,3 +300,100 @@ class CompositorClient:
                 raise
         self.inject_pointer_move(wid, fx, fy)
         self._call("InjectPointerScroll", GLib.Variant("(tdd)", (wid, fdx, fdy)))
+
+    def set_window_overlay(self, window_id: int, mode: str, items_json: str) -> dict[str, Any]:
+        import json
+
+        (raw,) = self._call(
+            "SetWindowOverlay",
+            GLib.Variant("(tss)", (int(window_id), str(mode), str(items_json))),
+            timeout_ms=10000,
+        )
+        return json.loads(str(raw) or "{}")
+
+    def clear_window_overlay(self, window_id: int, item_ids: list[str] | None = None) -> dict[str, Any]:
+        import json
+
+        (raw,) = self._call(
+            "ClearWindowOverlay",
+            GLib.Variant("(tas)", (int(window_id), [str(x) for x in (item_ids or [])])),
+            timeout_ms=5000,
+        )
+        return json.loads(str(raw) or "{}")
+
+    def list_window_overlays(self, window_id: int = 0) -> dict[str, Any]:
+        import json
+
+        (raw,) = self._call(
+            "ListWindowOverlays",
+            GLib.Variant("(t)", (int(window_id),)),
+            timeout_ms=5000,
+        )
+        return json.loads(str(raw) or "{}")
+
+    def set_window_handoff_state(
+        self, window_id: int, owner: str, readable: bool, paused: bool = False
+    ) -> bool:
+        if not self.is_available():
+            return False
+        try:
+            (ok,) = self._call(
+                "SetWindowHandoffState",
+                GLib.Variant("(tsbb)", (int(window_id), str(owner), bool(readable), bool(paused))),
+                timeout_ms=5000,
+            )
+            return bool(ok)
+        except MutaError:
+            return False
+
+    def set_handoff_privacy_windows(self, window_ids: list[int]) -> bool:
+        if not self.is_available():
+            return False
+        try:
+            (ok,) = self._call(
+                "SetHandoffPrivacyWindows",
+                GLib.Variant("(at)", ([int(w) for w in window_ids if int(w) > 0],)),
+                timeout_ms=3000,
+            )
+            return bool(ok)
+        except MutaError:
+            return False
+
+    def get_window_owner_epoch(self, window_id: int) -> int:
+        if not self.is_available():
+            return 0
+        try:
+            (epoch,) = self._call(
+                "GetWindowOwnerEpoch",
+                GLib.Variant("(t)", (int(window_id),)),
+                timeout_ms=3000,
+            )
+            return int(epoch)
+        except MutaError:
+            return 0
+
+    def sync_thread_window_scopes(
+        self,
+        locked_windows: dict[int, str],
+        proxies: dict[int, dict[str, Any]],
+    ) -> bool:
+        import json
+
+        if not self.is_available():
+            return False
+        payload = json.dumps(
+            {
+                "locked_windows": {str(int(k)): str(v) for k, v in locked_windows.items() if int(k) > 0},
+                "proxies": {str(int(k)): v for k, v in proxies.items() if int(k) > 0},
+            },
+            ensure_ascii=False,
+        )
+        try:
+            (ok,) = self._call(
+                "SyncThreadWindowScopes",
+                GLib.Variant("(s)", (payload,)),
+                timeout_ms=3000,
+            )
+            return bool(ok)
+        except MutaError:
+            return False

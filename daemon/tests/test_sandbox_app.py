@@ -86,8 +86,8 @@ def test_build_sandbox_gui_bwrap_mounts_and_subpath_masking(tmp_path: Path) -> N
     assert str(readonly.resolve()) in argv
     assert "dbus-run-session" in argv
     assert "--new-window" in argv
-    assert "--unsetenv" in argv
-    assert "DBUS_SESSION_BUS_ADDRESS" in argv
+    assert "--clearenv" in argv
+    assert "DBUS_SESSION_BUS_ADDRESS" not in argv
 
 
 def test_build_sandbox_gui_bwrap_masks_sensitive_home_dirs(monkeypatch, tmp_path: Path) -> None:
@@ -402,8 +402,9 @@ def test_sandbox_gui_bwrap_ime_proxy_and_clean_env(tmp_path: Path) -> None:
     assert argv[idx_gtk + 1] == "ibus"
     idx_qt = argv.index("QT_IM_MODULE")
     assert argv[idx_qt + 1] == "ibus"
-    assert "DISPLAY" in argv and argv[argv.index("DISPLAY") - 1] == "--unsetenv"
-    assert "XMODIFIERS" in argv and argv[argv.index("XMODIFIERS") - 1] == "--unsetenv"
+    assert "--clearenv" in argv
+    assert "DISPLAY" not in argv
+    assert "XMODIFIERS" not in argv
 
 
 def test_per_terminal_sandbox_profiles_and_ro_config_mounts(monkeypatch, tmp_path: Path) -> None:

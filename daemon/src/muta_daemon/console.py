@@ -270,6 +270,7 @@ class BwrapPtySession:
         self.allow_network = allow_network if allow_network is not None else (policy.console.network == "allow")
         self.extra_dirs: tuple[tuple[str, str], ...] = tuple(sorted(extra_dirs or []))
         self._closed = False
+        self._pending_reconfigure = False
 
         self._master_fd: int = -1
         self._proc: subprocess.Popen[bytes] | None = None
@@ -304,6 +305,9 @@ class BwrapPtySession:
 
     def is_alive(self) -> bool:
         return self._proc is not None and self._proc.poll() is None and not self._closed
+
+    def is_busy(self) -> bool:
+        return self._exec_lock.locked()
 
     def _start_process(
         self,
@@ -511,11 +515,25 @@ class BwrapPtySession:
             out = "".join(chunk for seq, chunk in self._chunks if seq > since_seq)
             return self._seq, out
 
-    def exec_command(self, command: str, timeout_ms: int = 30000) -> ExecResult:
+    def exec_command(
+        self,
+        command: str,
+        timeout_ms: int = 30000,
+        *,
+        cancel_event: threading.Event | None = None,
+    ) -> ExecResult:
         """Execute a command in this persistent shell and capture structured output."""
         with self._exec_lock:
             if not self.is_alive():
                 raise MutaError(ERR_BACKEND_UNAVAILABLE, f"Session {self.session_id} exited")
+            if cancel_event is not None and cancel_event.is_set():
+                return ExecResult(
+                    exit_code=130,
+                    stdout="",
+                    stderr="Command cancelled by user stop",
+                    cwd=self.cwd,
+                    timed_out=False,
+                )
 
             # Pre-validate bash syntax without executing so unmatched quotes/braces
             # fail fast instead of hanging in PS2 continuation until timeout_ms.
@@ -565,9 +583,13 @@ class BwrapPtySession:
             captured = ""
             end_re = re.compile(re.escape(end_prefix) + r"(\d+)__(.*?)__")
             timed_out = False
+            cancelled = False
             shell_exited = False
 
             while True:
+                if cancel_event is not None and cancel_event.is_set():
+                    cancelled = True
+                    break
                 with self._buf_cond:
                     _, captured = self.read_buffer_locked(start_seq)
                     if end_re.search(captured):
@@ -579,7 +601,24 @@ class BwrapPtySession:
                     if remaining <= 0:
                         timed_out = True
                         break
-                    self._buf_cond.wait(timeout=min(remaining, 0.2))
+                    self._buf_cond.wait(timeout=min(remaining, 0.15))
+
+            if cancelled:
+                try:
+                    os.write(self._master_fd, b"\x03")
+                except OSError:
+                    pass
+                cleaned = _clean_pty_text(captured)
+                if start_marker in cleaned:
+                    cleaned = cleaned.split(start_marker, 1)[1].lstrip("\r\n")
+                self.close()
+                return ExecResult(
+                    exit_code=130,
+                    stdout=cleaned,
+                    stderr="Command cancelled by user stop",
+                    cwd=self.cwd,
+                    timed_out=False,
+                )
 
             if shell_exited and not end_re.search(captured):
                 cleaned = _clean_pty_text(captured)
@@ -945,6 +984,7 @@ class ConsoleManager:
         self._temp_network_allowed = False
         self._lock = threading.RLock()
         self._sessions: dict[str, BwrapPtySession] = {}
+        self._pending_input_lines: dict[str, str] = {}
         self.policy.add_listener(self._on_policy_changed)
 
     def set_extra_dirs_provider(self, provider: Callable[[], list[tuple[str, str]]] | None) -> None:
@@ -1027,6 +1067,11 @@ class ConsoleManager:
         eff_net = self._effective_allow_network()
         with self._lock:
             for sid, sess in list(self._sessions.items()):
+                # Never terminate an actively running command in a parallel thread;
+                # defer reconfigure until the session is idle on its next exec.
+                if sess.is_busy():
+                    sess._pending_reconfigure = True
+                    continue
                 prev_cwd = sess.cwd
                 sess.close()
                 try:
@@ -1056,10 +1101,14 @@ class ConsoleManager:
         with self._lock:
             for sid, sess in list(self._sessions.items()):
                 if (
-                    sess.extra_dirs != extra_tuple
+                    sess._pending_reconfigure
+                    or sess.extra_dirs != extra_tuple
                     or sess.use_bwrap != eff_bwrap
                     or sess.allow_network != eff_net
                 ):
+                    if sess.is_busy():
+                        sess._pending_reconfigure = True
+                        continue
                     prev_cwd = sess.cwd
                     sess.close()
                     try:
@@ -1082,13 +1131,15 @@ class ConsoleManager:
         eff_net = self._effective_allow_network()
         with self._lock:
             sess = self._sessions.get(sid)
-            if (
+            needs_rebuild = (
                 sess is None
                 or not sess.is_alive()
+                or sess._pending_reconfigure
                 or sess.extra_dirs != extra_tuple
                 or sess.use_bwrap != eff_bwrap
                 or sess.allow_network != eff_net
-            ):
+            )
+            if needs_rebuild and (sess is None or not sess.is_busy()):
                 prev_cwd = sess.cwd if sess is not None else None
                 if sess is not None:
                     sess.close()
@@ -1101,6 +1152,7 @@ class ConsoleManager:
                     allow_network=eff_net,
                 )
                 self._sessions[sid] = sess
+            assert sess is not None
             return sess
 
     def list_sessions(self) -> list[dict[str, Any]]:
@@ -1123,6 +1175,7 @@ class ConsoleManager:
         timeout_ms: int | None = None,
         *,
         approved: bool = False,
+        cancel_event: threading.Event | None = None,
     ) -> ExecResult:
         _validate_session_id(session_id)
         cfg = self.policy.config
@@ -1250,10 +1303,15 @@ class ConsoleManager:
             if _maybe_approve_network():
                 sess = self.get_or_create(session_id or "default")
 
-        res = sess.exec_command(command, timeout_ms=effective_timeout)
+        res = sess.exec_command(command, timeout_ms=effective_timeout, cancel_event=cancel_event)
 
         # 2. Post-failure disallowed-path / network detection + auto-remount & retry (§4.2)
-        if res.exit_code != 0 and not res.timed_out and self._effective_use_bwrap():
+        if (
+            res.exit_code != 0
+            and not res.timed_out
+            and (cancel_event is None or not cancel_event.is_set())
+            and self._effective_use_bwrap()
+        ):
             retried = False
             if self._path_approval_callback is not None:
                 post_missing = detect_disallowed_path_from_error(
@@ -1261,7 +1319,7 @@ class ConsoleManager:
                 )
                 if post_missing and _maybe_approve_paths(post_missing):
                     sess = self.get_or_create(session_id or "default")
-                    res = sess.exec_command(command, timeout_ms=effective_timeout)
+                    res = sess.exec_command(command, timeout_ms=effective_timeout, cancel_event=cancel_event)
                     retried = True
             if (
                 not retried
@@ -1271,7 +1329,7 @@ class ConsoleManager:
             ):
                 if _maybe_approve_network():
                     sess = self.get_or_create(session_id or "default")
-                    res = sess.exec_command(command, timeout_ms=effective_timeout)
+                    res = sess.exec_command(command, timeout_ms=effective_timeout, cancel_event=cancel_event)
 
         self.audit.log(
             "console",
@@ -1290,19 +1348,118 @@ class ConsoleManager:
 
     def send_input(self, session_id: str, data: str, *, approved: bool = False) -> None:
         sid = _validate_session_id(session_id or "default")
+        if not hasattr(self, "_pending_input_lines"):
+            self._pending_input_lines: dict[str, str] = {}
+
+        def _apply_line_edits(buf: str, chunk: str) -> tuple[str, list[str]]:
+            cur = buf
+            completed: list[str] = []
+            # Strip ANSI CSI sequences before policy inspection
+            cleaned = re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]", "", chunk)
+            for ch in cleaned:
+                if ch in ("\x03", "\x15"):  # Ctrl+C / Ctrl+U resets active input line
+                    cur = ""
+                elif ch in ("\x08", "\x7f"):  # Backspace
+                    cur = cur[:-1]
+                elif ch in ("\n", "\r"):
+                    if cur.strip():
+                        completed.append(cur)
+                    cur = ""
+                elif ord(ch) >= 0x20 or ch == "\t":
+                    cur += ch
+            return cur[-8192:], completed
+
+        with self._lock:
+            prev_buf = getattr(self, "_pending_input_lines", {}).get(sid, "")
+            next_buf, completed_lines = _apply_line_edits(prev_buf, data)
+
+        # SEC-24: Evaluate both raw chunk and reconstructed PTY command line(s) so split
+        # send_input calls (e.g. "rm -rf " followed by "/*\n") cannot bypass command_rules.
+        candidates: list[str] = [data, *completed_lines]
+        if next_buf.strip() and next_buf != data:
+            candidates.append(next_buf)
+
         ev = self.policy.evaluate("console.exec", {"command": data})
+        eval_cmd = data
+        for cand in candidates:
+            cand_ev = self.policy.evaluate("console.exec", {"command": cand})
+            if cand_ev.decision == "deny":
+                ev = cand_ev
+                eval_cmd = cand
+                break
+            if cand_ev.decision == "ask" and ev.decision == "allow":
+                ev = cand_ev
+                eval_cmd = cand
+
         if ev.decision == "deny":
+            with self._lock:
+                self._pending_input_lines.pop(sid, None)
             self.audit.log(
                 "console",
                 "send_input",
                 "deny",
                 reason=ev.reason,
-                detail={"session_id": sid, "data": data[:240]},
+                detail={"session_id": sid, "data": eval_cmd[:240]},
             )
             raise MutaError(ERR_PERMISSION_DENIED, ev.reason, {"rule": ev.rule_source})
+
+        # SEC-24: Also enforce console.network policy on reconstructed interactive lines
+        net_mode = self.policy.config.console.network
+        if net_mode in ("deny", "ask") and not self._temp_network_allowed:
+            net_line = next((c for c in completed_lines if _command_likely_needs_network(c)), None)
+            if net_line is not None:
+                if net_mode == "deny":
+                    with self._lock:
+                        self._pending_input_lines.pop(sid, None)
+                    self.audit.log(
+                        "console",
+                        "send_input",
+                        "deny",
+                        reason="Console network access denied by policy",
+                        detail={"session_id": sid, "data": net_line[:240]},
+                    )
+                    raise MutaError(
+                        ERR_PERMISSION_DENIED,
+                        "Console network access is disabled (console.network='deny')",
+                        {"command": net_line},
+                    )
+                if not approved:
+                    if self._network_approval_callback is not None:
+                        approved_net, persist_net = self._network_approval_callback(net_line)
+                        if not approved_net:
+                            with self._lock:
+                                self._pending_input_lines.pop(sid, None)
+                            self.audit.log(
+                                "console",
+                                "send_input",
+                                "deny",
+                                actor="user",
+                                reason="Console network access denied by user",
+                                detail={"session_id": sid, "data": net_line[:240]},
+                            )
+                            raise MutaError(
+                                ERR_PERMISSION_DENIED,
+                                "Console network access denied by user",
+                                {"command": net_line},
+                            )
+                        if persist_net:
+                            d_pol = self.policy.config.to_dict()
+                            d_pol["console"]["network"] = "allow"
+                            self.policy.update_from_dict(d_pol)
+                        else:
+                            self._temp_network_allowed = True
+                            self.refresh_sandbox_mounts()
+                    else:
+                        with self._lock:
+                            self._pending_input_lines.pop(sid, None)
+                        raise MutaError(
+                            ERR_APPROVAL_REQUIRED,
+                            "Console network access requires approval (console.network='ask')",
+                            {"command": net_line},
+                        )
         if ev.decision == "ask" and not approved:
             if self._command_approval_callback is not None:
-                user_ok = self._command_approval_callback(data.strip() or repr(data), ev.reason)
+                user_ok = self._command_approval_callback(eval_cmd.strip() or repr(data), ev.reason)
                 if user_ok is True:
                     self.audit.log(
                         "console",
@@ -1310,16 +1467,18 @@ class ConsoleManager:
                         "allow",
                         actor="user",
                         reason="Approved inline",
-                        detail={"session_id": sid, "data": data[:240]},
+                        detail={"session_id": sid, "data": eval_cmd[:240]},
                     )
                 elif user_ok is False:
+                    with self._lock:
+                        self._pending_input_lines.pop(sid, None)
                     self.audit.log(
                         "console",
                         "send_input",
                         "deny",
                         actor="user",
                         reason="Denied by user",
-                        detail={"session_id": sid, "data": data[:240]},
+                        detail={"session_id": sid, "data": eval_cmd[:240]},
                     )
                     raise MutaError(ERR_PERMISSION_DENIED, f"Interactive input denied by user: {ev.reason}")
                 else:
@@ -1328,7 +1487,7 @@ class ConsoleManager:
                         "send_input",
                         "ask",
                         reason=ev.reason,
-                        detail={"session_id": sid, "data": data[:240]},
+                        detail={"session_id": sid, "data": eval_cmd[:240]},
                     )
                     raise MutaError(ERR_APPROVAL_REQUIRED, ev.reason, {"rule": ev.rule_source})
             else:
@@ -1337,10 +1496,12 @@ class ConsoleManager:
                     "send_input",
                     "ask",
                     reason=ev.reason,
-                    detail={"session_id": sid, "data": data[:240]},
+                    detail={"session_id": sid, "data": eval_cmd[:240]},
                 )
                 raise MutaError(ERR_APPROVAL_REQUIRED, ev.reason, {"rule": ev.rule_source})
 
+        with self._lock:
+            self._pending_input_lines[sid] = next_buf
         sess = self.get_or_create(sid)
         sess.send_input(data)
         self.audit.log(
@@ -1405,15 +1566,19 @@ class ConsoleManager:
         )
         return True
 
-    def close_session(self, session_id: str) -> None:
+    def close_session(self, session_id: str, *, ignore_missing: bool = False) -> None:
         with self._lock:
+            self._pending_input_lines.pop(session_id, None)
             sess = self._sessions.pop(session_id, None)
             if sess is None:
+                if ignore_missing:
+                    return
                 raise MutaError(ERR_NOT_FOUND, f"Session not found: {session_id}")
             sess.close()
 
     def close_all(self) -> None:
         with self._lock:
+            self._pending_input_lines.clear()
             for sess in self._sessions.values():
                 sess.close()
             self._sessions.clear()

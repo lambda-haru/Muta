@@ -10,6 +10,8 @@
 
 #include <cairo.h>
 #include <errno.h>
+#include <gio/gunixinputstream.h>
+#include <glib-unix.h>
 #include <math.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -22,6 +24,7 @@
 #include "core/window-private.h"
 #include "meta/meta-context.h"
 #include "meta/meta-window-actor.h"
+#include "wayland/meta-wayland-data-source.h"
 #include "wayland/meta-wayland-pointer.h"
 #include "wayland/meta-wayland-private.h"
 #include "wayland/meta-wayland-seat.h"
@@ -39,9 +42,11 @@ struct _MetaAiSeatManager
 
   gboolean read_scope_all;
   MetaAiOwner xwayland_owner;
+  gboolean xwayland_paused;
   gboolean seat_locked;
   int inherit_mode; /* 0=off, 1=sandboxed_only (default), 2=all_ai_spawned */
   gboolean boost_active;
+  char **denied_app_patterns; /* lowercased glob patterns synced from Layer 2/3 policy (SEC-21) */
 
   MetaWindow *ai_focus_window;
   double last_abs_x;
@@ -56,6 +61,9 @@ struct _MetaAiSeatManager
   pid_t last_seat0_pid;
   int64_t last_seat0_us;
   GHashTable *clipboard; /* char *mime -> GBytes * */
+  uint64_t clipboard_serial;
+  struct wl_client *capture_clipboard_client;
+  guint capture_clipboard_timeout_id;
 };
 
 enum
@@ -80,7 +88,9 @@ meta_ai_seat_manager_dispose (GObject *object)
 {
   MetaAiSeatManager *self = META_AI_SEAT_MANAGER (object);
 
+  meta_ai_seat_manager_end_clipboard_capture (self);
   meta_ai_seat_manager_shutdown (self);
+  g_clear_pointer (&self->denied_app_patterns, g_strfreev);
   g_clear_pointer (&self->clipboard, g_hash_table_destroy);
 
   G_OBJECT_CLASS (meta_ai_seat_manager_parent_class)->dispose (object);
@@ -131,30 +141,71 @@ meta_ai_seat_manager_init (MetaAiSeatManager *self)
 {
   self->read_scope_all = FALSE;
   self->xwayland_owner = META_AI_OWNER_USER;
+  self->xwayland_paused = FALSE;
   self->seat_locked = FALSE;
   self->inherit_mode = 1; /* sandboxed_only: xdg_activation enabled, PID heuristic off */
   self->boost_active = FALSE;
+  self->denied_app_patterns = NULL;
   self->clipboard = g_hash_table_new_full (g_str_hash, g_str_equal,
                                            g_free, (GDestroyNotify) g_bytes_unref);
+  self->clipboard_serial = 1;
+  self->capture_clipboard_client = NULL;
+  self->capture_clipboard_timeout_id = 0;
 }
 
 static gboolean
-is_protected_settings_window (MetaWindow *window)
+match_protected_or_denied_id (MetaAiSeatManager *manager,
+                              const char        *raw_id)
 {
-  const char *app_id;
-  const char *wm_class;
+  static const char * const hard_tokens[] = {
+    "org.muta.aidesktop.settings",
+    "muta-settings",
+    "gcr-prompter",
+    "polkit-gnome-authentication-agent",
+    "polkit-kde-authentication-agent",
+    "polkit-mate-authentication-agent",
+    "lxpolkit",
+    "hyprpolkitagent",
+    "xdg-desktop-portal",
+    "portalhelper",
+    "pinentry",
+    "ssh-askpass",
+  };
+  g_autofree char *low = NULL;
 
+  if (!raw_id || raw_id[0] == '\0')
+    return FALSE;
+
+  low = g_ascii_strdown (raw_id, -1);
+  for (size_t i = 0; i < G_N_ELEMENTS (hard_tokens); i++)
+    {
+      if (strstr (low, hard_tokens[i]) != NULL)
+        return TRUE;
+    }
+
+  if (manager && manager->denied_app_patterns)
+    {
+      for (char **p = manager->denied_app_patterns; *p != NULL; p++)
+        {
+          if (**p != '\0' && g_pattern_match_simple (*p, low))
+            return TRUE;
+        }
+    }
+
+  return FALSE;
+}
+
+static gboolean
+is_protected_or_denied_window (MetaAiSeatManager *manager,
+                               MetaWindow        *window)
+{
   if (!window)
     return FALSE;
 
-  app_id = meta_window_get_gtk_application_id (window);
-  if (app_id && (g_ascii_strncasecmp (app_id, "org.muta.aidesktop.settings", 27) == 0 ||
-                 strstr (app_id, "muta-settings") != NULL))
+  if (match_protected_or_denied_id (manager, meta_window_get_gtk_application_id (window)))
     return TRUE;
 
-  wm_class = meta_window_get_wm_class (window);
-  if (wm_class && (g_ascii_strncasecmp (wm_class, "org.muta.aidesktop.settings", 27) == 0 ||
-                   strstr (wm_class, "muta-settings") != NULL))
+  if (match_protected_or_denied_id (manager, meta_window_get_wm_class (window)))
     return TRUE;
 
   return FALSE;
@@ -472,10 +523,10 @@ meta_ai_seat_manager_set_window_owner (MetaAiSeatManager  *manager,
       return FALSE;
     }
 
-  if (is_protected_settings_window (target) && owner != META_AI_OWNER_USER)
+  if (is_protected_or_denied_window (manager, target) && owner != META_AI_OWNER_USER)
     {
       g_set_error (error, META_AI_SEAT_ERROR, META_AI_SEAT_ERROR_PERMISSION_DENIED,
-                   "ERR_PERMISSION_DENIED: protected settings window cannot be transferred to AI");
+                   "ERR_PERMISSION_DENIED: protected or policy-denied window cannot be transferred to AI");
       return FALSE;
     }
 
@@ -491,12 +542,13 @@ meta_ai_seat_manager_set_window_owner (MetaAiSeatManager  *manager,
       GList *l;
 
       manager->xwayland_owner = owner;
+      manager->xwayland_paused = FALSE;
       for (l = all; l; l = l->next)
         {
           MetaWindow *w = l->data;
           if (meta_window_get_client_type (w) == META_WINDOW_CLIENT_TYPE_X11)
             {
-              if (is_protected_settings_window (w) && owner != META_AI_OWNER_USER)
+              if (is_protected_or_denied_window (manager, w) && owner != META_AI_OWNER_USER)
                 continue;
               apply_owner_to_window (manager, w, owner);
             }
@@ -539,7 +591,7 @@ meta_ai_seat_manager_set_window_readable (MetaAiSeatManager *manager,
   if (!target)
     return;
 
-  if (is_protected_settings_window (target) && readable)
+  if (is_protected_or_denied_window (manager, target) && readable)
     return;
 
   meta_window_set_ai_state_internal (target,
@@ -629,9 +681,11 @@ meta_ai_seat_manager_resume_shared_window (MetaAiSeatManager *manager,
     return FALSE;
 
   /* Only clear seat_locked for this explicitly resumed window; all other windows
-   * paused by emergency stop remain individually paused until resumed.
+   * paused by emergency stop remain individually paused until resumed (FUNC-17).
    */
   manager->seat_locked = FALSE;
+  if (meta_window_get_client_type (target) == META_WINDOW_CLIENT_TYPE_X11)
+    manager->xwayland_paused = FALSE;
   meta_window_set_ai_state_internal (target,
                                      owner,
                                      meta_window_get_ai_readable (target),
@@ -695,6 +749,54 @@ meta_ai_seat_manager_set_boost_active (MetaAiSeatManager *manager,
   manager->boost_active = !!active;
 }
 
+/**
+ * meta_ai_seat_manager_set_denied_app_patterns:
+ * @manager: a #MetaAiSeatManager
+ * @patterns: (array zero-terminated=1) (nullable): glob patterns denied by policy
+ *
+ * Syncs `app_read_rules` deny patterns into Layer 1 so XWayland, transient_for,
+ * xdg_activation, and popup compositing never auto-assign AI ownership or capture
+ * policy-denied apps (SEC-21).
+ */
+void
+meta_ai_seat_manager_set_denied_app_patterns (MetaAiSeatManager  *manager,
+                                              const char * const *patterns)
+{
+  GPtrArray *arr;
+
+  g_return_if_fail (META_IS_AI_SEAT_MANAGER (manager));
+
+  g_clear_pointer (&manager->denied_app_patterns, g_strfreev);
+  if (patterns)
+    {
+      arr = g_ptr_array_new ();
+      for (size_t i = 0; patterns[i] != NULL; i++)
+        {
+          if (patterns[i][0] != '\0')
+            g_ptr_array_add (arr, g_ascii_strdown (patterns[i], -1));
+        }
+      g_ptr_array_add (arr, NULL);
+      manager->denied_app_patterns = (char **) g_ptr_array_free (arr, FALSE);
+    }
+
+  /* Immediately revoke AI ownership / readable flag on any newly denied window */
+  if (manager->display)
+    {
+      g_autoptr (GList) all = meta_display_list_all_windows (manager->display);
+      for (GList *l = all; l; l = l->next)
+        {
+          MetaWindow *w = l->data;
+          if (!is_protected_or_denied_window (manager, w))
+            continue;
+          if (meta_window_get_ai_owner (w) != META_AI_OWNER_USER ||
+              meta_window_get_ai_readable (w))
+            {
+              apply_owner_to_window (manager, w, META_AI_OWNER_USER);
+            }
+        }
+    }
+}
+
 static MetaWindow *
 validate_ai_input_target (MetaAiSeatManager  *manager,
                           uint64_t            window_id,
@@ -715,6 +817,13 @@ validate_ai_input_target (MetaAiSeatManager  *manager,
     {
       g_set_error (error, META_AI_SEAT_ERROR, META_AI_SEAT_ERROR_NOT_FOUND,
                    "Window %" G_GUINT64_FORMAT " not found", window_id);
+      return NULL;
+    }
+
+  if (is_protected_or_denied_window (manager, window))
+    {
+      g_set_error (error, META_AI_SEAT_ERROR, META_AI_SEAT_ERROR_PERMISSION_DENIED,
+                   "ERR_PERMISSION_DENIED: input injection into protected or denied window blocked");
       return NULL;
     }
 
@@ -1198,10 +1307,12 @@ meta_ai_seat_manager_set_clipboard (MetaAiSeatManager *manager,
   if (!data)
     {
       g_hash_table_remove (manager->clipboard, mime);
+      manager->clipboard_serial++;
       return;
     }
 
   g_hash_table_replace (manager->clipboard, g_strdup (mime), g_bytes_ref (data));
+  manager->clipboard_serial++;
 }
 
 /**
@@ -1240,6 +1351,7 @@ meta_ai_seat_manager_sync_clipboard_to_window (MetaAiSeatManager *manager,
 {
   MetaWindow *window;
   MetaWaylandSurface *surface;
+  GBytes *payload;
 
   g_return_val_if_fail (META_IS_AI_SEAT_MANAGER (manager), FALSE);
 
@@ -1248,7 +1360,10 @@ meta_ai_seat_manager_sync_clipboard_to_window (MetaAiSeatManager *manager,
   else
     window = manager->ai_focus_window;
 
-  if (!window || meta_window_get_ai_owner (window) == META_AI_OWNER_USER)
+  if (!window ||
+      meta_window_get_ai_owner (window) == META_AI_OWNER_USER ||
+      is_protected_or_denied_window (manager, window) ||
+      meta_window_get_client_type (window) == META_WINDOW_CLIENT_TYPE_X11)
     return FALSE;
 
   ensure_ai_wayland_seat (manager);
@@ -1256,7 +1371,237 @@ meta_ai_seat_manager_sync_clipboard_to_window (MetaAiSeatManager *manager,
   if (!surface || !manager->ai_seat)
     return FALSE;
 
-  return meta_ai_wayland_seat_sync_clipboard_offer (manager->ai_seat, surface);
+  payload = g_hash_table_lookup (manager->clipboard, "text/plain;charset=utf-8");
+  if (!payload)
+    payload = g_hash_table_lookup (manager->clipboard, "text/plain");
+  if (!payload)
+    payload = g_hash_table_lookup (manager->clipboard, "UTF8_STRING");
+
+  return meta_ai_wayland_seat_send_clipboard_bytes (manager->ai_seat, surface, payload);
+}
+
+/**
+ * meta_ai_seat_manager_restore_client_clipboard:
+ * @manager: a #MetaAiSeatManager
+ * @window_id: target window ID
+ *
+ * Restores seat0's normal Wayland clipboard offer to a focused OWNER_SHARED
+ * Wayland client after an isolated seat1 paste completes (SEC-19).
+ */
+void
+meta_ai_seat_manager_restore_client_clipboard (MetaAiSeatManager *manager,
+                                               uint64_t           window_id)
+{
+  MetaWindow *window;
+  MetaWaylandSurface *surface;
+
+  g_return_if_fail (META_IS_AI_SEAT_MANAGER (manager));
+
+  window = find_window_by_id (manager, window_id);
+  if (!window ||
+      meta_window_get_client_type (window) == META_WINDOW_CLIENT_TYPE_X11 ||
+      !manager->ai_seat)
+    return;
+
+  surface = meta_window_get_wayland_surface (window);
+  if (!surface)
+    return;
+
+  meta_ai_wayland_seat_restore_seat0_clipboard_offer (manager->ai_seat, surface);
+}
+
+/**
+ * meta_ai_seat_manager_get_clipboard_serial:
+ * @manager: a #MetaAiSeatManager
+ *
+ * Returns: monotonic serial incremented whenever seat1's clipboard changes.
+ */
+uint64_t
+meta_ai_seat_manager_get_clipboard_serial (MetaAiSeatManager *manager)
+{
+  g_return_val_if_fail (META_IS_AI_SEAT_MANAGER (manager), 0);
+  return manager->clipboard_serial;
+}
+
+static gboolean
+on_clipboard_capture_timeout (gpointer user_data)
+{
+  MetaAiSeatManager *manager = META_AI_SEAT_MANAGER (user_data);
+
+  manager->capture_clipboard_timeout_id = 0;
+  manager->capture_clipboard_client = NULL;
+  return G_SOURCE_REMOVE;
+}
+
+/**
+ * meta_ai_seat_manager_begin_clipboard_capture:
+ * @manager: a #MetaAiSeatManager
+ * @window_id: target Wayland window ID
+ *
+ * Arms one-shot interception of the target Wayland client's next
+ * `wl_data_device.set_selection` into seat1's clipboard without touching
+ * seat0's MetaSelection / St.Clipboard (SEC-19).
+ *
+ * Returns: %TRUE if armed for a native Wayland window, %FALSE for XWayland/invalid.
+ */
+gboolean
+meta_ai_seat_manager_begin_clipboard_capture (MetaAiSeatManager *manager,
+                                              uint64_t           window_id)
+{
+  MetaWindow *window;
+  MetaWaylandSurface *surface;
+  struct wl_client *client;
+
+  g_return_val_if_fail (META_IS_AI_SEAT_MANAGER (manager), FALSE);
+
+  meta_ai_seat_manager_end_clipboard_capture (manager);
+
+  if (manager->seat_locked)
+    return FALSE;
+
+  window = find_window_by_id (manager, window_id);
+  if (!window ||
+      meta_window_get_ai_owner (window) == META_AI_OWNER_USER ||
+      meta_window_is_ai_paused_by_user (window) ||
+      is_protected_or_denied_window (manager, window) ||
+      meta_window_get_client_type (window) == META_WINDOW_CLIENT_TYPE_X11)
+    return FALSE;
+
+  surface = meta_window_get_wayland_surface (window);
+  if (!surface || !surface->resource)
+    return FALSE;
+
+  client = wl_resource_get_client (surface->resource);
+  if (!client)
+    return FALSE;
+
+  manager->capture_clipboard_client = client;
+  manager->capture_clipboard_timeout_id =
+    g_timeout_add (800, on_clipboard_capture_timeout, manager);
+  return TRUE;
+}
+
+/**
+ * meta_ai_seat_manager_end_clipboard_capture:
+ * @manager: a #MetaAiSeatManager
+ */
+void
+meta_ai_seat_manager_end_clipboard_capture (MetaAiSeatManager *manager)
+{
+  g_return_if_fail (META_IS_AI_SEAT_MANAGER (manager));
+
+  manager->capture_clipboard_client = NULL;
+  if (manager->capture_clipboard_timeout_id != 0)
+    {
+      g_source_remove (manager->capture_clipboard_timeout_id);
+      manager->capture_clipboard_timeout_id = 0;
+    }
+}
+
+typedef struct _AiClipboardSpliceCtx
+{
+  GWeakRef manager_ref;
+  GInputStream *in_stream;
+} AiClipboardSpliceCtx;
+
+static void
+ai_clipboard_splice_done_cb (GObject      *source_object,
+                             GAsyncResult *res,
+                             gpointer      user_data)
+{
+  GMemoryOutputStream *mem_out = G_MEMORY_OUTPUT_STREAM (source_object);
+  AiClipboardSpliceCtx *ctx = user_data;
+  g_autoptr (MetaAiSeatManager) manager = g_weak_ref_get (&ctx->manager_ref);
+  gssize n_written;
+
+  n_written = g_output_stream_splice_finish (G_OUTPUT_STREAM (mem_out), res, NULL);
+  g_output_stream_close (G_OUTPUT_STREAM (mem_out), NULL, NULL);
+
+  if (manager && n_written >= 0)
+    {
+      g_autoptr (GBytes) bytes = g_memory_output_stream_steal_as_bytes (mem_out);
+      /* Cap captured clipboard payload at 16 MiB */
+      if (g_bytes_get_size (bytes) > (16 * 1024 * 1024))
+        {
+          g_autoptr (GBytes) sub = g_bytes_new_from_bytes (bytes, 0, 16 * 1024 * 1024);
+          meta_ai_seat_manager_set_clipboard (manager, "text/plain;charset=utf-8", sub);
+        }
+      else
+        {
+          meta_ai_seat_manager_set_clipboard (manager, "text/plain;charset=utf-8", bytes);
+        }
+    }
+
+  g_weak_ref_clear (&ctx->manager_ref);
+  g_clear_object (&ctx->in_stream);
+  g_object_unref (mem_out);
+  g_free (ctx);
+}
+
+gboolean
+meta_ai_seat_manager_try_intercept_selection (MetaAiSeatManager     *manager,
+                                              struct wl_client      *client,
+                                              MetaWaylandDataSource *source)
+{
+  static const char * const preferred_mimes[] = {
+    "text/plain;charset=utf-8",
+    "UTF8_STRING",
+    "text/plain",
+    "STRING",
+    "TEXT",
+  };
+  const char *chosen_mime = NULL;
+  int pipe_fds[2] = { -1, -1 };
+  GOutputStream *mem_out;
+  AiClipboardSpliceCtx *ctx;
+
+  if (!manager || !client || client != manager->capture_clipboard_client)
+    return FALSE;
+
+  meta_ai_seat_manager_end_clipboard_capture (manager);
+
+  if (!source)
+    {
+      g_autoptr (GBytes) empty = g_bytes_new_static ("", 0);
+      meta_ai_seat_manager_set_clipboard (manager, "text/plain;charset=utf-8", empty);
+      return TRUE;
+    }
+
+  for (size_t i = 0; i < G_N_ELEMENTS (preferred_mimes); i++)
+    {
+      if (meta_wayland_data_source_has_mime_type (source, preferred_mimes[i]))
+        {
+          chosen_mime = preferred_mimes[i];
+          break;
+        }
+    }
+
+  if (!chosen_mime)
+    {
+      g_autoptr (GBytes) empty = g_bytes_new_static ("", 0);
+      meta_ai_seat_manager_set_clipboard (manager, "text/plain;charset=utf-8", empty);
+      return TRUE;
+    }
+
+  if (!g_unix_open_pipe (pipe_fds, O_CLOEXEC, NULL))
+    return TRUE;
+
+  meta_wayland_data_source_send (source, chosen_mime, pipe_fds[1]);
+  close (pipe_fds[1]);
+
+  ctx = g_new0 (AiClipboardSpliceCtx, 1);
+  g_weak_ref_init (&ctx->manager_ref, manager);
+  ctx->in_stream = g_unix_input_stream_new (pipe_fds[0], TRUE);
+  mem_out = g_memory_output_stream_new_resizable ();
+
+  g_output_stream_splice_async (mem_out,
+                                ctx->in_stream,
+                                G_OUTPUT_STREAM_SPLICE_CLOSE_SOURCE,
+                                G_PRIORITY_DEFAULT,
+                                NULL,
+                                ai_clipboard_splice_done_cb,
+                                ctx);
+  return TRUE;
 }
 
 /**
@@ -1341,10 +1686,10 @@ meta_ai_seat_manager_capture_window_memfd (MetaAiSeatManager  *manager,
       return -1;
     }
 
-  if (is_protected_settings_window (window))
+  if (is_protected_or_denied_window (manager, window))
     {
       g_set_error (error, META_AI_SEAT_ERROR, META_AI_SEAT_ERROR_PERMISSION_DENIED,
-                   "ERR_PERMISSION_DENIED: protected settings window cannot be captured");
+                   "ERR_PERMISSION_DENIED: protected or policy-denied window cannot be captured");
       return -1;
     }
 
@@ -1520,7 +1865,7 @@ meta_ai_seat_manager_capture_window_memfd (MetaAiSeatManager  *manager,
 
           if (child == window || !is_transient_descendant_of (child, window))
             continue;
-          if (is_protected_settings_window (child))
+          if (is_protected_or_denied_window (manager, child))
             continue;
           child_actor_obj = meta_window_get_compositor_private (child);
           if (!child_actor_obj || !META_IS_WINDOW_ACTOR (child_actor_obj))
@@ -1664,6 +2009,9 @@ meta_ai_seat_manager_emergency_reset_seat (MetaAiSeatManager *manager)
   g_return_if_fail (META_IS_AI_SEAT_MANAGER (manager));
 
   manager->seat_locked = TRUE;
+  manager->xwayland_paused = TRUE;
+  manager->last_seat1_pid = 0;
+  meta_ai_seat_manager_end_clipboard_capture (manager);
   clear_pointer_motion_guard (manager);
 
   if (manager->ai_seat)
@@ -1860,7 +2208,7 @@ meta_ai_seat_manager_inherit_transient_owner (MetaAiSeatManager *manager,
 {
   MetaAiOwner parent_owner;
 
-  if (!manager || !child || !parent || is_protected_settings_window (child))
+  if (!manager || !child || !parent || is_protected_or_denied_window (manager, child))
     return;
 
   parent_owner = meta_window_get_ai_owner (parent);
@@ -1870,7 +2218,7 @@ meta_ai_seat_manager_inherit_transient_owner (MetaAiSeatManager *manager,
       meta_window_set_ai_state_internal (child,
                                          parent_owner,
                                          meta_window_get_ai_readable (child),
-                                         meta_window_is_ai_paused_by_user (parent),
+                                         meta_window_is_ai_paused_by_user (parent) || manager->seat_locked,
                                          meta_window_get_ai_shared_mode (parent));
     }
 }
@@ -1885,7 +2233,7 @@ meta_ai_seat_manager_on_xdg_activation (MetaAiSeatManager *manager,
   if (!manager || !target || !source || target == source)
     return;
 
-  if (manager->inherit_mode <= 0 || is_protected_settings_window (target))
+  if (manager->inherit_mode <= 0 || is_protected_or_denied_window (manager, target))
     return;
 
   src_owner = meta_window_get_ai_owner (source);
@@ -1895,7 +2243,7 @@ meta_ai_seat_manager_on_xdg_activation (MetaAiSeatManager *manager,
       meta_window_set_ai_state_internal (target,
                                          src_owner,
                                          meta_window_get_ai_readable (target),
-                                         meta_window_is_ai_paused_by_user (source),
+                                         meta_window_is_ai_paused_by_user (source) || manager->seat_locked,
                                          meta_window_get_ai_shared_mode (source));
     }
 }
@@ -1904,7 +2252,7 @@ void
 meta_ai_seat_manager_on_window_created (MetaAiSeatManager *manager,
                                         MetaWindow        *window)
 {
-  if (!manager || !window || is_protected_settings_window (window))
+  if (!manager || !window || is_protected_or_denied_window (manager, window))
     return;
 
   if (meta_window_get_client_type (window) == META_WINDOW_CLIENT_TYPE_X11 &&
@@ -1913,7 +2261,7 @@ meta_ai_seat_manager_on_window_created (MetaAiSeatManager *manager,
       meta_window_set_ai_state_internal (window,
                                          manager->xwayland_owner,
                                          FALSE,
-                                         FALSE,
+                                         manager->xwayland_paused || manager->seat_locked,
                                          META_AI_SHARED_MODE_MEDIATED);
       return;
     }
@@ -1921,7 +2269,8 @@ meta_ai_seat_manager_on_window_created (MetaAiSeatManager *manager,
   /* Heuristic single-process child attribution (§2.4): active only under `all_ai_spawned`
    * when the same PID received recent seat1 input (<= 3s) without newer seat0 input.
    */
-  if (manager->inherit_mode >= 2 &&
+  if (!manager->seat_locked &&
+      manager->inherit_mode >= 2 &&
       meta_window_get_ai_owner (window) == META_AI_OWNER_USER &&
       manager->last_seat1_pid > 0 &&
       manager->last_seat1_owner != META_AI_OWNER_USER)
@@ -1933,10 +2282,26 @@ meta_ai_seat_manager_on_window_created (MetaAiSeatManager *manager,
           !(wpid == manager->last_seat0_pid &&
             manager->last_seat0_us > manager->last_seat1_us))
         {
+          gboolean any_pid_paused = FALSE;
+          if (manager->display)
+            {
+              g_autoptr (GList) all = meta_display_list_all_windows (manager->display);
+              for (GList *l = all; l; l = l->next)
+                {
+                  MetaWindow *other = l->data;
+                  if (other != window &&
+                      meta_window_get_pid (other) == wpid &&
+                      meta_window_is_ai_paused_by_user (other))
+                    {
+                      any_pid_paused = TRUE;
+                      break;
+                    }
+                }
+            }
           meta_window_set_ai_state_internal (window,
                                              manager->last_seat1_owner,
                                              FALSE,
-                                             FALSE,
+                                             any_pid_paused,
                                              META_AI_SHARED_MODE_MEDIATED);
         }
     }

@@ -1208,31 +1208,27 @@ def build_sandbox_gui_bwrap_argv(
                 if cfg_src.exists():
                     args.extend(["--ro-bind", str(cfg_src), str(cfg_dst)])
 
-    # Clean environment (no devkit LD_PRELOAD, no host D-Bus, no X11 DISPLAY, no host API secrets)
-    for unset_var in (
-        "LD_PRELOAD",
-        "LD_LIBRARY_PATH",
-        "GI_TYPELIB_PATH",
-        "DBUS_SESSION_BUS_ADDRESS",
-        "GSETTINGS_BACKEND",
-        "DISPLAY",
-        "XAUTHORITY",
-        "XMODIFIERS",
-        "GEMINI_API_KEY",
-        "OPENAI_API_KEY",
-        "ANTHROPIC_API_KEY",
-        "ANTHROPIC_AUTH_TOKEN",
-        "SSH_AUTH_SOCK",
-        "GITHUB_TOKEN",
-        "GH_TOKEN",
-        "AWS_ACCESS_KEY_ID",
-        "AWS_SECRET_ACCESS_KEY",
-    ):
-        args.extend(["--unsetenv", unset_var])
+    # Strict environment hygiene (SEC-10/SEC-24): clear all host env vars (preventing leak of
+    # *_API_KEY / *_TOKEN / *_SECRET) and re-inject a strict allowlist; setuid binaries are masked above.
+    args.append("--clearenv")
+
+    safe_path_parts = [
+        p
+        for p in os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin").split(os.pathsep)
+        if p and not p.startswith("/opt/muta")
+    ]
+    if not safe_path_parts:
+        safe_path_parts = ["/usr/local/bin", "/usr/bin", "/bin"]
 
     eff_im = im_module if im_module in ("ibus", "wayland") else "wayland"
     args.extend([
+        "--setenv", "PATH", os.pathsep.join(safe_path_parts),
         "--setenv", "HOME", str(home_dir),
+        "--setenv", "USER", os.environ.get("USER", "user"),
+        "--setenv", "LOGNAME", os.environ.get("LOGNAME", os.environ.get("USER", "user")),
+        "--setenv", "SHELL", os.environ.get("SHELL", "/bin/bash"),
+        "--setenv", "LANG", os.environ.get("LANG", "C.UTF-8"),
+        "--setenv", "TERM", os.environ.get("TERM", "xterm-256color"),
         "--setenv", "XDG_RUNTIME_DIR", str(xdg_runtime),
         "--setenv", "WAYLAND_DISPLAY", wl_disp,
         "--setenv", "GDK_BACKEND", "wayland",
@@ -1242,8 +1238,26 @@ def build_sandbox_gui_bwrap_argv(
         "--setenv", "ACCESSIBILITY_ENABLED", "1",
         "--setenv", "GNOME_ACCESSIBILITY", "1",
         "--setenv", "MUTA_SANDBOX_ID", sandbox_id,
-        "--chdir", target_str,
     ])
+    for safe_var in (
+        "LC_ALL",
+        "LC_CTYPE",
+        "LC_MESSAGES",
+        "COLORTERM",
+        "XDG_CURRENT_DESKTOP",
+        "XDG_SESSION_TYPE",
+        "XDG_SESSION_DESKTOP",
+        "XDG_DATA_DIRS",
+        "XDG_MENU_PREFIX",
+        "GTK_THEME",
+        "GSK_RENDERER",
+        "EDITOR",
+        "VISUAL",
+    ):
+        val = os.environ.get(safe_var)
+        if val:
+            args.extend(["--setenv", safe_var, val])
+    args.extend(["--chdir", target_str])
     if ime_proxy_sock and Path(ime_proxy_sock).exists():
         args.extend(["--setenv", "IBUS_ADDRESS", f"unix:path={ime_proxy_sock}"])
         if eff_im == "wayland":

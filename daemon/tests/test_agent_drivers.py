@@ -392,7 +392,7 @@ def test_direct_api_tool_executor_status_approval_batch_click_ref_and_redaction(
     engine.set_profile("autonomous")
     engine.set_allowed_dirs([(str(tmp_path), "rw")])
     audit = AuditLogger(tmp_path / "audit.jsonl")
-    daemon = MutaDaemonService(policy=engine, audit=audit)
+    daemon = MutaDaemonService(policy=engine, audit=audit, allow_headless_fallback=True)
     daemon._boost_active = True
     daemon._boost_paused = False
 

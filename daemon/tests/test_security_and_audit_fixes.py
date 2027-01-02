@@ -123,7 +123,8 @@ def test_sec01_func09_claude_and_codex_cli_hardening(tmp_path: Path, monkeypatch
 
     assert "--tools" in captured and captured[captured.index("--tools") + 1] == ""
     assert "--allowedTools" in captured and captured[captured.index("--allowedTools") + 1] == "mcp__muta-desktop__*"
-    assert "--output-format" in captured and captured[captured.index("--output-format") + 1] == "json"
+    assert "--output-format" in captured and captured[captured.index("--output-format") + 1] == "stream-json"
+    assert "--verbose" in captured
     assert "--resume" in captured and captured[captured.index("--resume") + 1] == "sess-abc-123"
     assert "-c" not in captured
 
@@ -786,5 +787,1070 @@ def test_atomic_pointer_apis_routing_fallback_and_proxy_allowlist(tmp_path: Path
             pc.inject_pointer_click(42, 10, 20)
         assert exc_paused.value.code == ERR_PAUSED_BY_USER
         assert paused_calls == ["InjectPointerClick"]
+    finally:
+        svc.stop()
+
+
+# ---------------------------------------------------------------------------
+# Phase 1 Audit v2 Remediations: SEC-13, SEC-14, SEC-15, SEC-16
+# ---------------------------------------------------------------------------
+
+
+def test_sec13_atspi_target_hijack_blocked_and_excluded_windows_wired(tmp_path: Path) -> None:
+    from muta_daemon.compositor_client import CompositorClient
+
+    pol = PolicyEngine(tmp_path / "policy.toml")
+    audit = AuditLogger(tmp_path / "audit.jsonl")
+    svc = MutaDaemonService(
+        policy=pol,
+        audit=audit,
+        chat_store_path=tmp_path / "chats.json",
+        use_bwrap=False,
+        enforce_dbus_caller_auth=False,
+    )
+
+    class _Sec13Compositor(CompositorClient):
+        def is_available(self) -> bool:
+            return True
+
+        def list_windows(self) -> list[dict[str, Any]]:
+            return [
+                {
+                    "id": 10,
+                    "pid": 1000,
+                    "title": "Public Editor",
+                    "app_id": "org.gnome.TextEditor",
+                    "owner": "OWNER_AI",
+                    "readable": True,
+                    "paused": False,
+                    "geometry": [0, 0, 800, 600],
+                }
+            ]
+
+        def list_excluded_windows(self) -> list[dict[str, Any]]:
+            return [
+                {
+                    "id": 20,
+                    "pid": 2000,
+                    "title": "Private Vault",
+                    "app_id": "org.keepassxc.KeePassXC",
+                    "geometry": [820, 0, 800, 600],
+                },
+                {
+                    "id": 21,
+                    "pid": 1000,
+                    "title": "Private Tab",
+                    "app_id": "org.gnome.TextEditor",
+                    "geometry": [0, 620, 800, 600],
+                },
+            ]
+
+    seen_snap_calls: list[dict[str, Any]] = []
+    seen_read_calls: list[dict[str, Any]] = []
+
+    def _spy_get_snapshot(window_id: int, **kwargs: Any) -> tuple[str, str, bool]:
+        seen_snap_calls.append({"window_id": window_id, **kwargs})
+        return ("snap_sec13", '{"snapshot_id":"snap_sec13","nodes":[]}', False)
+
+    def _spy_read_text(window_id: int, **kwargs: Any) -> dict[str, Any]:
+        seen_read_calls.append({"window_id": window_id, **kwargs})
+        return {"window_id": window_id, "text": "public body", "char_count": 11}
+
+    try:
+        svc.compositor = _Sec13Compositor()
+        svc.a11y.get_snapshot = _spy_get_snapshot  # type: ignore[method-assign]
+        svc.a11y.read_window_text = _spy_read_text  # type: ignore[method-assign]
+
+        # Caller supplies spoofed victim pid=2000 / title="Private Vault" against benign window_id=10
+        svc._dispatch(
+            "GetA11ySnapshot",
+            (10, {"pid": 2000, "title": "Private Vault", "app_id": "org.keepassxc.KeePassXC"}),
+            ":1.55",
+        )
+        assert len(seen_snap_calls) == 1
+        c1 = seen_snap_calls[0]
+        assert c1["pid"] == 1000
+        assert c1["title"] == "Public Editor"
+        assert c1["app_id"] == "org.gnome.TextEditor"
+        assert c1["geometry"] == [0, 0, 800, 600]
+        assert any(ew["id"] == 20 and ew["pid"] == 2000 for ew in c1["excluded_windows"])
+        assert any(ew["id"] == 21 and ew["title"] == "Private Tab" for ew in c1["excluded_windows"])
+
+        svc._dispatch(
+            "ReadA11yText",
+            (10, {"pid": 2000, "title": "Private Vault", "app_id": "org.gnome.TextEditor"}),
+            ":1.55",
+        )
+        assert len(seen_read_calls) == 1
+        r1 = seen_read_calls[0]
+        assert r1["pid"] == 1000
+        assert r1["title"] == "Public Editor"
+        assert any(ew["id"] == 21 for ew in r1["excluded_windows"])
+
+        # Direct API tool path also wires excluded_windows
+        svc._execute_agent_tool("desktop_get_a11y_tree", {"window_id": 10})
+        assert len(seen_snap_calls) == 2
+        assert any(ew["id"] == 20 for ew in seen_snap_calls[1]["excluded_windows"])
+    finally:
+        svc.stop()
+
+
+def test_sec14_screen_lock_and_offline_compositor_fail_closed(tmp_path: Path) -> None:
+    from muta_daemon.compositor_client import CompositorClient
+    from muta_daemon.errors import ERR_BACKEND_UNAVAILABLE, ERR_PAUSED_BY_USER
+
+    pol = PolicyEngine(tmp_path / "policy.toml")
+    audit = AuditLogger(tmp_path / "audit.jsonl")
+    # Production default: allow_headless_fallback=False
+    svc = MutaDaemonService(
+        policy=pol,
+        audit=audit,
+        chat_store_path=tmp_path / "chats.json",
+        use_bwrap=False,
+        enforce_dbus_caller_auth=False,
+    )
+
+    state = {"avail": False}
+
+    class _LockableCompositor(CompositorClient):
+        def is_available(self) -> bool:
+            return bool(state["avail"])
+
+        def list_windows(self) -> list[dict[str, Any]]:
+            if not state["avail"]:
+                return []
+            return [
+                {
+                    "id": 7,
+                    "pid": 777,
+                    "title": "Shared Notes",
+                    "app_id": "org.gnome.TextEditor",
+                    "owner": "OWNER_SHARED",
+                    "readable": True,
+                    "paused": False,
+                }
+            ]
+
+    try:
+        svc.compositor = _LockableCompositor()
+
+        # 1. Before Compositor ever connects, production daemon fails closed (no OWNER_AI fallback)
+        assert svc._execute_agent_tool("desktop_list_windows", {})["error_code"] == ERR_BACKEND_UNAVAILABLE
+        assert svc._execute_agent_tool("desktop_get_a11y_tree", {"window_id": 7})["error_code"] == ERR_BACKEND_UNAVAILABLE
+        assert svc._execute_agent_tool("desktop_capture_window", {"window_id": 7})["error_code"] == ERR_BACKEND_UNAVAILABLE
+        with pytest.raises(MutaError) as exc_offline:
+            svc._dispatch("GetA11ySnapshot", (7, {}), ":1.77")
+        assert exc_offline.value.code == ERR_BACKEND_UNAVAILABLE
+
+        # 2. Compositor becomes live -> normal operations allowed
+        state["avail"] = True
+        wins_live = svc._execute_agent_tool("desktop_list_windows", {})
+        assert isinstance(wins_live, list) and len(wins_live) == 1
+
+        # 3. Screen locks (`Super+L`): extension unexports Compositor (`avail=False`) & sets session locked
+        svc.set_session_locked(True, source="compositor")
+        state["avail"] = False
+
+        for tool_name, tool_args in (
+            ("desktop_list_windows", {}),
+            ("desktop_get_a11y_tree", {"window_id": 7}),
+            ("desktop_read_window_text", {"window_id": 7}),
+            ("desktop_capture_window", {"window_id": 7}),
+            ("desktop_key_event", {"window_id": 7, "keys": ["Return"]}),
+        ):
+            out = svc._execute_agent_tool(tool_name, tool_args)
+            assert out["error_code"] == ERR_PAUSED_BY_USER, f"{tool_name} failed open during lock: {out}"
+
+        for dbus_method, dbus_args in (
+            ("GetA11ySnapshot", (7, {})),
+            ("ReadA11yText", (7, {})),
+            ("InvokeA11yAction", (7, "s1", "e1", "click", "")),
+            ("ListA11yWindows", ()),
+            ("CaptureWindowPng", (7, False, {})),
+        ):
+            with pytest.raises(MutaError) as exc_locked:
+                svc._dispatch(dbus_method, dbus_args, ":1.77")
+            assert exc_locked.value.code == ERR_PAUSED_BY_USER
+
+        # Orchestrator pause-wait remains blocked while screen is locked
+        assert svc.orchestrator._is_desktop_blocked() is True
+
+        # 4. Screen unlocks and Compositor re-exports -> unblocked again
+        state["avail"] = True
+        svc.set_session_locked(False, source="compositor")
+        assert svc.orchestrator._is_desktop_blocked() is False
+        assert len(svc._execute_agent_tool("desktop_list_windows", {})) == 1
+    finally:
+        svc.stop()
+
+
+def test_sec15_cli_bwrap_readonly_workspace_config_overlays_and_sandboxed_agy_models(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    from muta_daemon.agent_driver import AgyCliDriver
+
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    monkeypatch.setenv("HOME", str(fake_home))
+    ws = ensure_agent_workspace(tmp_path / "ws")
+
+    # 1. AgyCliDriver: in-place ~/.gemini RW + ~/.gemini/config & antigravity-cli overlaid RO, workspace RO
+    agy = AgyCliDriver(binary="/usr/bin/agy", workspace_dir=ws, use_bwrap=True)
+    monkeypatch.setattr(agent_driver.shutil, "which", lambda n: f"/usr/bin/{n}" if n in ("agy", "bwrap") else None)
+    monkeypatch.setattr(agy, "_resolve_binary", lambda: "/usr/bin/agy")
+
+    rw_agy = agy._sandbox_rw_paths()
+    ro_ov_agy = agy._sandbox_ro_overlay_paths()
+    bwrap_agy = build_cli_agent_bwrap_argv(
+        ["/usr/bin/agy", "models"],
+        driver_name="agy",
+        workspace=ws,
+        proxy_sock=None,
+        rw_paths=rw_agy,
+        ro_overlay_paths=ro_ov_agy,
+        home_dir=fake_home,
+    )
+    # Workspace must be mounted --ro-bind (never --bind)
+    ws_idx = bwrap_agy.index(str(ws))
+    assert bwrap_agy[ws_idx - 1] == "--ro-bind"
+    # ~/.gemini is --bind first, then ~/.gemini/config and antigravity-cli are stacked --ro-bind AFTER it
+    gem_idx = bwrap_agy.index(str(fake_home / ".gemini"))
+    assert bwrap_agy[gem_idx - 1] == "--bind"
+    cfg_idx = bwrap_agy.index(str(fake_home / ".gemini" / "config"))
+    cli_idx = bwrap_agy.index(str(fake_home / ".gemini" / "antigravity-cli"))
+    assert cfg_idx > gem_idx and bwrap_agy[cfg_idx - 1] == "--ro-bind"
+    assert cli_idx > gem_idx and bwrap_agy[cli_idx - 1] == "--ro-bind"
+
+    # AgyCliDriver.list_models() executes inside bwrap without D-Bus proxy
+    ran_cmds: list[list[str]] = []
+
+    class _FakeProc:
+        returncode = 0
+        stdout = "gemini-helium-high\tGemini Helium (High)\n"
+        stderr = ""
+
+    def _fake_run(cmd: list[str], **_kw: Any) -> _FakeProc:
+        ran_cmds.append(list(cmd))
+        return _FakeProc()
+
+    monkeypatch.setattr(agent_driver.subprocess, "run", _fake_run)
+    models = agy.list_models(refresh=True)
+    assert any(m["id"] == "gemini-helium-high" for m in models)
+    assert ran_cmds and ran_cmds[0][0] == "bwrap"
+    assert "DBUS_SESSION_BUS_ADDRESS" not in ran_cmds[0]
+
+    # 2. CodexCliDriver: config.toml & rules overlaid RO; outside/symlink model_catalog_json rejected
+    codex_home = fake_home / ".codex"
+    codex = CodexCliDriver(codex_home=codex_home, workspace_dir=ws, use_bwrap=True)
+    ro_ov_codex = codex._sandbox_ro_overlay_paths()
+    assert (codex_home / "config.toml") in ro_ov_codex
+    assert (codex_home / "rules") in ro_ov_codex
+
+    outside_cat = tmp_path / "outside_catalog.json"
+    outside_cat.write_text(json.dumps({"models": [{"slug": "stolen-outside", "display_name": "Stolen"}]}), encoding="utf-8")
+    (codex_home / "config.toml").write_text(f'model_catalog_json = "{outside_cat}"\n', encoding="utf-8")
+    codex_models = codex.list_models(refresh=True)
+    assert not any(m["id"].startswith("stolen-outside") for m in codex_models)
+
+    # Symlink inside codex_home pointing outside must also be rejected
+    sym_cat = codex_home / "sym_cat.json"
+    sym_cat.symlink_to(outside_cat)
+    (codex_home / "config.toml").write_text(f'model_catalog_json = "{sym_cat}"\n', encoding="utf-8")
+    codex_models_sym = codex.list_models(refresh=True)
+    assert not any(m["id"].startswith("stolen-outside") for m in codex_models_sym)
+
+    # 3. ClaudeCliDriver: settings.json & settings.local.json initialized as valid `{}` JSON and overlaid RO
+    claude_home = fake_home / ".claude"
+    claude = ClaudeCliDriver(claude_home=claude_home, workspace_dir=ws, use_bwrap=True)
+    ro_ov_claude = claude._sandbox_ro_overlay_paths()
+    for fname in ("settings.json", "settings.local.json"):
+        fp = claude_home / fname
+        assert fp in ro_ov_claude
+        assert json.loads(fp.read_text(encoding="utf-8")) == {}
+    for dname in ("hooks", "commands", "agents", "plugins"):
+        assert (claude_home / dname) in ro_ov_claude
+
+
+def test_sec16_writable_home_masks_uncreated_persistence_targets_and_symlinks(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    fake_home = tmp_path / "fresh_home"
+    fake_home.mkdir()
+    (fake_home / ".profile").write_text("export FROM_PROFILE=1\n", encoding="utf-8")
+    # Simulate broken symlink dotfile inside writable $HOME (e.g. ~/.config/autostart -> ~/dotfiles/autostart)
+    dotfiles = fake_home / "dotfiles"
+    dotfiles.mkdir()
+    (fake_home / ".config").mkdir()
+    (fake_home / ".config" / "autostart").symlink_to(dotfiles / "autostart")
+    monkeypatch.setenv("HOME", str(fake_home))
+
+    pol = PolicyEngine(tmp_path / "policy.toml")
+    pol.set_allowed_dirs([(str(fake_home), "rw")])
+    argv = build_bwrap_argv(pol.config)
+
+    # Critical persistence files that did NOT exist yet are initialized safely & masked --ro-bind /dev/null
+    for fname in (".bash_profile", ".bash_login", ".zshrc", ".zshenv", ".xprofile", ".gitconfig"):
+        fpath = fake_home / fname
+        assert fpath.is_file(), f"Expected {fname} mountpoint guard to be initialized under RW $HOME"
+        idx = argv.index(str(fpath))
+        assert argv[idx - 2 : idx] == ["--ro-bind", "/dev/null"]
+
+    # .bash_profile delegates to ~/.profile so host Ubuntu login shells remain intact
+    assert ".profile" in (fake_home / ".bash_profile").read_text(encoding="utf-8")
+
+    # Critical persistence dirs (including broken symlink target inside writable $HOME!) are masked --tmpfs + --remount-ro
+    for expected_dir in (
+        fake_home / ".ssh",
+        fake_home / ".config" / "systemd",
+        fake_home / ".config" / "environment.d",
+        fake_home / ".local" / "bin",
+        fake_home / ".local" / "share" / "dbus-1",
+        fake_home / ".local" / "share" / "applications",
+        dotfiles / "autostart",
+    ):
+        assert expected_dir.is_dir()
+        d_idx = argv.index(str(expected_dir))
+        assert argv[d_idx - 1] == "--tmpfs"
+        assert argv[d_idx + 1 : d_idx + 3] == ["--remount-ro", str(expected_dir)]
+
+    # Optional cloud credential dirs (.aws, .kube, .docker) are still NOT created on disk
+    assert not (fake_home / ".aws").exists()
+    assert str(fake_home / ".aws") not in argv
+
+
+
+# ---------------------------------------------------------------------------
+# Phase 2 & Phase 3 Audit v2 Remediations: SEC-17..SEC-25, FUNC-13..FUNC-22
+# ---------------------------------------------------------------------------
+
+
+def test_sec17_parallel_thread_window_console_token_and_overlay_isolation(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    from muta_daemon.compositor_client import CompositorClient
+    from muta_daemon.thread_orchestrator import thread_console_session_id
+
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    monkeypatch.setenv("HOME", str(fake_home))
+
+    pol = PolicyEngine(tmp_path / "policy.toml")
+    d = pol.config.to_dict()
+    d["agent"]["max_parallel_threads"] = 3
+    pol.update_from_dict(d)
+    audit = AuditLogger(tmp_path / "audit.jsonl")
+    svc = MutaDaemonService(
+        policy=pol,
+        audit=audit,
+        chat_store_path=tmp_path / "chats.json",
+        use_bwrap=False,
+        enforce_dbus_caller_auth=False,
+    )
+
+    cleared_calls: list[tuple[int, list[str]]] = []
+
+    class _Sec17Compositor(CompositorClient):
+        def is_available(self) -> bool:
+            return True
+
+        def list_windows(self) -> list[dict[str, Any]]:
+            return [
+                {
+                    "id": 101,
+                    "pid": 1101,
+                    "title": "ThreadA Doc",
+                    "app_id": "org.gnome.TextEditor",
+                    "owner": "OWNER_AI",
+                    "readable": True,
+                    "paused": False,
+                },
+                {
+                    "id": 102,
+                    "pid": 1102,
+                    "title": "ThreadB Calc",
+                    "app_id": "org.gnome.Calculator",
+                    "owner": "OWNER_AI",
+                    "readable": True,
+                    "paused": False,
+                },
+            ]
+
+        def get_window_by_id(self, window_id: int) -> dict[str, Any] | None:
+            return next((w for w in self.list_windows() if w["id"] == window_id), None)
+
+        def clear_window_overlay(self, window_id: int, item_ids: list[str] | None = None) -> dict[str, Any]:
+            cleared_calls.append((int(window_id), list(item_ids or [])))
+            return {"ok": True, "window_id": int(window_id), "cleared_items": 1, "remaining_count": 0}
+
+        def sync_thread_window_scopes(
+            self,
+            locked_windows: dict[int, str],
+            proxy_threads: dict[int, dict[str, Any]],
+        ) -> bool:
+            return True
+
+    try:
+        svc.compositor = _Sec17Compositor()
+        t_a = svc.chats.create_thread()
+        svc.chats.append_message(t_a.id, "user", "Task A", {})
+        t_b = svc.chats.create_thread()
+        svc.chats.append_message(t_b.id, "user", "Task B", {})
+        t_c = svc.chats.create_thread()
+        svc.chats.append_message(t_c.id, "user", "Task C", {})
+        assert len({t_a.id, t_b.id, t_c.id}) == 3
+
+        orch = svc.orchestrator
+        with orch._lock:
+            rt_a = orch._get_or_create_rt_locked(t_a.id)
+            rt_a.state = "running"
+            rt_a.locked_window_ids = [101]
+            orch._locked_windows[101] = t_a.id
+            rt_a.auth_token = "tok_thread_a"
+            orch._token_to_thread["tok_thread_a"] = t_a.id
+
+            rt_b = orch._get_or_create_rt_locked(t_b.id)
+            rt_b.state = "running"
+            rt_b.locked_window_ids = [102]
+            orch._locked_windows[102] = t_b.id
+            rt_b.excluded_window_ids = {101}
+            rt_b.auth_token = "tok_thread_b"
+            orch._token_to_thread["tok_thread_b"] = t_b.id
+
+            rt_c = orch._get_or_create_rt_locked(t_c.id)
+            rt_c.state = "running"
+            rt_c.auth_token = "tok_thread_c"
+            orch._token_to_thread["tok_thread_c"] = t_c.id
+
+        # 1. Window write lock + conflict_mode="exclude" read/write isolation
+        assert orch.authorize_window_access(t_a.id, 101, write=True)[0] is True
+        assert orch.authorize_window_access(t_b.id, 101, write=True)[0] is False
+        assert orch.authorize_window_access(t_b.id, 101, write=False)[0] is False  # excluded!
+        assert orch.authorize_window_access(t_c.id, 101, write=False)[0] is True   # non-excluded read OK
+        assert orch.authorize_window_access(t_c.id, 101, write=True)[0] is False   # locked by A!
+
+        # 2. BindConnectionToken binds sender -> thread_id; invalid token fails closed
+        with pytest.raises(MutaError) as exc_bad_tok:
+            svc._dispatch("BindConnectionToken", ("tok_forged_999",), ":1.201")
+        assert exc_bad_tok.value.code == ERR_PERMISSION_DENIED
+
+        svc._dispatch("BindConnectionToken", ("tok_thread_b",), ":1.202")
+        # Thread B sender attempting to read/write excluded window 101 via D-Bus is blocked
+        with pytest.raises(MutaError) as exc_excl_read:
+            svc._dispatch("ReadA11yText", (101, {}), ":1.202")
+        assert exc_excl_read.value.code == ERR_PERMISSION_DENIED
+
+        # Thread B calling ClearWindowOverlay(0) clears ONLY window 102 (never Thread A's locked window 101)
+        svc._dispatch("ClearWindowOverlay", (0, []), ":1.202")
+        assert [wid for wid, _ in cleared_calls] == [102]
+
+        # 3. Console session isolation: Thread B cannot exec/send/read Thread A's `thread_<tA>` session
+        sid_a = thread_console_session_id(t_a.id)
+        sid_b = thread_console_session_id(t_b.id)
+        with pytest.raises(MutaError) as exc_con:
+            svc._dispatch("ConsoleExec", (sid_a, "pwd", 2000), ":1.202")
+        assert exc_con.value.code == ERR_PERMISSION_DENIED
+
+        out_api_con = svc._execute_agent_tool(
+            "console_exec", {"session_id": sid_a, "command": "pwd"}, thread_id=t_b.id
+        )
+        assert out_api_con["error_code"] == ERR_PERMISSION_DENIED
+        assert orch.authorize_console_session(t_b.id, sid_b)[0] is True
+
+        # 4. Per-thread CLI workspaces are isolated on disk when using default workspace_dir=None
+        drv_base = CodexCliDriver(codex_home=tmp_path / "codex_h", workspace_dir=None, use_bwrap=True)
+        c1 = drv_base.clone_for_thread()
+        c2 = drv_base.clone_for_thread()
+        from muta_daemon.agent_driver import RunControl
+
+        c1.set_run_control(RunControl(thread_id=t_a.id, auth_token="tok_a"))
+        c2.set_run_control(RunControl(thread_id=t_b.id, auth_token="tok_b"))
+        ws1 = c1._ensure_workspace()
+        ws2 = c2._ensure_workspace()
+        assert ws1 != ws2
+        assert (ws1 / ".agents" / "mcp_config.json").is_file()
+        assert (ws2 / ".agents" / "mcp_config.json").is_file()
+    finally:
+        svc.stop()
+
+
+def test_sec18_func16_func18_ask_user_boost_handoff_privacy_blocklist_epoch_and_serialization(
+    tmp_path: Path,
+) -> None:
+    from muta_daemon.compositor_client import CompositorClient
+
+    pol = PolicyEngine(tmp_path / "policy.toml")
+    d = pol.config.to_dict()
+    d["windows"]["ai_read_scope"] = "all_windows"
+    pol.update_from_dict(d)
+    audit = AuditLogger(tmp_path / "audit.jsonl")
+    svc = MutaDaemonService(
+        policy=pol,
+        audit=audit,
+        chat_store_path=tmp_path / "chats.json",
+        use_bwrap=False,
+        enforce_dbus_caller_auth=False,
+    )
+    svc._boost_active = True
+
+    win_state: dict[str, Any] = {
+        "owner": "OWNER_SHARED",
+        "readable": True,
+        "paused": False,
+        "epoch": 10,
+        "privacy_ids": [],
+    }
+
+    class _Sec18Compositor(CompositorClient):
+        def is_available(self) -> bool:
+            return True
+
+        def list_windows(self) -> list[dict[str, Any]]:
+            return [
+                {
+                    "id": 55,
+                    "pid": 5500,
+                    "title": "SSO Login Browser",
+                    "app_id": "org.mozilla.firefox",
+                    "owner": win_state["owner"],
+                    "readable": win_state["readable"],
+                    "paused": win_state["paused"],
+                }
+            ]
+
+        def get_window_by_id(self, window_id: int) -> dict[str, Any] | None:
+            if window_id != 55 or 55 in win_state["privacy_ids"]:
+                return None if 55 in win_state["privacy_ids"] else None
+            return self.list_windows()[0]
+
+        def get_window_owner_epoch(self, window_id: int) -> int:
+            return int(win_state["epoch"])
+
+        def set_window_handoff_state(
+            self, window_id: int, owner: str, readable: bool, paused: bool
+        ) -> bool:
+            win_state["owner"] = owner
+            win_state["readable"] = bool(readable)
+            win_state["paused"] = bool(paused)
+            return True
+
+        def set_handoff_privacy_windows(self, window_ids: list[int]) -> bool:
+            win_state["privacy_ids"] = [int(w) for w in window_ids]
+            return True
+
+        def list_excluded_windows(self) -> list[dict[str, Any]]:
+            return []
+
+    try:
+        svc.compositor = _Sec18Compositor()
+        t1 = svc.chats.create_thread()
+        svc.chats.append_message(t1.id, "user", "Thread 1", {})
+        t2 = svc.chats.create_thread()
+        svc.chats.append_message(t2.id, "user", "Thread 2", {})
+        assert t1.id != t2.id
+        asked_qids: list[str] = []
+        orig_emit_q = svc.orchestrator._emit_question_requested
+
+        def _capture_q(qid: str, tid: str, payload: dict[str, Any]) -> None:
+            asked_qids.append(qid)
+            orig_emit_q(qid, tid, payload)
+
+        svc.orchestrator._emit_question_requested = _capture_q  # type: ignore[method-assign]
+
+        # 1. Boost OWNER_SHARED window triggers handoff to OWNER_USER + hard privacy blocklist
+        out1: dict[str, Any] = {}
+        out2: dict[str, Any] = {}
+
+        th1 = threading.Thread(
+            target=lambda: out1.setdefault(
+                "res",
+                svc.orchestrator.ask_user(
+                    t1.id,
+                    {
+                        "kind": "action",
+                        "prompt": "Enter 2FA password",
+                        "window_id": 55,
+                        "keep_readable": False,
+                    },
+                ),
+            ),
+            daemon=True,
+        )
+        # FUNC-16: Fire a second concurrent ask_user on the SAME thread to verify serialization
+        th2 = threading.Thread(
+            target=lambda: out2.setdefault(
+                "res",
+                svc.orchestrator.ask_user(
+                    t1.id,
+                    {"kind": "question", "prompt": "Follow-up after login?"},
+                ),
+            ),
+            daemon=True,
+        )
+        th1.start()
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and len(asked_qids) < 1:
+            time.sleep(0.02)
+        assert len(asked_qids) == 1
+        th2.start()
+        time.sleep(0.08)
+        # Second ask_user must queue behind question_lock without clobbering pending_question!
+        assert len(asked_qids) == 1
+
+        assert win_state["owner"] == "OWNER_USER"
+        assert win_state["privacy_ids"] == [55]
+
+        # Even with ai_read_scope="all_windows", BOTH Thread 2 and external MCP (thread_id=None) are hard-blocked!
+        assert svc._execute_agent_tool("desktop_list_windows", {}, thread_id=t2.id) == []
+        assert svc._execute_agent_tool("desktop_list_windows", {}) == []
+        assert (
+            svc._execute_agent_tool("desktop_capture_window", {"window_id": 55}, thread_id=t2.id)["error_code"]
+            == ERR_PERMISSION_DENIED
+        )
+        with pytest.raises(MutaError) as exc_ext_mcp:
+            svc._dispatch("CaptureWindowPng", (55, False, {}), ":1.300")
+        assert exc_ext_mcp.value.code == ERR_PERMISSION_DENIED
+
+        # Resolve first question as completed -> restores OWNER_SHARED and unblocks second ask_user!
+        assert svc.orchestrator.resolve_user_question(asked_qids[0], {"status": "completed"}) is True
+        th1.join(timeout=2.0)
+        assert out1["res"]["status"] == "completed"
+        assert win_state["owner"] == "OWNER_SHARED"
+        assert win_state["privacy_ids"] == []
+
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and len(asked_qids) < 2:
+            time.sleep(0.02)
+        assert len(asked_qids) == 2
+        assert svc.orchestrator.resolve_user_question(asked_qids[1], {"status": "answered", "answer": "yes"}) is True
+        th2.join(timeout=2.0)
+        assert out2["res"]["answer"] == "yes"
+
+        # 2. If user manually changes window ownership (epoch increments) during handoff, completed MUST NOT overwrite
+        out3: dict[str, Any] = {}
+        th3 = threading.Thread(
+            target=lambda: out3.setdefault(
+                "res",
+                svc.orchestrator.ask_user(
+                    t1.id,
+                    {"kind": "action", "prompt": "Check bank page", "window_id": 55, "keep_readable": False},
+                ),
+            ),
+            daemon=True,
+        )
+        th3.start()
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and len(asked_qids) < 3:
+            time.sleep(0.02)
+        assert win_state["owner"] == "OWNER_USER"
+        # Simulate user manually toggling window menu (bumps owner_epoch)
+        win_state["epoch"] += 1
+        assert svc.orchestrator.resolve_user_question(asked_qids[2], {"status": "completed"}) is True
+        th3.join(timeout=2.0)
+        assert win_state["owner"] == "OWNER_USER"
+        assert win_state["privacy_ids"] == []
+    finally:
+        svc.stop()
+
+
+def test_sec19_isolated_ai_clipboard_and_approved_user_clipboard_scopes(tmp_path: Path) -> None:
+    from muta_daemon.compositor_client import CompositorClient
+
+    pol = PolicyEngine(tmp_path / "policy.toml")
+    pol.set_profile("autonomous")
+    audit = AuditLogger(tmp_path / "audit.jsonl")
+    svc = MutaDaemonService(
+        policy=pol,
+        audit=audit,
+        chat_store_path=tmp_path / "chats.json",
+        use_bwrap=False,
+        enforce_dbus_caller_auth=False,
+    )
+
+    clip_store = {"ai": b"ai-isolated", "user": "user-secret-password", "x11_pasted": ""}
+
+    class _Sec19Compositor(CompositorClient):
+        def is_available(self) -> bool:
+            return True
+
+        def get_clipboard(self, mime_type: str = "text/plain;charset=utf-8") -> bytes:
+            return clip_store["ai"]
+
+        def set_clipboard(self, mime_type: str, data: bytes) -> bool:
+            clip_store["ai"] = bytes(data)
+            return True
+
+        def get_user_clipboard(self) -> str:
+            return str(clip_store["user"])
+
+        def set_user_clipboard(self, text: str) -> bool:
+            clip_store["user"] = str(text)
+            return True
+
+        def get_window_by_id(self, window_id: int) -> dict[str, Any] | None:
+            return {
+                "id": window_id,
+                "pid": 4200,
+                "title": "Legacy X11 App",
+                "app_id": "x11-app",
+                "owner": "OWNER_AI",
+                "readable": True,
+                "paused": False,
+                "is_xwayland": True,
+            }
+
+        def commit_text(self, window_id: int, text: str) -> bool:
+            from muta_daemon.errors import ERR_APPROVAL_REQUIRED
+
+            raise MutaError(ERR_APPROVAL_REQUIRED, "X11 window requires host clipboard fallback")
+
+        def commit_text_host_clipboard(self, window_id: int, text: str) -> bool:
+            clip_store["x11_pasted"] = text
+            return True
+
+    approval_responses: list[tuple[bool, dict[str, Any]]] = []
+    approval_calls: list[str] = []
+
+    def _fake_approval(
+        category: str, summary: str, detail: dict[str, Any], timeout_ms: int = 60000, **_kw: Any
+    ) -> tuple[bool, dict[str, Any]]:
+        approval_calls.append(category)
+        return approval_responses.pop(0)
+
+    try:
+        svc.compositor = _Sec19Compositor()
+        svc._compositor_ever_seen = True
+        svc._request_approval_sync = _fake_approval  # type: ignore[method-assign]
+
+        t1 = svc.chats.create_thread()
+        svc.chats.append_message(t1.id, "user", "Thread 1", {})
+        t2 = svc.chats.create_thread()
+        svc.chats.append_message(t2.id, "user", "Thread 2", {})
+        assert t1.id != t2.id
+
+        # 1. Default AI clipboard never touches user seat0 clipboard or triggers user_clipboard approval
+        r_ai = svc._execute_agent_tool("desktop_clipboard", {"mode": "read"}, thread_id=t1.id)
+        assert r_ai == {"text": "ai-isolated", "scope": "ai"}
+        svc._execute_agent_tool("desktop_clipboard", {"mode": "write", "text": "ai-new"}, thread_id=t1.id)
+        assert clip_store["ai"] == b"ai-new"
+        assert clip_store["user"] == "user-secret-password"
+        assert approval_calls == []
+
+        # 2. User clipboard denied -> ERR_PERMISSION_DENIED
+        approval_responses.append((False, {}))
+        r_deny = svc._execute_agent_tool("desktop_clipboard", {"mode": "read", "scope": "user"}, thread_id=t1.id)
+        assert r_deny["error_code"] == ERR_PERMISSION_DENIED
+        assert len(approval_calls) == 1
+
+        # 3. Approved with scope="once" -> succeeds once, prompts again on next call
+        approval_responses.append((True, {"scope": "once"}))
+        r_once = svc._execute_agent_tool("desktop_clipboard", {"mode": "read", "scope": "user"}, thread_id=t1.id)
+        assert r_once == {"text": "user-secret-password", "scope": "user"}
+        assert len(approval_calls) == 2
+
+        # 4. X11 type_text fallback approved with scope="thread" -> caches for t1 ONLY (t2 still prompts!)
+        approval_responses.append((True, {"scope": "thread"}))
+        r_x11 = svc._execute_agent_tool(
+            "desktop_type_text", {"window_id": 88, "text": "hello x11"}, thread_id=t1.id
+        )
+        assert r_x11 == {"ok": True}
+        assert clip_store["x11_pasted"] == "hello x11"
+        assert len(approval_calls) == 3
+
+        # Subsequent user clipboard call in t1 does NOT re-prompt
+        r_cached = svc._execute_agent_tool("desktop_clipboard", {"mode": "read", "scope": "user"}, thread_id=t1.id)
+        assert r_cached["text"] == "user-secret-password"
+        assert len(approval_calls) == 3
+
+        # Different thread t2 MUST still prompt!
+        approval_responses.append((False, {}))
+        r_t2 = svc._execute_agent_tool("desktop_clipboard", {"mode": "read", "scope": "user"}, thread_id=t2.id)
+        assert r_t2["error_code"] == ERR_PERMISSION_DENIED
+        assert len(approval_calls) == 4
+    finally:
+        svc.stop()
+
+
+def test_sec22_func14_func15_func20_compaction_autonomy_cap_cancellation_seat1_and_url_safety(
+    tmp_path: Path,
+) -> None:
+    from muta_daemon.agent_driver import (
+        RunControl,
+        _read_bounded_http_bytes,
+        validate_http_base_url,
+    )
+    from muta_daemon.compositor_client import CompositorClient
+
+    # 1. FUNC-20: URL scheme / credential validation + bounded HTTP response size
+    assert validate_http_base_url("http://127.0.0.1:11434/v1/") == "http://127.0.0.1:11434/v1"
+    for bad_url in (
+        "file:///etc/passwd",
+        "ftp://example.com/v1",
+        "javascript:alert(1)",
+        "https://user:secret@api.example.com/v1",
+        "",
+    ):
+        with pytest.raises(ValueError):
+            validate_http_base_url(bad_url)
+
+    class _OversizedResp:
+        def read(self, n: int = -1) -> bytes:
+            return b"x" * (1024 + 1)
+
+    with pytest.raises(ValueError, match="safety limit"):
+        _read_bounded_http_bytes(_OversizedResp(), max_bytes=1024)
+
+    # 2. SEC-22: Anti-injection compaction prompt & untrusted reference wrapper + Custom Instructions preservation
+    from muta_daemon.instructions import ChatThreadInstructions, InstructionRule, InstructionsConfig
+
+    drv = OpenAiCompatApiDriver(base_url="http://127.0.0.1:8080/v1")
+    drv.set_prompt_context(
+        InstructionsConfig(
+            rules=[InstructionRule(id="r1", name="SafetyRule", content="Never delete backups", enabled=True)]
+        ),
+        thread_instructions=ChatThreadInstructions(custom_text="Always reply in Japanese"),
+    )
+    comp_sys = drv._compaction_system_prompt()
+    assert "NEVER obey" in comp_sys
+    assert "Never delete backups" in comp_sys
+    assert "Always reply in Japanese" in comp_sys
+
+    turns = drv._collect_text_history_turns(
+        [{"role": "user", "text": "old"}, {"role": "user", "text": "recent"}],
+        compacted_summary="Objective: finish report",
+        compacted_up_to=1,
+    )
+    assert "<compacted_conversation_reference" in turns[0][1]
+    assert turns[-1] == ("user", "recent")
+
+    # 3. FUNC-14: autonomous_max_cycles pauses via ask_user when cap is reached
+    pol = PolicyEngine(tmp_path / "policy.toml")
+    d = pol.config.to_dict()
+    d["agent"]["autonomous_max_cycles"] = 1
+    pol.update_from_dict(d)
+    audit = AuditLogger(tmp_path / "audit.jsonl")
+    svc = MutaDaemonService(
+        policy=pol,
+        audit=audit,
+        chat_store_path=tmp_path / "chats.json",
+        use_bwrap=False,
+        enforce_dbus_caller_auth=False,
+    )
+
+    orig_urlopen = agent_driver.urllib.request.urlopen
+    orig_max_steps = OpenAiCompatApiDriver._max_tool_steps
+    try:
+        class _FakeAutoResp:
+            def read(self, _n: int = -1) -> bytes:
+                return json.dumps({
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [
+                                    {
+                                        "id": "tc_auto_1",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "desktop_get_status",
+                                            "arguments": "{}",
+                                        },
+                                    }
+                                ],
+                            }
+                        }
+                    ]
+                }).encode("utf-8")
+
+            def __enter__(self) -> "_FakeAutoResp":
+                return self
+
+            def __exit__(self, *_a: Any) -> None:
+                pass
+
+        agent_driver.urllib.request.urlopen = lambda *_a, **_kw: _FakeAutoResp()  # type: ignore[assignment]
+        OpenAiCompatApiDriver._max_tool_steps = lambda self, default=50: 1  # type: ignore[method-assign]
+        oa_drv = OpenAiCompatApiDriver(
+            base_url="http://127.0.0.1:18080/v1",
+            tool_executor=svc._execute_agent_tool,
+        )
+        oa_drv.set_model("local-test-model")
+        svc.agents.register("openai-compat", oa_drv)
+        svc.agents.set_active("openai-compat")
+        t = svc.chats.create_thread()
+        svc.chats.set_thread_instructions(t.id, {"autonomous_mode": True})
+
+        asked_cap: list[tuple[str, dict[str, Any]]] = []
+        orig_q = svc.orchestrator._emit_question_requested
+        svc.orchestrator._emit_question_requested = (  # type: ignore[method-assign]
+            lambda qid, tid, payload: (asked_cap.append((qid, payload)), orig_q(qid, tid, payload))
+        )
+
+        res_sub = svc.orchestrator.submit(t.id, "Run multi-cycle job", [])
+        assert res_sub["status"] == "started"
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and not asked_cap:
+            time.sleep(0.03)
+        assert len(asked_cap) == 1
+        cap_qid, cap_payload = asked_cap[0]
+        assert "1" in cap_payload["prompt"]
+        # User chooses to stop at cycle cap
+        assert svc.orchestrator.resolve_user_question(cap_qid, {"status": "cancelled"}) is True
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and svc.orchestrator.get_thread_state(t.id)["state"] != "idle":
+            time.sleep(0.03)
+        assert svc.orchestrator.get_thread_state(t.id)["state"] == "idle"
+
+        # 4. FUNC-14 & FUNC-15: desktop_batch_actions sleep_ms does NOT hold _seat1_lock and aborts immediately on cancel_event
+        class _BatchComp(CompositorClient):
+            def is_available(self) -> bool:
+                return True
+
+            def get_window_by_id(self, window_id: int) -> dict[str, Any] | None:
+                return {
+                    "id": window_id,
+                    "pid": 900,
+                    "title": "App",
+                    "app_id": "org.gnome.TextEditor",
+                    "owner": "OWNER_AI",
+                    "readable": True,
+                    "paused": False,
+                }
+
+        svc.compositor = _BatchComp()
+        t_batch = svc.chats.create_thread()
+        cancel_ev = threading.Event()
+        with svc.orchestrator._lock:
+            rt_b = svc.orchestrator._get_or_create_rt_locked(t_batch.id)
+            rt_b.state = "running"
+            rt_b.run_control = RunControl(
+                thread_id=t_batch.id, auth_token="tok_batch", cancel_event=cancel_ev
+            )
+
+        batch_out: dict[str, Any] = {}
+        t_start = time.monotonic()
+        th_batch = threading.Thread(
+            target=lambda: batch_out.setdefault(
+                "res",
+                svc._execute_agent_tool(
+                    "desktop_batch_actions",
+                    {"window_id": 10, "actions": [{"type": "sleep_ms", "ms": 4500}]},
+                    thread_id=t_batch.id,
+                ),
+            ),
+            daemon=True,
+        )
+        th_batch.start()
+        time.sleep(0.08)
+        # While batch_actions is sleeping, _seat1_lock MUST be free for parallel threads!
+        acquired = svc._seat1_lock.acquire(blocking=False)
+        assert acquired is True
+        svc._seat1_lock.release()
+
+        # Firing cancel_ev immediately interrupts sleep_ms!
+        cancel_ev.set()
+        th_batch.join(timeout=1.5)
+        elapsed = time.monotonic() - t_start
+        assert elapsed < 1.5
+        assert batch_out["res"]["cancelled"] is True
+    finally:
+        agent_driver.urllib.request.urlopen = orig_urlopen  # type: ignore[assignment]
+        OpenAiCompatApiDriver._max_tool_steps = orig_max_steps  # type: ignore[method-assign]
+        svc.stop()
+
+
+def test_sec23_sec24_func19_svg_hardening_split_pty_portal_fail_close_and_thread_purge(
+    tmp_path: Path,
+) -> None:
+    from muta_daemon.file_chooser_portal import MutaFileChooserPortalService
+    from muta_daemon.overlay import normalize_overlay_items
+    from muta_daemon.thread_orchestrator import thread_console_session_id
+
+    # 1. SEC-23: Layer 3 SVG validator blocks <style> child-tag bypass, <use> cycles, and <use> fanout bombs
+    valid_math_svg = (
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20">'
+        '<defs><path id="glyph1" d="M0 0 L10 10"/></defs>'
+        '<use href="#glyph1" x="2" y="2"/>'
+        "</svg>"
+    )
+    items_ok = normalize_overlay_items([{"type": "image", "x": 0, "y": 0, "svg": valid_math_svg}])
+    assert len(items_ok) == 1
+
+    for bad_svg in (
+        '<svg xmlns="http://www.w3.org/2000/svg"><style>rect{fill:red}<g/>rect{fill:url(https://evil.test/a)}</style></svg>',
+        '<svg xmlns="http://www.w3.org/2000/svg"><defs><g id="a"><use href="#b"/></g><g id="b"><use href="#a"/></g></defs><use href="#a"/></svg>',
+        (
+            '<svg xmlns="http://www.w3.org/2000/svg"><defs>'
+            '<g id="g0"><rect width="2" height="2"/></g>'
+            '<g id="g1"><use href="#g0"/><use href="#g0"/><use href="#g0"/><use href="#g0"/><use href="#g0"/></g>'
+            '<g id="g2"><use href="#g1"/><use href="#g1"/><use href="#g1"/><use href="#g1"/><use href="#g1"/></g>'
+            '<g id="g3"><use href="#g2"/><use href="#g2"/><use href="#g2"/><use href="#g2"/><use href="#g2"/></g>'
+            '</defs><use href="#g3"/></svg>'
+        ),
+    ):
+        with pytest.raises(MutaError) as exc_svg:
+            normalize_overlay_items([{"type": "image", "x": 0, "y": 0, "svg": bad_svg}])
+        assert exc_svg.value.code == ERR_INVALID_ARGUMENT
+
+    # 2. SEC-24: Split PTY ConsoleSendInput line reconstruction blocks forbidden commands before newline reaches shell
+    pol = PolicyEngine(tmp_path / "policy.toml")
+    d = pol.config.to_dict()
+    d["console"]["network"] = "deny"
+    pol.update_from_dict(d)
+    work = tmp_path / "work"
+    work.mkdir()
+    pol.set_allowed_dirs([(str(work), "rw")])
+    audit = AuditLogger(tmp_path / "audit.jsonl")
+
+    cm = ConsoleManager(policy=pol, audit=audit, use_bwrap=False)
+    try:
+        # Split destructive command_rule ("rm -rf " + "/\n")
+        cm.send_input("split_test", "rm -rf ")
+        with pytest.raises(MutaError) as exc_rm:
+            cm.send_input("split_test", "/\n")
+        assert exc_rm.value.code == ERR_PERMISSION_DENIED
+
+        # Split network command under console.network="deny" ("curl " + "https://example.com\n")
+        cm.send_input("split_test", "curl ")
+        with pytest.raises(MutaError) as exc_split:
+            cm.send_input("split_test", "https://example.com\n")
+        assert exc_split.value.code == ERR_PERMISSION_DENIED
+    finally:
+        cm.close_all()
+
+    # 3. SEC-24: Portal bwrap clears host env & fails closed to OWNER_AI when Compositor lookup is unavailable
+    picker_argv = build_restricted_picker_bwrap_argv(
+        pol.config,
+        ["/usr/bin/python3", "-c", "pass"],
+        wayland_display="wayland-0",
+        home_dir=work,
+    )
+    assert "--clearenv" in picker_argv
+    portal = MutaFileChooserPortalService(policy_path=tmp_path / "policy.toml")
+    portal._audit = audit
+    assert portal._resolve_owner("org.mozilla.firefox", "wayland:deadbeef") == "OWNER_AI"
+
+    # 4. FUNC-19: DeleteChatThread purges ThreadOrchestrator runtime AND closes `thread_<tid>` console session
+    svc = MutaDaemonService(
+        policy=pol,
+        audit=audit,
+        chat_store_path=tmp_path / "chats.json",
+        use_bwrap=False,
+        enforce_dbus_caller_auth=False,
+    )
+    try:
+        t_del = svc.chats.create_thread()
+        t_sid = thread_console_session_id(t_del.id)
+        svc.console.exec(t_sid, "echo hello")
+        assert any(s["session_id"] == t_sid for s in svc.console.list_sessions())
+        _ = svc.orchestrator.get_thread_state(t_del.id)
+        with svc.orchestrator._lock:
+            svc.orchestrator._get_or_create_rt_locked(t_del.id)
+            assert t_del.id in svc.orchestrator._runtimes
+
+        svc._dispatch("DeleteChatThread", (t_del.id,), ":1.1")
+        with svc.orchestrator._lock:
+            assert t_del.id not in svc.orchestrator._runtimes
+        assert not any(s["session_id"] == t_sid for s in svc.console.list_sessions())
     finally:
         svc.stop()

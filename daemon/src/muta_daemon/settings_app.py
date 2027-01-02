@@ -318,6 +318,8 @@ class MutaSettingsWindow(Adw.ApplicationWindow):
         try:
             self._suppress_external_until += 1
             self._rpc.update_policy(self._policy)
+            if self._preview_buffer is not None:
+                self._refresh_instructions_preview()
             if toast:
                 self._show_toast(self._t("status.saved"))
             if rebuild:
@@ -936,6 +938,71 @@ class MutaSettingsWindow(Adw.ApplicationWindow):
             )
         )
         page.add(grp_model)
+
+        # Group 5: Autonomous Task Mode, Parallelism & History TTL
+        grp_auto = Adw.PreferencesGroup(title=self._t("plat.group.autonomy"))
+
+        def _set_autonomous_default(val: bool) -> None:
+            self._policy.setdefault("agent", {})["autonomous_default"] = bool(val)
+            self._save_policy()
+
+        grp_auto.add(
+            self._make_switch_row(
+                self._t("plat.autonomous.title"),
+                bool(agent_cfg.get("autonomous_default", False)),
+                _set_autonomous_default,
+                subtitle=self._t("plat.autonomous.sub"),
+            )
+        )
+
+        def _set_max_cycles(val: int) -> None:
+            self._policy.setdefault("agent", {})["autonomous_max_cycles"] = max(0, min(100, int(val)))
+            self._save_policy()
+
+        grp_auto.add(
+            self._make_spin_row(
+                self._t("plat.max_cycles.title"),
+                int(agent_cfg.get("autonomous_max_cycles", 10)),
+                0,
+                100,
+                1,
+                _set_max_cycles,
+                subtitle=self._t("plat.max_cycles.sub"),
+            )
+        )
+
+        def _set_max_parallel(val: int) -> None:
+            self._policy.setdefault("agent", {})["max_parallel_threads"] = max(1, min(10, int(val)))
+            self._save_policy()
+
+        grp_auto.add(
+            self._make_spin_row(
+                self._t("plat.max_parallel.title"),
+                int(agent_cfg.get("max_parallel_threads", 3)),
+                1,
+                10,
+                1,
+                _set_max_parallel,
+                subtitle=self._t("plat.max_parallel.sub"),
+            )
+        )
+
+        def _set_history_ttl(val: int) -> None:
+            self._policy.setdefault("agent", {})["history_ttl_days"] = max(0, min(3650, int(val)))
+            self._save_policy()
+
+        grp_auto.add(
+            self._make_spin_row(
+                self._t("plat.history_ttl.title"),
+                int(agent_cfg.get("history_ttl_days", 30)),
+                0,
+                3650,
+                1,
+                _set_history_ttl,
+                subtitle=self._t("plat.history_ttl.sub"),
+            )
+        )
+        page.add(grp_auto)
         return page
 
     def _apply_connection_test_result(
@@ -1559,6 +1626,14 @@ class MutaSettingsWindow(Adw.ApplicationWindow):
                 str(windows.get("ai_read_scope", "flagged_only")),
                 _set_scope,
                 subtitle=self._t("pol.read_scope.sub"),
+            )
+        )
+        grp_core.add(
+            self._make_switch_row(
+                self._t("pol.overlay_default.title"),
+                bool(windows.get("ai_overlay_default", True)),
+                lambda v: (windows.__setitem__("ai_overlay_default", v), self._save_policy()),
+                subtitle=self._t("pol.overlay_default.sub"),
             )
         )
         page.add(grp_core)

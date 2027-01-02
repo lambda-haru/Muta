@@ -50,12 +50,27 @@ fi
 
 if [[ "$ACTION" == "all" || "$ACTION" == "install" ]]; then
   echo "=== Installing Mutter to $PREFIX ==="
-  meson install -C "$BUILD_DIR"
+  SUDO_CMD=()
+  if [[ ! -d "$PREFIX" ]]; then
+    if [[ "$PREFIX" == /opt/* || "$PREFIX" == /usr/* ]]; then
+      sudo mkdir -p "$PREFIX"
+    else
+      mkdir -p "$PREFIX"
+    fi
+  fi
+  if [[ ! -w "$PREFIX" || "$PREFIX" == /opt/* || "$PREFIX" == /usr/* ]]; then
+    SUDO_CMD=(sudo)
+  fi
+  "${SUDO_CMD[@]}" meson install -C "$BUILD_DIR"
   MUTTER_LIBDIR="$(find "$PREFIX/lib" "$PREFIX/lib64" -maxdepth 2 -type d -name 'mutter-*' 2>/dev/null | head -n1 || true)"
   LIBDIR="${MUTTER_LIBDIR:+$(dirname "$MUTTER_LIBDIR")}"
   LIBDIR="${LIBDIR:-$PREFIX/lib}"
   if [[ -f "$BUILD_DIR/libmuta-gir-redirect.so" ]]; then
-    install -m 755 "$BUILD_DIR/libmuta-gir-redirect.so" "$LIBDIR/libmuta-gir-redirect.so"
+    "${SUDO_CMD[@]}" install -m 755 "$BUILD_DIR/libmuta-gir-redirect.so" "$LIBDIR/libmuta-gir-redirect.so"
+  fi
+  if [[ ${#SUDO_CMD[@]} -gt 0 ]]; then
+    sudo chown -R root:root "$PREFIX"
+    sudo chmod -R go-w "$PREFIX"
   fi
   echo "=== Done ==="
   ls -la "${MUTTER_LIBDIR:-$LIBDIR}" 2>/dev/null || true

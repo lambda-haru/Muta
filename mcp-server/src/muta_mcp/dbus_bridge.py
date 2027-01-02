@@ -40,8 +40,43 @@ def _parse_dbus_error(exc: GLib.Error) -> MutaBridgeError:
 class MutaDBusBridge:
     """Synchronous Gio.DBus client for Daemon and Compositor services."""
 
-    def __init__(self, connection: Gio.DBusConnection | None = None) -> None:
+    def __init__(
+        self,
+        connection: Gio.DBusConnection | None = None,
+        *,
+        thread_token: str | None = None,
+    ) -> None:
         self._conn = connection
+        self._explicit_token = thread_token
+        self._bound_token = ""
+
+    def _effective_thread_token(self) -> str:
+        if self._explicit_token is not None:
+            return self._explicit_token.strip()
+        return os.environ.get("MUTA_THREAD_TOKEN", "").strip()
+
+    def _ensure_token_bound(self) -> str:
+        tok = self._effective_thread_token()
+        if not tok or tok == self._bound_token:
+            return tok
+        try:
+            self._conn_sync().call_sync(
+                DAEMON_BUS,
+                DAEMON_PATH,
+                DAEMON_IFACE,
+                "BindConnectionToken",
+                GLib.Variant("(s)", (tok,)),
+                None,
+                Gio.DBusCallFlags.NONE,
+                3000,
+                None,
+            )
+            self._bound_token = tok
+        except GLib.Error as exc:
+            err = _parse_dbus_error(exc)
+            if "UnknownMethod" not in err.message:
+                raise err from exc
+        return tok
 
     def _conn_sync(self) -> Gio.DBusConnection:
         if self._conn is None:
@@ -75,6 +110,8 @@ class MutaDBusBridge:
         timeout_ms: int = 35000,
     ) -> tuple[Any, ...]:
         try:
+            if bus == DAEMON_BUS and method != "BindConnectionToken":
+                self._ensure_token_bound()
             res = self._conn_sync().call_sync(
                 bus,
                 path,
@@ -101,6 +138,9 @@ class MutaDBusBridge:
 
     def evaluate_permission(self, action: str, context: dict[str, Any]) -> tuple[str, str]:
         vctx = {k: _to_variant(v) for k, v in context.items()}
+        tok = self._effective_thread_token()
+        if tok and "thread_token" not in vctx:
+            vctx["thread_token"] = GLib.Variant("s", tok)
         decision, reason = self._call(
             DAEMON_BUS,
             DAEMON_PATH,
@@ -255,6 +295,58 @@ class MutaDBusBridge:
         )
         return json.loads(raw)
 
+    def set_window_overlay(
+        self,
+        window_id: int,
+        mode: str,
+        items: list[dict[str, Any]],
+        *,
+        ttl_ms: int | None = None,
+    ) -> dict[str, Any]:
+        (raw,) = self._call(
+            DAEMON_BUS,
+            DAEMON_PATH,
+            DAEMON_IFACE,
+            "SetWindowOverlay",
+            GLib.Variant(
+                "(tssi)",
+                (
+                    int(window_id),
+                    str(mode),
+                    json.dumps(items, ensure_ascii=False),
+                    int(ttl_ms) if ttl_ms is not None else 0,
+                ),
+            ),
+            timeout_ms=15000,
+        )
+        return json.loads(raw)
+
+    def clear_window_overlay(
+        self,
+        window_id: int,
+        item_ids: list[str] | None = None,
+    ) -> dict[str, Any]:
+        (raw,) = self._call(
+            DAEMON_BUS,
+            DAEMON_PATH,
+            DAEMON_IFACE,
+            "ClearWindowOverlay",
+            GLib.Variant("(tas)", (int(window_id), [str(x) for x in (item_ids or [])])),
+            timeout_ms=5000,
+        )
+        return json.loads(raw)
+
+    def list_window_overlays(self, window_id: int = 0) -> dict[str, Any]:
+        (raw,) = self._call(
+            DAEMON_BUS,
+            DAEMON_PATH,
+            DAEMON_IFACE,
+            "ListWindowOverlays",
+            GLib.Variant("(t)", (int(window_id),)),
+            timeout_ms=5000,
+        )
+        return json.loads(raw)
+
     def list_sandboxes(self) -> list[dict[str, Any]]:
         try:
             (raw,) = self._call(DAEMON_BUS, DAEMON_PATH, DAEMON_IFACE, "ListSandboxes", timeout_ms=5000)
@@ -277,13 +369,15 @@ class MutaDBusBridge:
             return {"matched": False, "source": "none"}
 
     def console_exec(self, session_id: str, command: str, timeout_ms: int = 30000) -> dict[str, Any]:
+        # Allow headroom for inline 60s path/command/network approval prompts + retry
+        dbus_timeout = min(max(int(timeout_ms) + 70000, 95000), GLib.MAXINT)
         exit_code, stdout, stderr, cwd, timed_out = self._call(
             DAEMON_BUS,
             DAEMON_PATH,
             DAEMON_IFACE,
             "ConsoleExec",
             GLib.Variant("(ssu)", (session_id, command, timeout_ms)),
-            timeout_ms=max(timeout_ms + 5000, 10000),
+            timeout_ms=dbus_timeout,
         )
         return {
             "exit_code": int(exit_code),
@@ -320,15 +414,77 @@ class MutaDBusBridge:
         self, category: str, summary: str, detail: dict[str, Any] | None = None, timeout_ms: int = 60000
     ) -> dict[str, Any]:
         vdetail = {k: _to_variant(v) for k, v in (detail or {}).items()}
+        eff_ms = int(timeout_ms) if int(timeout_ms) > 0 else 60000
+        dbus_timeout = min(eff_ms + 5000, GLib.MAXINT)
         approved, opts_json = self._call(
             DAEMON_BUS,
             DAEMON_PATH,
             DAEMON_IFACE,
             "RequestApproval",
-            GLib.Variant("(ssa{sv}u)", (category, summary, vdetail, timeout_ms)),
-            timeout_ms=timeout_ms + 5000,
+            GLib.Variant("(ssa{sv}u)", (category, summary, vdetail, eff_ms)),
+            timeout_ms=dbus_timeout,
         )
         return {"approved": bool(approved), "options": json.loads(opts_json or "{}")}
+
+    def ask_user(self, thread_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        """Request user clarification or manual action and wait indefinitely over D-Bus."""
+        tid = (thread_id or os.environ.get("MUTA_THREAD_ID") or "").strip()
+        body = dict(payload)
+        tok = self._effective_thread_token()
+        if tok:
+            body["_thread_token"] = tok
+        (raw,) = self._call(
+            DAEMON_BUS,
+            DAEMON_PATH,
+            DAEMON_IFACE,
+            "AskUser",
+            GLib.Variant("(ss)", (tid, json.dumps(body, ensure_ascii=False))),
+            timeout_ms=GLib.MAXINT,
+        )
+        return json.loads(raw or "{}")
+
+    def access_user_clipboard(self, action: str, text: str = "") -> dict[str, Any]:
+        tok = self._effective_thread_token()
+        (raw,) = self._call(
+            DAEMON_BUS,
+            DAEMON_PATH,
+            DAEMON_IFACE,
+            "AccessUserClipboard",
+            GLib.Variant("(sss)", (str(action), str(text), tok)),
+            timeout_ms=65000,
+        )
+        return json.loads(raw or "{}")
+
+    def window_host_clipboard_action(
+        self,
+        window_id: int,
+        action: str,
+        *,
+        text: str = "",
+        select_all: bool = False,
+    ) -> dict[str, Any]:
+        tok = self._effective_thread_token()
+        (raw,) = self._call(
+            DAEMON_BUS,
+            DAEMON_PATH,
+            DAEMON_IFACE,
+            "WindowHostClipboardAction",
+            GLib.Variant("(tssbs)", (int(window_id), str(action), str(text), bool(select_all), tok)),
+            timeout_ms=65000,
+        )
+        return json.loads(raw or "{}")
+
+    def report_progress(self, thread_id: str, message: str, kind: str = "note") -> bool:
+        tid = (thread_id or os.environ.get("MUTA_THREAD_ID") or "").strip()
+        (ok,) = self._call(
+            DAEMON_BUS,
+            DAEMON_PATH,
+            DAEMON_IFACE,
+            "ReportAgentProgress",
+            GLib.Variant("(sss)", (tid, str(message or ""), str(kind or "note"))),
+            timeout_ms=1500,
+        )
+        return bool(ok)
 
     def get_boost_state(self) -> dict[str, Any]:
         active, paused, sandbox_mode = self._call(
@@ -343,6 +499,38 @@ class MutaDBusBridge:
             "paused": bool(paused),
             "sandbox_mode": str(sandbox_mode),
         }
+
+    def get_session_state(self) -> tuple[bool, bool]:
+        try:
+            locked, headless_ok = self._call(
+                DAEMON_BUS,
+                DAEMON_PATH,
+                DAEMON_IFACE,
+                "GetSessionState",
+                timeout_ms=2000,
+            )
+            return bool(locked), bool(headless_ok)
+        except MutaBridgeError as exc:
+            if "UnknownMethod" in str(exc):
+                return False, False
+            raise
+
+    def require_compositor_or_headless(self) -> bool:
+        """Return True when live Compositor is ready, False in explicit headless test mode, else fail-close (SEC-14)."""
+        locked, headless_ok = self.get_session_state()
+        if locked:
+            raise MutaBridgeError(
+                "ERR_PAUSED_BY_USER",
+                "ERR_PAUSED_BY_USER: Desktop session is locked",
+            )
+        if self.compositor_available():
+            return True
+        if headless_ok:
+            return False
+        raise MutaBridgeError(
+            "ERR_BACKEND_UNAVAILABLE",
+            "ERR_BACKEND_UNAVAILABLE: Desktop session is locked or compositor is unavailable",
+        )
 
     def launch_app(
         self,
@@ -484,11 +672,12 @@ class MutaDBusBridge:
         return self._has_owner(COMPOSITOR_BUS)
 
     def list_windows(self) -> list[dict[str, Any]]:
-        if self.compositor_available():
+        comp_avail = self.require_compositor_or_headless()
+        if comp_avail:
             (wins,) = self._call(COMPOSITOR_BUS, COMPOSITOR_PATH, COMPOSITOR_IFACE, "ListWindows")
             result = [dict(w) for w in wins]
         else:
-            # Fallback to AT-SPI2 enumeration when Layer 2 shell extension is not yet active
+            # Explicit headless test fallback only (never active during screen lock or production)
             result = list(self.list_a11y_windows())
 
         sandboxes = self.list_sandboxes()
@@ -629,24 +818,37 @@ class MutaDBusBridge:
         )
 
     def commit_text(self, window_id: int, text: str) -> None:
-        self._call(
-            COMPOSITOR_BUS,
-            COMPOSITOR_PATH,
-            COMPOSITOR_IFACE,
-            "CommitText",
-            GLib.Variant("(ts)", (window_id, text)),
-        )
+        try:
+            self._call(
+                COMPOSITOR_BUS,
+                COMPOSITOR_PATH,
+                COMPOSITOR_IFACE,
+                "CommitText",
+                GLib.Variant("(ts)", (window_id, text)),
+            )
+        except MutaBridgeError as exc:
+            if exc.code != "ERR_APPROVAL_REQUIRED":
+                raise
+            self.window_host_clipboard_action(window_id, "paste", text=text)
 
     def copy_text_from_window(self, window_id: int, select_all: bool = False) -> str:
-        (text,) = self._call(
-            COMPOSITOR_BUS,
-            COMPOSITOR_PATH,
-            COMPOSITOR_IFACE,
-            "CopyTextFromWindow",
-            GLib.Variant("(tb)", (int(window_id), bool(select_all))),
-            timeout_ms=5000,
-        )
-        return str(text)
+        try:
+            (text,) = self._call(
+                COMPOSITOR_BUS,
+                COMPOSITOR_PATH,
+                COMPOSITOR_IFACE,
+                "CopyTextFromWindow",
+                GLib.Variant("(tb)", (int(window_id), bool(select_all))),
+                timeout_ms=5000,
+            )
+            return str(text)
+        except MutaBridgeError as exc:
+            if exc.code != "ERR_APPROVAL_REQUIRED":
+                raise
+            res = self.window_host_clipboard_action(
+                window_id, "copy", select_all=bool(select_all)
+            )
+            return str(res.get("text") or "")
 
     def get_clipboard(self, mime: str = "text/plain;charset=utf-8") -> bytes:
         (data,) = self._call(

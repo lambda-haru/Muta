@@ -925,10 +925,6 @@ meta_ai_wayland_seat_sync_clipboard_offer (MetaAiWaylandSeat  *ai_seat,
   if (!client)
     return FALSE;
 
-  /* Deliver clipboard offer to seat1 data_device if client bound it,
-   * and also to seat0 data_device for single-seat Wayland clients without
-   * altering seat0's focus_client.
-   */
   meta_wayland_data_device_ai_send_selection (&ai_seat->base.data_device, client);
   if (ai_seat->compositor->seat)
     meta_wayland_data_device_ai_send_selection (&ai_seat->compositor->seat->data_device, client);
@@ -937,6 +933,61 @@ meta_ai_wayland_seat_sync_clipboard_offer (MetaAiWaylandSeat  *ai_seat,
     wl_display_flush_clients (ai_seat->compositor->wayland_display);
 
   return TRUE;
+}
+
+gboolean
+meta_ai_wayland_seat_send_clipboard_bytes (MetaAiWaylandSeat  *ai_seat,
+                                           MetaWaylandSurface *surface,
+                                           GBytes             *utf8_bytes)
+{
+  struct wl_client *client;
+
+  if (!ai_seat || !surface || !surface->resource || !ai_seat->compositor)
+    return FALSE;
+
+  client = wl_resource_get_client (surface->resource);
+  if (!client)
+    return FALSE;
+
+  /* Deliver seat1-isolated bytes offer exclusively to this target client without
+   * altering seat0's MetaSelection / St.Clipboard or focus_client (SEC-19).
+   */
+  meta_wayland_data_device_ai_send_bytes_offer (&ai_seat->base.data_device,
+                                                client, utf8_bytes);
+  if (ai_seat->compositor->seat)
+    meta_wayland_data_device_ai_send_bytes_offer (&ai_seat->compositor->seat->data_device,
+                                                  client, utf8_bytes);
+
+  if (ai_seat->compositor->wayland_display)
+    wl_display_flush_clients (ai_seat->compositor->wayland_display);
+
+  return TRUE;
+}
+
+void
+meta_ai_wayland_seat_restore_seat0_clipboard_offer (MetaAiWaylandSeat  *ai_seat,
+                                                    MetaWaylandSurface *surface)
+{
+  struct wl_client *client;
+
+  if (!ai_seat || !surface || !surface->resource || !ai_seat->compositor)
+    return;
+
+  client = wl_resource_get_client (surface->resource);
+  if (!client)
+    return;
+
+  meta_wayland_data_device_ai_send_bytes_offer (&ai_seat->base.data_device,
+                                                client, NULL);
+  if (ai_seat->compositor->seat &&
+      ai_seat->compositor->seat->data_device.focus_client == client)
+    {
+      meta_wayland_data_device_ai_send_selection (
+        &ai_seat->compositor->seat->data_device, client);
+    }
+
+  if (ai_seat->compositor->wayland_display)
+    wl_display_flush_clients (ai_seat->compositor->wayland_display);
 }
 
 void

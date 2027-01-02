@@ -1,13 +1,15 @@
 """Persistent chat thread history store (`~/.local/state/muta/chats.json`).
 
-Stores multiple named conversations with full message history and per-thread
-backend session IDs (e.g. `agy --conversation <id>`) so users can switch back
-to any previous chat and seamlessly continue the exact conversation context.
+Stores full conversation histories without per-thread message caps, per-thread
+backend session IDs (e.g. `agy --conversation <id>`, `claude --resume`,
+`codex exec resume`), LLM compaction summaries, pin protection, and inactivity
+TTL pruning (`last_used_at`).
 """
 
 from __future__ import annotations
 
 import json
+import math
 import os
 import threading
 import time
@@ -76,15 +78,41 @@ def _normalize_window_contexts(items: Any) -> list[dict[str, Any]]:
     return [by_id[wid] for wid in order]
 
 
+def _normalize_activity_log(items: Any) -> list[dict[str, Any]]:
+    if not isinstance(items, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for raw in items:
+        if not isinstance(raw, dict):
+            continue
+        entry: dict[str, Any] = {
+            "kind": str(raw.get("kind") or "note")[:40],
+            "text": str(raw.get("text") or "")[:2000],
+            "timestamp": str(raw.get("timestamp") or _format_hhmm())[:16],
+        }
+        if raw.get("tool"):
+            entry["tool"] = str(raw["tool"])[:80]
+        if raw.get("detail"):
+            entry["detail"] = str(raw["detail"])[:1000]
+        if raw.get("status"):
+            entry["status"] = str(raw["status"])[:32]
+        out.append(entry)
+    return out
+
+
 @dataclass
 class ChatThread:
     id: str
     title: str = "新しいチャット"
     created_at: float = field(default_factory=time.time)
     updated_at: float = field(default_factory=time.time)
+    last_used_at: float = field(default_factory=time.time)
+    pinned: bool = False
     driver: str = "agy"
     model: str = ""
     backend_session_id: str = ""
+    compacted_summary: str = ""
+    compacted_up_to: int = 0
     messages: list[dict[str, Any]] = field(default_factory=list)
     window_contexts: list[dict[str, Any]] = field(default_factory=list)
     instructions: ChatThreadInstructions = field(default_factory=ChatThreadInstructions)
@@ -95,15 +123,25 @@ class ChatThread:
             "title": self.title,
             "created_at": self.created_at,
             "updated_at": self.updated_at,
+            "last_used_at": self.last_used_at,
+            "pinned": bool(self.pinned),
             "driver": self.driver,
             "model": self.model,
             "backend_session_id": self.backend_session_id,
+            "compacted_summary": self.compacted_summary,
+            "compacted_up_to": int(self.compacted_up_to),
             "messages": list(self.messages),
             "window_contexts": list(self.window_contexts),
             "instructions": self.instructions.to_dict(),
         }
 
-    def to_summary(self) -> dict[str, Any]:
+    def to_summary(
+        self,
+        *,
+        ttl_days: int = 30,
+        now: float | None = None,
+        is_protected: bool = False,
+    ) -> dict[str, Any]:
         last_preview = ""
         for m in reversed(self.messages):
             if m.get("role") in ("assistant", "user") and m.get("text"):
@@ -111,12 +149,20 @@ class ChatThread:
                 last_preview = single if len(single) <= 56 else f"{single[:55]}…"
                 break
         dt = datetime.fromtimestamp(self.updated_at)
+        ref_now = now if now is not None else time.time()
+        expires_in_days: int | None = None
+        if ttl_days > 0 and not self.pinned and not is_protected:
+            remaining_sec = (self.last_used_at + ttl_days * 86400.0) - ref_now
+            expires_in_days = max(0, int(math.ceil(remaining_sec / 86400.0)))
         return {
             "id": self.id,
             "title": self.title,
             "created_at": self.created_at,
             "updated_at": self.updated_at,
+            "last_used_at": self.last_used_at,
             "updated_label": dt.strftime("%m/%d %H:%M"),
+            "pinned": bool(self.pinned),
+            "expires_in_days": expires_in_days,
             "driver": self.driver,
             "model": self.model,
             "has_backend_session": bool(self.backend_session_id),
@@ -130,14 +176,21 @@ class ChatThread:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> ChatThread:
+        created = float(data.get("created_at") or time.time())
+        updated = float(data.get("updated_at") or created)
+        last_used = float(data.get("last_used_at") or updated)
         return cls(
             id=str(data.get("id") or f"chat_{uuid.uuid4().hex[:10]}"),
             title=str(data.get("title") or "新しいチャット"),
-            created_at=float(data.get("created_at") or time.time()),
-            updated_at=float(data.get("updated_at") or time.time()),
+            created_at=created,
+            updated_at=updated,
+            last_used_at=last_used,
+            pinned=bool(data.get("pinned", False)),
             driver=str(data.get("driver") or "agy"),
             model=str(data.get("model") or ""),
             backend_session_id=str(data.get("backend_session_id") or ""),
+            compacted_summary=str(data.get("compacted_summary") or ""),
+            compacted_up_to=max(0, int(data.get("compacted_up_to") or 0)),
             messages=list(data.get("messages") or []),
             window_contexts=_normalize_window_contexts(data.get("window_contexts")),
             instructions=ChatThreadInstructions.from_dict(data.get("instructions"), strict=False),
@@ -145,10 +198,11 @@ class ChatThread:
 
 
 class ChatStore:
-    """Thread-safe JSON-backed chat history manager."""
+    """Thread-safe JSON-backed full chat history manager with inactivity TTL pruning."""
 
-    def __init__(self, path: Path | None = None, max_threads: int = 80) -> None:
+    def __init__(self, path: Path | None = None, max_threads: int | None = None) -> None:
         self.path = path or default_chat_store_path()
+        # Optional legacy count cap; None (default) relies on inactivity TTL pruning.
         self.max_threads = max_threads
         self._lock = threading.RLock()
         self._threads: dict[str, ChatThread] = {}
@@ -178,10 +232,13 @@ class ChatStore:
 
     def _save_locked(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        # Prune oldest non-active threads if over limit
-        if len(self._threads) > self.max_threads:
+        # Optional explicit max_threads limit (only applied when caller configured one)
+        if self.max_threads is not None and len(self._threads) > self.max_threads:
             ordered = sorted(self._threads.values(), key=lambda t: t.updated_at, reverse=True)
             keep_ids = {t.id for t in ordered[: self.max_threads]}
+            for t in self._threads.values():
+                if t.pinned:
+                    keep_ids.add(t.id)
             if self._active_id:
                 keep_ids.add(self._active_id)
             self._threads = {k: v for k, v in self._threads.items() if k in keep_ids}
@@ -214,7 +271,7 @@ class ChatStore:
 
     def create_thread(self, driver: str = "agy", model: str = "") -> ChatThread:
         with self._lock:
-            # If the current active thread is already completely empty (no messages, session, windows, or custom instructions), reuse it
+            # Reuse completely empty unpinned active thread to avoid spamming blank rows
             if self._active_id and self._active_id in self._threads:
                 cur = self._threads[self._active_id]
                 if (
@@ -222,10 +279,13 @@ class ChatStore:
                     and not cur.backend_session_id
                     and not cur.window_contexts
                     and not cur.instructions.has_customizations()
+                    and not cur.pinned
                 ):
+                    now = time.time()
                     cur.driver = driver
                     cur.model = model
-                    cur.updated_at = time.time()
+                    cur.updated_at = now
+                    cur.last_used_at = now
                     self._save_locked()
                     return cur
             now = time.time()
@@ -235,6 +295,7 @@ class ChatStore:
                 title="新しいチャット",
                 created_at=now,
                 updated_at=now,
+                last_used_at=now,
                 driver=driver,
                 model=model,
             )
@@ -243,28 +304,90 @@ class ChatStore:
             self._save_locked()
             return thread
 
-    def list_threads(self) -> dict[str, Any]:
+    def list_threads(
+        self,
+        *,
+        ttl_days: int = 30,
+        protected_ids: set[str] | None = None,
+        now: float | None = None,
+    ) -> dict[str, Any]:
         with self._lock:
-            ordered = sorted(self._threads.values(), key=lambda t: t.updated_at, reverse=True)
+            prot = protected_ids or set()
+            ref_now = now if now is not None else time.time()
+            ordered = sorted(
+                self._threads.values(),
+                key=lambda t: (1 if t.pinned else 0, t.updated_at),
+                reverse=True,
+            )
             return {
                 "active_id": self._active_id or "",
-                "threads": [t.to_summary() for t in ordered],
+                "threads": [
+                    t.to_summary(ttl_days=ttl_days, now=ref_now, is_protected=(t.id in prot))
+                    for t in ordered
+                ],
             }
 
-    def get_thread(self, thread_id: str | None = None) -> dict[str, Any] | None:
+    def get_thread(self, thread_id: str | None = None, *, touch: bool = False) -> dict[str, Any] | None:
         with self._lock:
             tid = thread_id or self._active_id
             if not tid or tid not in self._threads:
                 return None
-            return self._threads[tid].to_dict()
+            t = self._threads[tid]
+            if touch:
+                t.last_used_at = time.time()
+                self._save_locked()
+            return t.to_dict()
+
+    def get_thread_obj(self, thread_id: str | None = None) -> ChatThread | None:
+        with self._lock:
+            tid = thread_id or self._active_id
+            if not tid:
+                return None
+            return self._threads.get(tid)
+
+    def get_thread_messages_page(
+        self,
+        thread_id: str | None = None,
+        *,
+        before_index: int | None = None,
+        limit: int = 50,
+    ) -> dict[str, Any] | None:
+        """Return a paginated slice of messages ending at `before_index` (or end of thread)."""
+        with self._lock:
+            tid = thread_id or self._active_id
+            if not tid or tid not in self._threads:
+                return None
+            t = self._threads[tid]
+            total = len(t.messages)
+            eff_limit = max(1, min(int(limit or 50), 500))
+            end = total if before_index is None or before_index < 0 else min(int(before_index), total)
+            start = max(0, end - eff_limit)
+            return {
+                "thread_id": tid,
+                "messages": list(t.messages[start:end]),
+                "start_index": start,
+                "end_index": end,
+                "total_count": total,
+                "has_more": start > 0,
+            }
 
     def select_thread(self, thread_id: str) -> dict[str, Any]:
         with self._lock:
             if thread_id not in self._threads:
                 raise KeyError(f"Chat thread not found: {thread_id}")
             self._active_id = thread_id
+            self._threads[thread_id].last_used_at = time.time()
             self._save_locked()
             return self._threads[thread_id].to_dict()
+
+    def touch_thread(self, thread_id: str) -> bool:
+        with self._lock:
+            t = self._threads.get(thread_id)
+            if t is None:
+                return False
+            t.last_used_at = time.time()
+            self._save_locked()
+            return True
 
     def delete_thread(self, thread_id: str) -> bool:
         with self._lock:
@@ -275,6 +398,53 @@ class ChatStore:
                 self._active_id = self._newest_thread_id_locked()
             self._save_locked()
             return True
+
+    def set_thread_pinned(self, thread_id: str, pinned: bool) -> bool:
+        with self._lock:
+            tid = thread_id or self._active_id
+            if not tid or tid not in self._threads:
+                return False
+            t = self._threads[tid]
+            t.pinned = bool(pinned)
+            t.last_used_at = time.time()
+            self._save_locked()
+            return True
+
+    def set_thread_compaction(self, thread_id: str, summary: str, up_to: int) -> bool:
+        with self._lock:
+            t = self._threads.get(thread_id)
+            if t is None:
+                return False
+            t.compacted_summary = str(summary or "")
+            t.compacted_up_to = max(0, min(int(up_to), len(t.messages)))
+            self._save_locked()
+            return True
+
+    def prune_expired_threads(
+        self,
+        ttl_days: int,
+        *,
+        protected_ids: set[str] | None = None,
+        now: float | None = None,
+    ) -> list[str]:
+        """Delete unpinned, unprotected threads idle longer than `ttl_days` days."""
+        if ttl_days <= 0:
+            return []
+        cutoff = (now if now is not None else time.time()) - (float(ttl_days) * 86400.0)
+        prot = protected_ids or set()
+        deleted: list[str] = []
+        with self._lock:
+            for tid, t in list(self._threads.items()):
+                if t.pinned or tid in prot:
+                    continue
+                if t.last_used_at <= cutoff:
+                    del self._threads[tid]
+                    deleted.append(tid)
+            if deleted:
+                if self._active_id and self._active_id not in self._threads:
+                    self._active_id = self._newest_thread_id_locked()
+                self._save_locked()
+        return deleted
 
     def set_thread_windows(self, thread_id: str, windows: list[dict[str, Any]]) -> bool:
         with self._lock:
@@ -302,6 +472,7 @@ class ChatStore:
             )
             t = self._threads[tid]
             t.instructions = parsed
+            t.last_used_at = time.time()
             self._save_locked()
             return t.instructions.to_dict()
 
@@ -324,21 +495,36 @@ class ChatStore:
         *,
         driver: str | None = None,
         model: str | None = None,
+        activity_log: list[dict[str, Any]] | None = None,
+        question_card: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         with self._lock:
             t = self._threads.get(thread_id)
             if t is None:
                 t = self.create_thread(driver=driver or "agy", model=model or "")
             now = time.time()
-            msg = {
+            clean_meta: dict[str, str] = {}
+            for k, v in (meta or {}).items():
+                if k in ("activity_log", "question_card"):
+                    continue
+                clean_meta[str(k)] = str(v)
+            msg: dict[str, Any] = {
+                "id": f"msg_{uuid.uuid4().hex[:10]}",
                 "role": role,
                 "text": text,
                 "timestamp": _format_hhmm(now),
-                "meta": {k: str(v) for k, v in (meta or {}).items()},
+                "meta": clean_meta,
             }
+            norm_log = _normalize_activity_log(
+                activity_log if activity_log is not None else (meta or {}).get("activity_log")
+            )
+            if norm_log:
+                msg["activity_log"] = norm_log
+            qcard = question_card if question_card is not None else (meta or {}).get("question_card")
+            if isinstance(qcard, dict) and qcard:
+                msg["question_card"] = dict(qcard)
+
             t.messages.append(msg)
-            if len(t.messages) > 200:
-                t.messages = t.messages[-200:]
             if role == "user" and (t.title == "新しいチャット" or not t.title):
                 t.title = _derive_title(text)
             if driver:
@@ -346,6 +532,7 @@ class ChatStore:
             if model is not None:
                 t.model = model
             t.updated_at = now
+            t.last_used_at = now
             self._save_locked()
             return msg
 

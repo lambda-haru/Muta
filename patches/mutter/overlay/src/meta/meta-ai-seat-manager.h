@@ -100,6 +100,10 @@ void meta_ai_seat_manager_set_boost_active (MetaAiSeatManager *manager,
                                             gboolean           active);
 
 META_EXPORT
+void meta_ai_seat_manager_set_denied_app_patterns (MetaAiSeatManager  *manager,
+                                                   const char * const *patterns);
+
+META_EXPORT
 gboolean meta_ai_seat_manager_inject_pointer_move (MetaAiSeatManager  *manager,
                                                    uint64_t            window_id,
                                                    double              rel_x,
@@ -163,6 +167,20 @@ GBytes * meta_ai_seat_manager_get_clipboard (MetaAiSeatManager *manager,
 META_EXPORT
 gboolean meta_ai_seat_manager_sync_clipboard_to_window (MetaAiSeatManager *manager,
                                                         uint64_t           window_id);
+
+META_EXPORT
+uint64_t meta_ai_seat_manager_get_clipboard_serial (MetaAiSeatManager *manager);
+
+META_EXPORT
+gboolean meta_ai_seat_manager_begin_clipboard_capture (MetaAiSeatManager *manager,
+                                                       uint64_t           window_id);
+
+META_EXPORT
+void meta_ai_seat_manager_end_clipboard_capture (MetaAiSeatManager *manager);
+
+META_EXPORT
+void meta_ai_seat_manager_restore_client_clipboard (MetaAiSeatManager *manager,
+                                                    uint64_t           window_id);
 
 META_EXPORT
 int meta_ai_seat_manager_capture_window_memfd (MetaAiSeatManager  *manager,

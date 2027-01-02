@@ -47,10 +47,14 @@ else
   echo "Notice: apt-get not found. Please install Mutter 50 build dependencies, bubblewrap, Node.js/npm, Python 3.11+, PyGObject (GTK4, libadwaita, AT-SPI2), and meson/ninja via your distro package manager (see README.md)."
 fi
 
-echo "[3/5] Preparing $PREFIX (temporarily owned by $USER for rootless dev meson install)..."
-echo "      Note: Running 'sudo ./scripts/install-session.sh --system' hardens $PREFIX back to root:root."
-sudo mkdir -p "$PREFIX"
-sudo chown -R "$USER:$USER" "$PREFIX"
+echo "[3/5] Preparing $PREFIX (root:root hardened system prefix; SEC-12/SEC-25)..."
+if [[ "$PREFIX" == /opt/* || "$PREFIX" == /usr/* ]]; then
+  sudo mkdir -p "$PREFIX"
+  sudo chown -R root:root "$PREFIX"
+  sudo chmod -R go-w "$PREFIX"
+else
+  mkdir -p "$PREFIX"
+fi
 
 echo "[4/5] Ensuring uv is installed..."
 if ! command -v uv >/dev/null 2>&1; then

@@ -65,6 +65,13 @@ MetaWaylandTextInput * meta_ai_wayland_seat_get_text_input (MetaAiWaylandSeat *a
 gboolean meta_ai_wayland_seat_sync_clipboard_offer (MetaAiWaylandSeat  *ai_seat,
                                                     MetaWaylandSurface *surface);
 
+gboolean meta_ai_wayland_seat_send_clipboard_bytes (MetaAiWaylandSeat  *ai_seat,
+                                                    MetaWaylandSurface *surface,
+                                                    GBytes             *utf8_bytes);
+
+void meta_ai_wayland_seat_restore_seat0_clipboard_offer (MetaAiWaylandSeat  *ai_seat,
+                                                         MetaWaylandSurface *surface);
+
 void meta_ai_wayland_seat_unfocus_surface (MetaAiWaylandSeat  *ai_seat,
                                            MetaWaylandSurface *surface);
 

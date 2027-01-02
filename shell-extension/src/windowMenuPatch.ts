@@ -31,8 +31,8 @@ export class WindowMenuPatch {
       const winId = typeof window?.get_id === 'function' ? Number(window.get_id()) : 0;
       const info = patcher._compositor.getManagedWindows().find((w) => w.id === winId);
 
-      // Protected apps (e.g. Muta Settings) get the untouched standard menu with no Muta items
-      if (!info || patcher._compositor.isProtectedApp(info.appId)) {
+      // Protected or policy-denied apps (e.g. Muta Settings, password managers) get the untouched standard menu
+      if (!info || patcher._compositor.isBoostExcludedApp(info.appId)) {
         orig.call(this, window);
         return;
       }
@@ -124,6 +124,13 @@ export class WindowMenuPatch {
       });
       menu.addAction(t('wmenu.switch_ai'), () => {
         this._sidebar.requestWindowOwnerChange(info, 'OWNER_AI');
+      });
+    }
+
+    if (this._compositor.hasWindowOverlay(info.id)) {
+      menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+      menu.addAction(t('wmenu.clear_overlay'), () => {
+        this._compositor.clearWindowOverlayLocal(info.id);
       });
     }
 

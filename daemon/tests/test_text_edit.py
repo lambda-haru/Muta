@@ -104,7 +104,7 @@ def test_direct_api_desktop_edit_window_text_and_gui_first_prompts(tmp_path: Pat
     engine = PolicyEngine(tmp_path / "policy.toml")
     engine.set_profile("autonomous")
     audit = AuditLogger(tmp_path / "audit.jsonl")
-    daemon = MutaDaemonService(policy=engine, audit=audit)
+    daemon = MutaDaemonService(policy=engine, audit=audit, allow_headless_fallback=True)
     daemon.compositor.is_available = lambda: False  # type: ignore[method-assign]
 
     # Simulated editor buffer

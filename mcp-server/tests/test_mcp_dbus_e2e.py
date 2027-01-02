@@ -31,6 +31,7 @@ def test_mcp_to_daemon_over_real_dbus(tmp_path: Path) -> None:
         chat_store_path=tmp_path / "chats.json",
         use_bwrap=False,
         enforce_dbus_caller_auth=False,
+        allow_headless_fallback=True,
     )
     daemon.start()
 
@@ -185,6 +186,76 @@ def test_mcp_to_daemon_over_real_dbus(tmp_path: Path) -> None:
             mcp_server.desktop_click_ref(999, sid, "e2", action="view.current-directory-xdg-terminal")
         )
         assert named_res["method"] == "atspi_action_failed"
+
+        # 8b. Transparent window overlay tool over real Session D-Bus (set/add/list/remove/clear + chat toggle)
+        assert "SetWindowOverlay" in AGENT_DBUS_PROXY_DAEMON_METHODS
+        assert "ClearWindowOverlay" in AGENT_DBUS_PROXY_DAEMON_METHODS
+        assert "ListWindowOverlays" in AGENT_DBUS_PROXY_DAEMON_METHODS
+
+        ov_set = json.loads(
+            mcp_server.desktop_window_overlay(
+                window_id=999,
+                action="set",
+                items=[
+                    {"id": "note1", "type": "text", "x": 20, "y": 24, "text": "ここを確認してください"},
+                    {"id": "box1", "type": "rect", "x": 10, "y": 80, "width": 160, "height": 44, "label": "対象"},
+                    {"id": "arr1", "type": "arrow", "x1": 20, "y1": 50, "x2": 90, "y2": 80},
+                    {
+                        "id": "svg1",
+                        "type": "image",
+                        "x": 200,
+                        "y": 20,
+                        "svg": '<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><circle cx="32" cy="32" r="28" fill="#2ec27e"/></svg>',
+                    },
+                ],
+                ttl_ms=30000,
+            )
+        )
+        assert ov_set["ok"] is True
+        assert ov_set["item_count"] == 4
+
+        ov_add = json.loads(
+            mcp_server.desktop_window_overlay(
+                window_id=999,
+                action="add",
+                items=[
+                    {"id": "note1", "type": "text", "x": 20, "y": 24, "text": "更新済み注釈"},
+                    {"id": "circ1", "type": "circle", "cx": 120, "cy": 180, "radius": 24},
+                ],
+            )
+        )
+        assert ov_add["ok"] is True
+        assert ov_add["item_count"] == 5
+
+        ov_list = json.loads(mcp_server.desktop_window_overlay(window_id=999, action="list"))
+        assert ov_list["item_count"] == 5
+        assert ov_list["overlay_allowed"] is True
+
+        ov_rm = json.loads(
+            mcp_server.desktop_window_overlay(window_id=999, action="remove", item_ids=["circ1", "arr1"])
+        )
+        assert ov_rm["ok"] is True
+        assert ov_rm["remaining_count"] == 3
+
+        # Per-chat Custom Instructions toggle OFF blocks new draws via MCP D-Bus
+        active_t = daemon.chats.ensure_active()
+        daemon.chats.set_thread_instructions(active_t.id, {"allow_overlay": False})
+        ov_denied = json.loads(
+            mcp_server.desktop_window_overlay(
+                window_id=999,
+                action="set",
+                items=[{"type": "text", "x": 0, "y": 0, "text": "Should be denied"}],
+            )
+        )
+        assert ov_denied["error_code"] == "ERR_PERMISSION_DENIED"
+        status_off = json.loads(mcp_server.desktop_get_status())
+        assert status_off["policy"]["window_overlay_allowed"] is False
+
+        # Clear still succeeds and re-enabling chat toggle restores draw permission
+        ov_clear = json.loads(mcp_server.desktop_window_overlay(window_id=999, action="clear"))
+        assert ov_clear["ok"] is True
+        assert ov_clear["remaining_count"] == 0
+        daemon.chats.set_thread_instructions(active_t.id, {"allow_overlay": None})
 
         # 9. Agent driver & model listing/selection over D-Bus
         from muta_daemon.agent_driver import AgyCliDriver
@@ -569,6 +640,7 @@ def test_dbus_caller_auth_blocks_untrusted_management_and_mcp_enforces_gui_polic
         chat_store_path=tmp_path / "chats.json",
         use_bwrap=False,
         enforce_dbus_caller_auth=True,
+        allow_headless_fallback=True,
     )
     daemon.start()
 

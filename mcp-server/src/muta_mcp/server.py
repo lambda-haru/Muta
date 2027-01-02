@@ -6,6 +6,7 @@ import asyncio
 import base64
 import io
 import json
+import os
 import sys
 import threading
 import time
@@ -140,7 +141,13 @@ mcp = MCPServer(
         "bulk file sorting/renaming/moving when a sandboxed Nautilus/Terminal window reports `sandbox_dir` with `console_mounted: true`. "
         "Only if a task genuinely cannot be completed via the shared GUI and requires direct file access, referencing an unmounted "
         "directory under `$HOME` (always quote paths with spaces) or a network command (when `console.network='ask'`) triggers user approval. "
-        "5. When Boost mode is enabled by the user (check `desktop_get_status` or `desktop://boost`), full-desktop tools "
+        "5. WINDOW OVERLAYS: When window overlays are enabled (check `desktop_get_status` or `desktop_window_overlay(window_id=0, action='list')`), "
+        "use `desktop_window_overlay` to draw transparent click-through text callouts, images (PNG/JPEG/WebP or inline SVG), "
+        "highlight boxes (`rect`), circles, arrows, or lines directly onto readable/AI/Shared windows to visually guide or communicate with the user. "
+        "6. USER COORDINATION & PROGRESS: Use `desktop_ask_user` whenever you need clarification, a choice, or a manual user action "
+        "(such as login, 2FA, CAPTCHA, or manual UI selection) and continue cleanly using their response. Use `chat_report_progress` "
+        "during multi-step tasks to narrate concise progress updates in the user's language. "
+        "7. When Boost mode is enabled by the user (check `desktop_get_status` or `desktop://boost`), full-desktop tools "
         "`desktop_launch_app`, `desktop_capture_screen`, `desktop_window_manage`, and `desktop_global_shortcut` become available. "
         "All window coordinates are window-relative with (0, 0) at the target window's top-left corner."
     ),
@@ -179,6 +186,18 @@ def _ok(data: Any) -> str:
 
 def _err(exc: MutaBridgeError) -> str:
     return json.dumps({"error_code": exc.code, "message": exc.message}, ensure_ascii=False)
+
+
+def _report_mcp_tool(summary: str) -> None:
+    """Best-effort live progress telemetry to muta-daemon so the chat activity log shows concrete MCP actions."""
+    text = str(summary or "").strip()
+    if not text:
+        return
+    try:
+        tid = (os.environ.get("MUTA_THREAD_ID") or "").strip()
+        _bridge.report_progress(tid, text, "tool")
+    except Exception:
+        pass
 
 
 _MODIFIER_CANON: dict[str, str] = {
@@ -222,24 +241,33 @@ def _format_shortcut_keys(keys: list[int | str]) -> str:
     return "+".join(rest)
 
 
-def _enforce_window_read(window_id: int, *, action_label: str, app_id: str | None = None) -> None:
-    """Evaluate `window.read` policy before window observation tools (SEC-02)."""
-    win_meta = _bridge.get_window_by_id(window_id)
-    eff_app = app_id if app_id is not None else (str(win_meta.get("app_id") or "") if win_meta else "")
-    eff_owner = str(win_meta.get("owner") or "OWNER_AI") if win_meta else "OWNER_AI"
-    eff_readable = bool(win_meta.get("readable", True)) if win_meta else True
-    if _bridge.compositor_available() and win_meta is None:
+def _enforce_window_read(window_id: int, *, action_label: str, app_id: str | None = None) -> bool:
+    """Evaluate `window.read` policy before window observation tools (SEC-02/SEC-13/SEC-14).
+
+    Returns True when live Compositor is active, False in explicit headless test mode.
+    """
+    comp_avail = _bridge.require_compositor_or_headless()
+    win_meta = _bridge.get_window_by_id(window_id) if comp_avail else None
+    if comp_avail and win_meta is None:
         _bridge.log_gui_audit(action_label, window_id, "deny", {"reason": "window_not_readable"})
         raise MutaBridgeError("ERR_PERMISSION_DENIED", f"Window {window_id} is not readable by AI")
+    # SEC-13: Never allow caller-supplied app_id to override live compositor metadata
+    eff_app = (
+        str(win_meta.get("app_id") or "")
+        if comp_avail and win_meta is not None
+        else (app_id or "")
+    )
+    eff_owner = str(win_meta.get("owner") or "OWNER_USER") if (comp_avail and win_meta) else "OWNER_AI"
+    eff_readable = bool(win_meta.get("readable", False)) if (comp_avail and win_meta) else True
     decision, reason = _bridge.evaluate_permission(
         "window.read",
-        {"app_id": eff_app, "owner": eff_owner, "readable": eff_readable},
+        {"window_id": int(window_id), "app_id": eff_app, "owner": eff_owner, "readable": eff_readable},
     )
     if decision == "deny":
         _bridge.log_gui_audit(action_label, window_id, "deny", {"app_id": eff_app, "reason": reason})
         raise MutaBridgeError("ERR_PERMISSION_DENIED", reason)
     if decision == "ask":
-        if not _bridge.compositor_available():
+        if not comp_avail:
             _bridge.log_gui_audit(action_label, window_id, "ask", {"app_id": eff_app, "reason": reason})
             raise MutaBridgeError("ERR_APPROVAL_REQUIRED", reason)
         appr = _bridge.request_approval(
@@ -250,6 +278,7 @@ def _enforce_window_read(window_id: int, *, action_label: str, app_id: str | Non
         if not appr.get("approved"):
             _bridge.log_gui_audit(action_label, window_id, "deny", {"app_id": eff_app, "reason": "User denied"})
             raise MutaBridgeError("ERR_PERMISSION_DENIED", "User denied window read")
+    return comp_avail
 
 
 def _enforce_gui_input(
@@ -258,8 +287,8 @@ def _enforce_gui_input(
     action_label: str,
     keys: list[int | str] | None = None,
 ) -> None:
-    """Evaluate `gui.input` policy (including sensitive shortcuts) before GUI input tools (SEC-02)."""
-    comp_avail = _bridge.compositor_available()
+    """Evaluate `gui.input` policy (including sensitive shortcuts) before GUI input tools (SEC-02/SEC-14)."""
+    comp_avail = _bridge.require_compositor_or_headless()
     win_meta = _bridge.get_window_by_id(window_id) if comp_avail else None
     eff_app = str(win_meta.get("app_id") or "") if win_meta else ""
     eff_owner = (
@@ -268,7 +297,12 @@ def _enforce_gui_input(
         else ("OWNER_USER" if comp_avail else "OWNER_AI")
     )
     eff_paused = bool(win_meta.get("paused", False)) if win_meta else False
-    ctx: dict[str, Any] = {"app_id": eff_app, "owner": eff_owner, "paused": eff_paused}
+    ctx: dict[str, Any] = {
+        "window_id": int(window_id),
+        "app_id": eff_app,
+        "owner": eff_owner,
+        "paused": eff_paused,
+    }
     if keys:
         sc = _format_shortcut_keys(keys)
         ctx["keys"] = sc
@@ -350,16 +384,22 @@ def resource_boost() -> str:
 def desktop_get_status() -> str:
     """Return current Muta desktop status: Boost Mode state, policy profile summary, allowed/mounted console directories, active sandboxes, and console PTY sessions."""
     try:
+        _report_mcp_tool("デスクトップ状態・権限を確認")
         boost = _bridge.get_boost_state()
         pol = _bridge.get_policy()
         dirs = _bridge.get_allowed_dirs()
         sandboxes = _bridge.list_sandboxes()
         sessions = _bridge.console_list_sessions()
+        overlay_decision, _ = _bridge.evaluate_permission(
+            "gui.overlay", {"app_id": "", "owner": "OWNER_AI", "readable": True}
+        )
         return _ok({
             "boost": boost,
             "policy": {
                 "profile": pol.get("profile"),
                 "ai_read_scope": (pol.get("windows") or {}).get("ai_read_scope"),
+                "ai_overlay_default": bool((pol.get("windows") or {}).get("ai_overlay_default", True)),
+                "window_overlay_allowed": overlay_decision == "allow",
                 "console_network": (pol.get("console") or {}).get("network"),
                 "console_default_command": (pol.get("console") or {}).get("default_command"),
                 "gui_default_input": (pol.get("gui") or {}).get("default_input"),
@@ -376,6 +416,7 @@ def desktop_get_status() -> str:
 def desktop_list_windows() -> str:
     """List all desktop windows currently visible to the AI (id, pid, title, app_id, owner, readable, paused, geometry, plus sandbox_dir/sandbox_mode/console_mounted when running in a Muta sandbox)."""
     try:
+        _report_mcp_tool("ウィンドウ一覧を確認")
         return _ok(_bridge.list_windows())
     except MutaBridgeError as exc:
         return _err(exc)
@@ -393,8 +434,13 @@ def desktop_get_a11y_tree(
 ) -> str:
     """Get a compact AT-SPI2 accessibility tree with `ref` IDs for the given window."""
     try:
-        _enforce_window_read(window_id, action_label="get_a11y_tree", app_id=app_id)
-        hint = {k: v for k, v in (("title", title), ("app_id", app_id), ("pid", pid)) if v is not None}
+        comp_avail = _enforce_window_read(window_id, action_label="get_a11y_tree", app_id=app_id)
+        _report_mcp_tool(f"UI要素ツリー{'の差分' if diff_from else ''}を取得 (win #{window_id})")
+        hint = (
+            None
+            if comp_avail
+            else {k: v for k, v in (("title", title), ("app_id", app_id), ("pid", pid)) if v is not None}
+        )
         data = _bridge.get_a11y_snapshot(
             window_id,
             diff_from=diff_from,
@@ -428,8 +474,18 @@ def desktop_read_window_text(
     `desktop_clipboard(action="copy_from_window", window_id=..., select_all=True)` on an OWNER_AI/OWNER_SHARED window.
     """
     try:
-        _enforce_window_read(window_id, action_label="read_a11y_text", app_id=app_id)
-        hint = {k: v for k, v in (("title", title), ("app_id", app_id), ("pid", pid)) if v is not None}
+        comp_avail = _enforce_window_read(window_id, action_label="read_a11y_text", app_id=app_id)
+        extra_rd = (
+            f" 要素 {ref}"
+            if ref
+            else (f" 行 {start_line}〜{end_line or ''}" if start_line is not None else "")
+        )
+        _report_mcp_tool(f"ウィンドウのテキストを読み取り{extra_rd} (win #{window_id})")
+        hint = (
+            None
+            if comp_avail
+            else {k: v for k, v in (("title", title), ("app_id", app_id), ("pid", pid)) if v is not None}
+        )
         data = _bridge.read_a11y_text(
             window_id,
             snapshot_id=snapshot_id,
@@ -467,6 +523,7 @@ def desktop_capture_window(
     """Capture a window screenshot (fast JPEG by default, or lossless PNG), optionally overlaying Set-of-Mark (SoM) `ref` labels."""
     try:
         _enforce_window_read(window_id, action_label="capture_window")
+        _report_mcp_tool(f"画面を撮影して確認{' (SoM付)' if overlay_som else ''} (win #{window_id})")
         res = _bridge.capture_window_png(
             window_id,
             overlay_som=overlay_som,
@@ -484,6 +541,7 @@ def desktop_zoom_region(
     """Capture a high-resolution lossless cropped PNG of a window-relative rectangle."""
     try:
         _enforce_window_read(window_id, action_label="zoom_region")
+        _report_mcp_tool(f"画面の一部を拡大確認 {width}×{height} (win #{window_id})")
         res = _bridge.capture_window_png(
             window_id,
             overlay_som=False,
@@ -510,6 +568,8 @@ def desktop_click_ref(
     """Invoke a named AT-SPI2 action on `ref` (default 'click'; also supports any action listed in the A11y tree such as 'view.current-directory-xdg-terminal'), or click via seat1 pointer (button: 1=left, 2=middle, 3=right)."""
     try:
         _enforce_gui_input(window_id, action_label=f"click_ref.{action}")
+        act_lbl = "クリック" if action == "click" else f"操作 '{action}'"
+        _report_mcp_tool(f"UI要素 {ref} を{act_lbl} (win #{window_id})")
         if button == 1 or action != "click":
             handled = _bridge.invoke_a11y_action(window_id, snapshot_id, ref, action)
             if handled:
@@ -568,6 +628,14 @@ def desktop_pointer_action(
     """
     try:
         _enforce_gui_input(window_id, action_label=f"pointer.{action}")
+        act_map = {
+            "click": "クリック",
+            "double_click": "ダブルクリック",
+            "drag": "ドラッグ操作",
+            "scroll": "スクロール",
+            "move": "ポインタ移動",
+        }
+        _report_mcp_tool(f"マウス{act_map.get(action, action)} ({int(x)}, {int(y)}) (win #{window_id})")
         if action == "move":
             _bridge.inject_pointer_move(window_id, x, y)
         elif action == "click":
@@ -602,6 +670,11 @@ def desktop_type_text(
     """
     try:
         _enforce_gui_input(window_id, action_label="type_text")
+        one_line = " ".join(str(text or "").split())
+        if len(one_line) > 40 or "\n" in str(text or ""):
+            _report_mcp_tool(f"テキストを入力（{len(text)}文字） (win #{window_id})")
+        else:
+            _report_mcp_tool(f'テキストを入力: "{one_line}" (win #{window_id})')
         if snapshot_id and ref:
             focused = _bridge.invoke_a11y_action(window_id, snapshot_id, ref, "click")
             if not focused:
@@ -674,6 +747,7 @@ def desktop_key_event(window_id: int, keys: list[int | str]) -> str:
     """Inject a sequence of XKB keyvals or key names (e.g. ['Control_L', 's'] or ['Return']) on seat1."""
     try:
         _enforce_gui_input(window_id, action_label="key_event", keys=keys)
+        _report_mcp_tool(f"キー入力: {'+'.join(str(k) for k in keys)} (win #{window_id})")
         keyvals = [_resolve_keyval(k) for k in keys]
         for kv in keyvals:
             _bridge.inject_key_event(window_id, kv, True)
@@ -705,6 +779,24 @@ def desktop_batch_actions(window_id: int, actions: list[dict[str, Any]]) -> str:
             raise MutaBridgeError("ERR_INVALID_ARGUMENT", "actions must be a list of at most 50 steps")
 
         _enforce_gui_input(window_id, action_label="batch_actions")
+        _bmap = {
+            "click": "クリック",
+            "double_click": "Wクリック",
+            "click_ref": "要素クリック",
+            "type": "入力",
+            "type_text": "入力",
+            "key": "キー",
+            "scroll": "スクロール",
+            "drag": "ドラッグ",
+            "move": "移動",
+            "sleep_ms": "待機",
+        }
+        _bflow = "→".join(
+            _bmap.get(str(s.get("type") or "").lower(), str(s.get("type") or ""))
+            for s in actions[:4]
+            if isinstance(s, dict)
+        ) + ("…" if len(actions) > 4 else "")
+        _report_mcp_tool(f"連続GUI操作（計{len(actions)}手: {_bflow}） (win #{window_id})")
 
         results: list[dict[str, Any]] = []
         for idx, step in enumerate(actions):
@@ -801,17 +893,23 @@ def desktop_clipboard(
     line_numbers: bool = False,
     start_line: int | None = None,
     end_line: int | None = None,
+    scope: Literal["ai", "user"] = "ai",
 ) -> str:
-    """Read/write the AI-isolated seat1 clipboard, or safely copy text from an OWNER_AI/OWNER_SHARED window.
+    """Read/write the AI-isolated seat1 clipboard, access the user's seat0 clipboard with approval, or copy text from an OWNER_AI/OWNER_SHARED window.
 
-    - `action="get"` / `"set"`: reads or writes only the isolated seat1 clipboard buffer (never reads human seat0 clipboard).
-    - `action="copy_from_window"`: atomically injects optional Ctrl+A (`select_all=True`) + Ctrl+C
-      (Ctrl+Shift+C on terminals) into `window_id` using a random sentinel while saving and restoring the
-      human clipboard so human clipboard contents can never leak. Ideal for reading full files (`select_all=True`)
-      or the user's current selection (`select_all=False`) from VS Code / Electron. Optionally pass
-      `line_numbers=True` and/or 1-indexed `start_line` / `end_line`.
+    - `scope="ai"` (default) with `action="get"` / `"set"`: reads or writes ONLY the isolated seat1 clipboard buffer (zero contact with human seat0 clipboard).
+    - `scope="user"` with `action="get"` / `"set"`: reads or writes the human user's seat0 clipboard after explicit user approval ('Allow Once' or 'Allow for This Chat').
+    - `action="copy_from_window"`: atomically copies text from `window_id` via Wayland isolated seat1 selection capture (or approved fallback on X11 windows) without reading human clipboard contents. Optionally pass `line_numbers=True` and/or 1-indexed `start_line` / `end_line`.
     """
     try:
+        norm_scope = str(scope or "ai").strip().lower()
+        if norm_scope == "user" and action in ("get", "set"):
+            if action == "get":
+                _report_mcp_tool("ユーザークリップボードを読み取り（承認確認）")
+                return _ok(_bridge.access_user_clipboard("read", ""))
+            _report_mcp_tool(f"ユーザークリップボードへ書き込み（{len(text or '')}文字・承認確認）")
+            return _ok(_bridge.access_user_clipboard("write", text or ""))
+
         perm_action = "gui.clipboard_write" if action == "set" else "gui.clipboard_read"
         decision, reason = _bridge.evaluate_permission(perm_action, {"mime": mime})
         if decision == "deny":
@@ -836,6 +934,7 @@ def desktop_clipboard(
             wid = int(window_id)
             _enforce_window_read(wid, action_label="copy_from_window")
             _enforce_gui_input(wid, action_label="copy_from_window")
+            _report_mcp_tool(f"ウィンドウからテキスト取得（{'全文' if select_all else '選択範囲'}） (win #{wid})")
             copied = _bridge.copy_text_from_window(wid, select_all=bool(select_all))
             sliced = slice_and_number_text(
                 copied,
@@ -862,7 +961,9 @@ def desktop_clipboard(
                 res_obj["line_numbers"] = sliced["line_numbers"]
             return _ok(res_obj)
 
+        _bridge.require_compositor_or_headless()
         if action == "get":
+            _report_mcp_tool("AIクリップボードを読み取り")
             raw = _bridge.get_clipboard(mime)
             _bridge.log_gui_audit(perm_action, 0, "allow", {"mime": mime, "bytes": len(raw)})
             try:
@@ -871,6 +972,7 @@ def desktop_clipboard(
                 return _ok({"mime": mime, "data_base64": base64.b64encode(raw).decode("ascii")})
         else:
             payload = (text or "").encode("utf-8")
+            _report_mcp_tool(f"AIクリップボードへ書き込み（{len(text or '')}文字）")
             _bridge.set_clipboard(mime, payload)
             _bridge.log_gui_audit(perm_action, 0, "allow", {"mime": mime, "bytes": len(payload)})
             return _ok({"ok": True, "mime": mime, "bytes": len(payload)})
@@ -923,6 +1025,12 @@ def desktop_edit_window_text(
         _enforce_gui_input(wid, action_label="edit_window_text")
         if save:
             _enforce_gui_input(wid, action_label="edit_window_text.save", keys=["Control_L", "s"])
+        _ed_detail = (
+            f"{len(edits)}箇所を編集"
+            if isinstance(edits, list)
+            else f"全文を置換（{len(full_text or '')}文字）"
+        )
+        _report_mcp_tool(f"テキストを編集（{_ed_detail}{'・保存' if save else ''}） (win #{wid})")
 
         original = _bridge.copy_text_from_window(wid, select_all=True)
         try:
@@ -1003,35 +1111,110 @@ def desktop_edit_window_text(
 @mcp.tool()
 def console_exec(
     command: str,
-    session_id: str = "default",
+    session_id: str | None = None,
     timeout_ms: int = 30000,
 ) -> str:
     """Execute a command in a persistent bwrap-isolated PTY console session."""
     try:
-        return _ok(_bridge.console_exec(session_id, command, timeout_ms))
+        eff_sid = (session_id or "").strip() or os.environ.get("MUTA_CONSOLE_SESSION_ID") or "default"
+        cmd_first = str(command or "").strip().splitlines()[0] if str(command or "").strip() else ""
+        _report_mcp_tool(f"コマンド実行: {cmd_first[:90]}" if cmd_first else "コマンドを実行")
+        return _ok(_bridge.console_exec(eff_sid, command, timeout_ms))
     except MutaBridgeError as exc:
         return _err(exc)
 
 
 @mcp.tool()
 def console_interactive(
-    session_id: str = "default",
+    session_id: str | None = None,
     input: str | None = None,
     since_seq: int = 0,
     read_only: bool = False,
 ) -> str:
     """Send raw interactive input to a PTY console and/or read buffered output since `since_seq`."""
     try:
+        eff_sid = (session_id or "").strip() or os.environ.get("MUTA_CONSOLE_SESSION_ID") or "default"
         if input and not read_only:
-            _bridge.console_send_input(session_id, input)
-        return _ok(_bridge.console_read_buffer(session_id, since_seq))
+            one = input.replace("\r", "").replace("\n", " ↵ ").strip()
+            _report_mcp_tool(
+                f"コンソールへ入力送信: {one[:60]}" if one and one != "↵" else "コンソールへ Enter を送信"
+            )
+            _bridge.console_send_input(eff_sid, input)
+        else:
+            _report_mcp_tool("コンソール出力を確認")
+        return _ok(_bridge.console_read_buffer(eff_sid, since_seq))
     except MutaBridgeError as exc:
         return _err(exc)
 
 
 # ---------------------------------------------------------------------------
-# MCP Tools — 4. User Coordination & Approval (§7.3.B.4)
+# MCP Tools — 4. User Coordination, Window Overlays & Approval (§7.3.B.4)
 # ---------------------------------------------------------------------------
+
+@mcp.tool()
+def desktop_window_overlay(
+    window_id: int = 0,
+    action: Literal["set", "add", "remove", "clear", "list"] = "set",
+    items: list[dict[str, Any]] | None = None,
+    item_ids: list[str] | None = None,
+    ttl_ms: int | None = None,
+) -> str:
+    """Draw, update, list, or clear a transparent click-through visual overlay on a window to communicate with the user.
+
+    Works on AI, Shared, and Read-enabled User windows (when window overlays are enabled in Settings or the
+    active chat's Custom Instructions toggle; protected apps are always blocked). All coordinates are
+    window-relative logical pixels with (0, 0) at the target window's top-left corner (matching
+    `desktop_capture_window` and `desktop_pointer_action`). Overlays are completely click-through and do not
+    appear in `desktop_capture_window`.
+
+    Actions:
+    - `set`: Replace all overlay items on `window_id` with `items` (empty list clears the window).
+    - `add`: Add items to `window_id`, or update existing items in place when matching `id`.
+    - `remove`: Remove specific items listed in `item_ids` from `window_id`.
+    - `clear`: Clear all items on `window_id` (or all windows when `window_id=0`).
+    - `list`: List active overlay items on `window_id` (or all windows when `window_id=0`).
+
+    Item schemas (all accept optional `id`, `opacity` 0..1, `ttl_ms`, `z_index`):
+    - `text`: `{type: "text", x, y, text, font_size?, bold?, italic?, monospace?, color?, bg_color?, border_color?, border_width?, padding?, border_radius?, max_width?, align?, anchor?, shadow?}`
+    - `image`: `{type: "image", x, y, width?, height?, image_base64? | image_path? | svg?, fit?: "contain"|"cover"|"fill", border_radius?, bg_color?, border_color?, border_width?}`
+    - `rect`: `{type: "rect", x, y, width, height, color?, fill_color?, stroke_width?, border_radius?, dashed?, label?, label_color?, label_bg_color?}`
+    - `circle`: `{type: "circle", cx, cy, radius | rx, ry (or x, y, width, height), color?, fill_color?, stroke_width?, dashed?, label?, label_color?, label_bg_color?}`
+    - `arrow`: `{type: "arrow", x1, y1, x2, y2, color?, stroke_width?, head_size?, dashed?, label?, label_color?, label_bg_color?}`
+    - `line`: `{type: "line", x1, y1, x2, y2 (or points: [[x, y], ...]), color?, stroke_width?, dashed?}`
+    """
+    try:
+        act = str(action or "set").strip().lower()
+        wid = int(window_id)
+        if act in ("set", "add", "upsert"):
+            mode = "add" if act in ("add", "upsert") else "set"
+            _report_mcp_tool(f"ウィンドウに注釈を表示（{len(items or [])}件） (win #{wid})")
+            return _ok(
+                _bridge.set_window_overlay(
+                    wid,
+                    mode,
+                    list(items or []),
+                    ttl_ms=ttl_ms,
+                )
+            )
+        if act == "remove":
+            clean_ids = [str(x) for x in (item_ids or []) if str(x)]
+            if not clean_ids:
+                raise MutaBridgeError("ERR_INVALID_ARGUMENT", "remove requires non-empty item_ids")
+            _report_mcp_tool(f"ウィンドウの注釈を一部消去 (win #{wid})")
+            return _ok(_bridge.clear_window_overlay(wid, clean_ids))
+        if act == "clear":
+            _report_mcp_tool(f"ウィンドウの注釈を消去 (win #{wid})" if wid > 0 else "全ウィンドウの注釈を消去")
+            return _ok(_bridge.clear_window_overlay(wid, []))
+        if act == "list":
+            _report_mcp_tool(f"ウィンドウの注釈一覧を確認 (win #{wid})" if wid > 0 else "ウィンドウの注釈一覧を確認")
+            return _ok(_bridge.list_window_overlays(wid))
+        raise MutaBridgeError(
+            "ERR_INVALID_ARGUMENT",
+            f"Unknown desktop_window_overlay action {action!r} (expected set, add, remove, clear, or list)",
+        )
+    except MutaBridgeError as exc:
+        return _err(exc)
+
 
 @mcp.tool()
 def desktop_request_approval(
@@ -1042,7 +1225,56 @@ def desktop_request_approval(
 ) -> str:
     """Display an approval dialog in the Muta sidebar and block until the user responds."""
     try:
+        _report_mcp_tool(f"ユーザー承認を待機: {' '.join(str(summary or '').split())[:70]}")
         return _ok(_bridge.request_approval(category, summary, detail, timeout_ms))
+    except MutaBridgeError as exc:
+        return _err(exc)
+
+
+@mcp.tool()
+async def desktop_ask_user(
+    prompt: str,
+    kind: Literal["question", "action"] = "question",
+    choices: list[str] | None = None,
+    allow_free_text: bool = True,
+    window_id: int = 0,
+    keep_readable: bool = False,
+    action_label: str = "",
+) -> str:
+    """Ask the user a clarifying question (optional choices + free text) OR request a manual user action (e.g. login, 2FA, CAPTCHA) and wait until they respond or cancel.
+
+    When `kind='action'` and `window_id` is currently `OWNER_AI` or `OWNER_SHARED` (including Boost Mode),
+    Muta temporarily hands the window back to `OWNER_USER` under a hard privacy lock (non-readable and redacted
+    from screen captures by default; set `keep_readable=True` only when visual observation is needed) and restores
+    the previous ownership ONLY when the user clicks Done without manually changing window ownership.
+    """
+    try:
+        tid = (os.environ.get("MUTA_THREAD_ID") or "").strip()
+        payload = {
+            "kind": kind,
+            "prompt": prompt,
+            "choices": list(choices or []),
+            "allow_free_text": bool(allow_free_text),
+            "window_id": int(window_id or 0),
+            "keep_readable": bool(keep_readable),
+            "action_label": str(action_label or ""),
+        }
+        res = await asyncio.to_thread(_bridge.ask_user, tid, payload)
+        return _ok(res)
+    except MutaBridgeError as exc:
+        return _err(exc)
+
+
+@mcp.tool()
+def chat_report_progress(
+    message: str,
+    kind: Literal["plan", "step", "note", "verify"] = "note",
+) -> str:
+    """Report a concise human-readable progress update into the live Muta chat activity log."""
+    try:
+        tid = (os.environ.get("MUTA_THREAD_ID") or "").strip()
+        ok = _bridge.report_progress(tid, message, kind)
+        return _ok({"ok": ok})
     except MutaBridgeError as exc:
         return _err(exc)
 
@@ -1088,6 +1320,8 @@ def desktop_launch_app(
 ) -> str:
     """[Boost Mode only] Launch a desktop application by .desktop app_id or command, respecting boost.sandbox_mode."""
     try:
+        target = str(app_id or command or "").strip()
+        _report_mcp_tool(f"アプリを起動: {target[:60]}" if target else "アプリを起動")
         return _ok(_bridge.launch_app(app_id=app_id, command=command, working_dir=working_dir))
     except MutaBridgeError as exc:
         return _err(exc)
@@ -1100,6 +1334,8 @@ def desktop_capture_screen(
 ) -> ImageContent | str:
     """[Boost Mode only] Capture the entire desktop (or a single monitor_index >= 0). Protected windows (e.g. Muta Settings) are automatically redacted."""
     try:
+        _bridge.require_compositor_or_headless()
+        _report_mcp_tool("デスクトップ全体を撮影して確認")
         png_bytes, protected_rects = _bridge.capture_screen(monitor_index=monitor_index)
         b64, mime = _redact_protected_rects_png(png_bytes, protected_rects, output_format=format)
         _bridge.log_gui_audit("capture_screen", 0, "allow", {"monitor_index": monitor_index, "redacted_rects": len(protected_rects)})
@@ -1142,6 +1378,8 @@ def desktop_window_manage(
             )
             if v is not None
         }
+        _bridge.require_compositor_or_headless()
+        _report_mcp_tool(f"ウィンドウ操作 ({action})" + (f" (win #{window_id})" if window_id > 0 else ""))
         ok = _bridge.manage_window(window_id, action, params)
         _bridge.log_gui_audit(f"window_manage.{action}", window_id, "allow", params)
         return _ok({"ok": ok, "window_id": window_id, "action": action})
@@ -1155,13 +1393,15 @@ def desktop_global_shortcut(keys: list[str]) -> str:
     try:
         if not keys:
             raise MutaBridgeError("ERR_INVALID_ARGUMENT", "keys must be a non-empty list")
+        comp_avail = _bridge.require_compositor_or_headless()
         shortcut_str = _format_shortcut_keys(keys)
+        _report_mcp_tool(f"ショートカット実行: {shortcut_str}")
         decision, reason = _bridge.evaluate_permission("gui.shortcut", {"shortcut": shortcut_str})
         if decision == "deny":
             _bridge.log_gui_audit("global_shortcut", 0, "deny", {"shortcut": shortcut_str, "reason": reason})
             raise MutaBridgeError("ERR_PERMISSION_DENIED", reason)
         if decision == "ask":
-            if not _bridge.compositor_available():
+            if not comp_avail:
                 _bridge.log_gui_audit("global_shortcut", 0, "ask", {"shortcut": shortcut_str, "reason": reason})
                 raise MutaBridgeError("ERR_APPROVAL_REQUIRED", reason)
             appr = _bridge.request_approval(

@@ -103,6 +103,85 @@ index 1b65460..07ca251 100644
          return CLUTTER_EVENT_PROPAGATE;
      }
  
+diff --git a/src/core/meta-launch-context.c b/src/core/meta-launch-context.c
+index 348cdab..617d680 100644
+--- a/src/core/meta-launch-context.c
++++ b/src/core/meta-launch-context.c
+@@ -101,16 +101,55 @@ meta_launch_context_get_property (GObject    *object,
+     }
+ }
+ 
++static void
++strip_muta_prefix_from_launch_env (GAppLaunchContext *launch_context,
++                                   const char        *var_name,
++                                   const char        *muta_prefix)
++{
++  const char *raw = getenv (var_name);
++  g_auto (GStrv) parts = NULL;
++  g_autoptr (GString) kept = NULL;
++  size_t plen;
++
++  if (!raw || raw[0] == '\0' || !muta_prefix || muta_prefix[0] == '\0')
++    return;
++
++  plen = strlen (muta_prefix);
++  while (plen > 1 && muta_prefix[plen - 1] == '/')
++    plen--;
++
++  parts = g_strsplit (raw, ":", -1);
++  kept = g_string_new (NULL);
++  for (int i = 0; parts && parts[i] != NULL; i++)
++    {
++      const char *seg = parts[i];
++      if (seg[0] == '\0')
++        continue;
++      if (strncmp (seg, muta_prefix, plen) == 0 &&
++          (seg[plen] == '\0' || seg[plen] == '/'))
++        continue;
++      if (kept->len > 0)
++        g_string_append_c (kept, ':');
++      g_string_append (kept, seg);
++    }
++
++  if (kept->len == 0)
++    g_app_launch_context_unsetenv (launch_context, var_name);
++  else
++    g_app_launch_context_setenv (launch_context, var_name, kept->str);
++}
++
+ static void
+ meta_launch_context_constructed (GObject *object)
+ {
+   MetaLaunchContext *context = META_LAUNCH_CONTEXT (object);
+-  const char *x11_display, *wayland_display;
++  const char *x11_display, *wayland_display, *muta_prefix;
+ 
+   G_OBJECT_CLASS (meta_launch_context_parent_class)->constructed (object);
+ 
+   x11_display = getenv ("DISPLAY");
+   wayland_display = getenv ("WAYLAND_DISPLAY");
++  muta_prefix = getenv ("MUTA_PREFIX");
+ 
+   if (x11_display)
+     {
+@@ -123,6 +162,17 @@ meta_launch_context_constructed (GObject *object)
+       g_app_launch_context_setenv (G_APP_LAUNCH_CONTEXT (context),
+                                    "WAYLAND_DISPLAY", wayland_display);
+     }
++
++  /* SEC-25: Prevent compositor-only MUTA_PREFIX LD_LIBRARY_PATH / GI_TYPELIB_PATH
++   * from leaking into desktop applications launched by GNOME Shell.
++   */
++  if (muta_prefix && muta_prefix[0] != '\0')
++    {
++      GAppLaunchContext *lc = G_APP_LAUNCH_CONTEXT (context);
++      strip_muta_prefix_from_launch_env (lc, "LD_LIBRARY_PATH", muta_prefix);
++      strip_muta_prefix_from_launch_env (lc, "GI_TYPELIB_PATH", muta_prefix);
++      g_app_launch_context_unsetenv (lc, "MUTA_PREFIX");
++    }
+ }
+ 
+ static gchar *
 diff --git a/src/core/window-private.h b/src/core/window-private.h
 index 75b8807..2a7e12c 100644
 --- a/src/core/window-private.h
@@ -555,10 +634,51 @@ index c76eb9f..70c0906 100644
        (!token && startup_sequence_is_recent (display, sequence)))
      {
 diff --git a/src/wayland/meta-wayland-data-device.c b/src/wayland/meta-wayland-data-device.c
-index c2b1f6a..2b428e4 100644
+index c2b1f6a..7991814 100644
 --- a/src/wayland/meta-wayland-data-device.c
 +++ b/src/wayland/meta-wayland-data-device.c
-@@ -1359,6 +1359,31 @@ meta_wayland_data_device_set_focus (MetaWaylandDataDevice *data_device,
+@@ -26,18 +26,21 @@
+ 
+ #include "wayland/meta-wayland-data-device.h"
+ 
++#include <gio/gunixoutputstream.h>
+ #include <glib.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+ #include <unistd.h>
+ 
++#include "ai/meta-ai-seat-manager-private.h"
+ #include "backends/meta-dnd-private.h"
+ #include "backends/meta-cursor-tracker-private.h"
+ #include "backends/meta-cursor-xcursor.h"
+ #include "compositor/meta-dnd-actor-private.h"
+ #include "compositor/meta-surface-actor.h"
+ #include "compositor/meta-window-drag.h"
++#include "core/display-private.h"
+ #include "core/meta-selection-private.h"
+ #include "meta/meta-debug.h"
+ #include "meta/meta-selection-source-memory.h"
+@@ -1144,6 +1147,18 @@ data_device_set_selection (struct wl_client   *client,
+         }
+     }
+ 
++  {
++    MetaDisplay *display = display_from_data_device (data_device);
++    MetaAiSeatManager *ai_mgr =
++      display ? meta_display_get_ai_seat_manager (display) : NULL;
++
++    if (ai_mgr &&
++        meta_ai_seat_manager_try_intercept_selection (ai_mgr,
++                                                      wl_resource_get_client (resource),
++                                                      source))
++      return;
++  }
++
+   if (wl_resource_get_client (resource) != data_device->focus_client)
+     {
+       if (source)
+@@ -1359,6 +1374,175 @@ meta_wayland_data_device_set_focus (MetaWaylandDataDevice *data_device,
      }
  }
  
@@ -587,19 +707,167 @@ index c2b1f6a..2b428e4 100644
 +  wl_data_device_send_selection (data_device_resource, offer);
 +}
 +
++typedef struct _MetaAiBytesOffer
++{
++  GBytes *bytes;
++} MetaAiBytesOffer;
++
++static void
++ai_bytes_offer_accept (struct wl_client   *client,
++                       struct wl_resource *resource,
++                       uint32_t            serial,
++                       const char         *mime_type)
++{
++}
++
++static void
++ai_bytes_write_done_cb (GObject      *source_object,
++                        GAsyncResult *res,
++                        gpointer      user_data)
++{
++  GOutputStream *stream = G_OUTPUT_STREAM (source_object);
++
++  g_output_stream_write_bytes_finish (stream, res, NULL);
++  g_output_stream_close (stream, NULL, NULL);
++  g_object_unref (stream);
++}
++
++static void
++ai_bytes_offer_receive (struct wl_client   *client,
++                        struct wl_resource *resource,
++                        const char         *mime_type,
++                        int32_t             fd)
++{
++  MetaAiBytesOffer *offer = wl_resource_get_user_data (resource);
++  GOutputStream *stream;
++
++  if (!offer || !offer->bytes)
++    {
++      close (fd);
++      return;
++    }
++
++  stream = g_unix_output_stream_new (fd, TRUE);
++  g_output_stream_write_bytes_async (stream,
++                                     offer->bytes,
++                                     G_PRIORITY_DEFAULT,
++                                     NULL,
++                                     ai_bytes_write_done_cb,
++                                     NULL);
++}
++
++static void
++ai_bytes_offer_destroy_req (struct wl_client   *client,
++                            struct wl_resource *resource)
++{
++  wl_resource_destroy (resource);
++}
++
++static void
++ai_bytes_offer_finish (struct wl_client   *client,
++                       struct wl_resource *resource)
++{
++}
++
++static void
++ai_bytes_offer_set_actions (struct wl_client   *client,
++                            struct wl_resource *resource,
++                            uint32_t            dnd_actions,
++                            uint32_t            preferred_action)
++{
++}
++
++static const struct wl_data_offer_interface ai_bytes_offer_interface = {
++  ai_bytes_offer_accept,
++  ai_bytes_offer_receive,
++  ai_bytes_offer_destroy_req,
++  ai_bytes_offer_finish,
++  ai_bytes_offer_set_actions,
++};
++
++static void
++destroy_ai_bytes_offer (struct wl_resource *resource)
++{
++  MetaAiBytesOffer *offer = wl_resource_get_user_data (resource);
++
++  if (!offer)
++    return;
++
++  g_clear_pointer (&offer->bytes, g_bytes_unref);
++  g_free (offer);
++}
++
++void
++meta_wayland_data_device_ai_send_bytes_offer (MetaWaylandDataDevice *data_device,
++                                              struct wl_client      *client,
++                                              GBytes                *utf8_bytes)
++{
++  struct wl_resource *data_device_resource;
++  struct wl_resource *offer_res;
++  MetaAiBytesOffer *offer;
++  static const char * const text_mimes[] = {
++    "text/plain;charset=utf-8",
++    "UTF8_STRING",
++    "text/plain",
++    "STRING",
++    "TEXT",
++  };
++
++  if (!data_device || !client)
++    return;
++
++  data_device_resource =
++    wl_resource_find_for_client (&data_device->focus_resource_list, client);
++  if (!data_device_resource)
++    {
++      data_device_resource =
++        wl_resource_find_for_client (&data_device->resource_list, client);
++    }
++  if (!data_device_resource)
++    return;
++
++  if (!utf8_bytes)
++    {
++      wl_data_device_send_selection (data_device_resource, NULL);
++      return;
++    }
++
++  offer = g_new0 (MetaAiBytesOffer, 1);
++  offer->bytes = g_bytes_ref (utf8_bytes);
++
++  offer_res = wl_resource_create (client,
++                                  &wl_data_offer_interface,
++                                  wl_resource_get_version (data_device_resource),
++                                  0);
++  wl_resource_set_implementation (offer_res,
++                                  &ai_bytes_offer_interface,
++                                  offer,
++                                  destroy_ai_bytes_offer);
++
++  wl_data_device_send_data_offer (data_device_resource, offer_res);
++  for (size_t i = 0; i < G_N_ELEMENTS (text_mimes); i++)
++    wl_data_offer_send_offer (offer_res, text_mimes[i]);
++
++  wl_data_device_send_selection (data_device_resource, offer_res);
++}
++
  MetaWaylandDragGrab *
  meta_wayland_data_device_get_current_grab (MetaWaylandDataDevice *data_device)
  {
 diff --git a/src/wayland/meta-wayland-data-device.h b/src/wayland/meta-wayland-data-device.h
-index fd408d8..92ffc43 100644
+index fd408d8..d2b3cfe 100644
 --- a/src/wayland/meta-wayland-data-device.h
 +++ b/src/wayland/meta-wayland-data-device.h
-@@ -62,6 +62,9 @@ MetaWaylandSeat * meta_wayland_data_device_get_seat (MetaWaylandDataDevice *data
+@@ -62,6 +62,13 @@ MetaWaylandSeat * meta_wayland_data_device_get_seat (MetaWaylandDataDevice *data
  void meta_wayland_data_device_set_focus (MetaWaylandDataDevice *data_device,
                                           MetaWaylandSurface    *surface);
  
 +void meta_wayland_data_device_ai_send_selection (MetaWaylandDataDevice *data_device,
 +                                                 struct wl_client      *client);
++
++void meta_wayland_data_device_ai_send_bytes_offer (MetaWaylandDataDevice *data_device,
++                                                   struct wl_client      *client,
++                                                   GBytes                *utf8_bytes);
 +
  MetaWaylandDragGrab *
       meta_wayland_data_device_get_current_grab   (MetaWaylandDataDevice *data_device);

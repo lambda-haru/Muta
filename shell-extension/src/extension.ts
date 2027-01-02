@@ -100,7 +100,11 @@ export default class MutaExtension extends Extension {
     this._compositor = new CompositorDbusService({
       onWindowsChanged: () => {
         const wins = this._compositor?.getManagedWindows() ?? [];
-        this._overlays?.syncWindows(wins);
+        this._overlays?.syncWindows(
+          wins,
+          this._compositor?.isReadScopeAll() ?? false,
+          (w) => this._compositor?.isWindowBlockedFromAiRead(w) ?? false
+        );
         this._sidebar?.onWindowsChanged();
       },
       onWindowMapped: (metaWindow) => {
@@ -116,6 +120,9 @@ export default class MutaExtension extends Extension {
       shouldDeferBoostWindow: (win) => this._sidebar?.shouldDeferBoostWindow(win) ?? false,
       onBoostActivated: (deferred) => this._sidebar?.handleBoostActivated(deferred),
       onBoostDeactivated: () => this._sidebar?.handleBoostDeactivated(),
+      shouldDeferContextWindow: (win, targetOwner) =>
+        this._sidebar?.shouldDeferContextWindow(win, targetOwner) ?? false,
+      onDeferredContextWindows: (items) => this._sidebar?.handleDeferredContextWindows(items),
       onApprovalRequested: (req) => this._sidebar?.addApprovalRequest(req),
       onDisconnectPrompt: (reason, ids) => this._sidebar?.showDisconnectPrompt(reason, ids),
       onChatMessage: (role, text, meta) => this._sidebar?.appendChatMessage(role, text, meta),
@@ -136,6 +143,10 @@ export default class MutaExtension extends Extension {
         this._sidebar?.setInstructions(inst);
       },
       onChatMessage: (role, text, meta) => this._sidebar?.appendChatMessage(role, text, meta),
+      onThreadStateChanged: (tid, st) => this._sidebar?.handleThreadStateChanged(tid, st),
+      onUserQuestionRequested: (qid, tid, payload) =>
+        this._sidebar?.handleUserQuestionRequested(qid, tid, payload),
+      onUserQuestionResolved: (qid, tid) => this._sidebar?.handleUserQuestionResolved(qid, tid),
       onBoostStateChanged: (active, paused) => {
         this._boostActive = active;
         this._boostPaused = paused;
@@ -149,10 +160,17 @@ export default class MutaExtension extends Extension {
         this._sidebar?.setPowerState(clamshell, displayOff);
         this._updateIndicator();
       },
-      onDaemonReady: () => this._sidebar?.refreshFromDaemon(),
+      onDaemonReady: () => {
+        this._daemon?.setSessionLocked(false).catch(() => {});
+        this._sidebar?.refreshFromDaemon();
+      },
     });
 
+    this._daemon.setSessionLocked(false).catch(() => {});
+
     this._overlays.enable();
+    this._compositor.setOverlayManager(this._overlays);
+    this._overlays.setOnOverlayChanged(() => this._sidebar?.onWindowsChanged());
     this._compositor.enable();
     this._sidebar.enable();
     this._windowMenuPatch = new WindowMenuPatch(this._compositor, this._sidebar);
@@ -168,7 +186,11 @@ export default class MutaExtension extends Extension {
     this._sidebar.setIndicatorActor(this._indicator);
 
     this._bindKeybindings();
-    this._overlays.syncWindows(this._compositor.getManagedWindows());
+    this._overlays.syncWindows(
+      this._compositor.getManagedWindows(),
+      this._compositor.isReadScopeAll(),
+      (w) => this._compositor?.isWindowBlockedFromAiRead(w) ?? false
+    );
   }
 
   override disable(): void {
@@ -180,6 +202,9 @@ export default class MutaExtension extends Extension {
       Main.sessionMode?.currentMode === 'unlock-dialog' ||
       Main.sessionMode?.parentMode === 'unlock-dialog'
     );
+    if (isSessionLock) {
+      this._daemon?.setSessionLocked(true).catch(() => {});
+    }
     this._unbindKeybindings();
     this._windowMenuPatch?.disable();
     this._windowMenuPatch = null;
@@ -188,8 +213,10 @@ export default class MutaExtension extends Extension {
     this._indicatorLabel = null;
     this._sidebar?.disable(isSessionLock);
     this._sidebar = null;
+    this._compositor?.setOverlayManager(null);
     this._compositor?.disable(isSessionLock);
     this._compositor = null;
+    this._overlays?.setOnOverlayChanged(null);
     this._overlays?.disable();
     this._overlays = null;
     this._daemon?.destroy();
@@ -206,8 +233,9 @@ export default class MutaExtension extends Extension {
       this._sidebar?.cycleWindowOwnerViaHandover();
     });
     Main.wm.addKeybinding('emergency-stop', this._settings, Meta.KeyBindingFlags.NONE, mode, () => {
-      this._compositor?.EmergencyResetSeat();
-      Main.notify('Muta Emergency Stop', 'AI seat1 input stopped immediately.');
+      this._compositor?.emergencyResetSeat();
+      this._daemon?.stopAllChats().catch(() => {});
+      Main.notify('Muta Emergency Stop', 'AI seat1 input and all active chat tasks stopped immediately.');
     });
   }
 

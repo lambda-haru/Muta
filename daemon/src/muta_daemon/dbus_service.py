@@ -31,6 +31,7 @@ from .chat_store import ChatStore
 from .compositor_client import COMPOSITOR_BUS_NAME, COMPOSITOR_IFACE, COMPOSITOR_OBJ_PATH, CompositorClient
 from .console import ConsoleManager
 from .errors import (
+    ERR_APPROVAL_REQUIRED,
     ERR_BACKEND_UNAVAILABLE,
     ERR_INVALID_ARGUMENT,
     ERR_PAUSED_BY_USER,
@@ -43,11 +44,15 @@ from .instructions import (
     compose_prompt,
     driver_kind_for,
     get_builtin_system_prompt,
+    resolve_autonomous_mode,
+    resolve_overlay_allowed,
 )
+from .overlay import InMemoryOverlayStore, normalize_overlay_items
 from .policy import PolicyEngine, format_shortcut_keys, is_hard_protected_app
 from .power import PowerManager
 from .sandbox_app import SandboxAppManager
 from .text_edit import apply_window_text_edits, slice_and_number_text, verify_pasted_text
+from .thread_orchestrator import ChatThreadOrchestrator, thread_console_session_id
 from .watchdog import AgentWatchdog
 
 DAEMON_BUS_NAME = "org.muta.AiDesktop.Daemon"
@@ -131,6 +136,24 @@ DAEMON_INTROSPECTION_XML = f"""
       <arg type='s' name='result_json' direction='out'/>
     </method>
 
+    <!-- Transparent Window Overlays -->
+    <method name='SetWindowOverlay'>
+      <arg type='t' name='window_id' direction='in'/>
+      <arg type='s' name='mode' direction='in'/>
+      <arg type='s' name='items_json' direction='in'/>
+      <arg type='i' name='ttl_ms' direction='in'/>
+      <arg type='s' name='result_json' direction='out'/>
+    </method>
+    <method name='ClearWindowOverlay'>
+      <arg type='t' name='window_id' direction='in'/>
+      <arg type='as' name='item_ids' direction='in'/>
+      <arg type='s' name='result_json' direction='out'/>
+    </method>
+    <method name='ListWindowOverlays'>
+      <arg type='t' name='window_id' direction='in'/>
+      <arg type='s' name='result_json' direction='out'/>
+    </method>
+
     <!-- Dedicated Console (bwrap + PTY) -->
     <method name='ConsoleExec'>
       <arg type='s' name='session_id' direction='in'/>
@@ -200,6 +223,68 @@ DAEMON_INTROSPECTION_XML = f"""
     <method name='SubmitChat'>
       <arg type='s' name='text' direction='in'/>
       <arg type='at' name='attached_window_ids' direction='in'/>
+    </method>
+    <method name='SubmitChatToThread'>
+      <arg type='s' name='thread_id' direction='in'/>
+      <arg type='s' name='text' direction='in'/>
+      <arg type='at' name='attached_window_ids' direction='in'/>
+      <arg type='s' name='conflict_mode' direction='in'/>
+      <arg type='s' name='result_json' direction='out'/>
+    </method>
+    <method name='QueueChatMessage'>
+      <arg type='s' name='thread_id' direction='in'/>
+      <arg type='s' name='text' direction='in'/>
+      <arg type='s' name='result_json' direction='out'/>
+    </method>
+    <method name='CancelQueuedMessage'>
+      <arg type='s' name='thread_id' direction='in'/>
+      <arg type='s' name='item_id' direction='in'/>
+      <arg type='b' name='ok' direction='out'/>
+    </method>
+    <method name='SteerChatThread'>
+      <arg type='s' name='thread_id' direction='in'/>
+      <arg type='s' name='item_id' direction='in'/>
+      <arg type='b' name='ok' direction='out'/>
+    </method>
+    <method name='StopChatThread'>
+      <arg type='s' name='thread_id' direction='in'/>
+      <arg type='b' name='ok' direction='out'/>
+    </method>
+    <method name='StopAllChats'>
+      <arg type='u' name='stopped_count' direction='out'/>
+    </method>
+    <method name='GetThreadRuntimeStates'>
+      <arg type='s' name='states_json' direction='out'/>
+    </method>
+    <method name='SetChatPinned'>
+      <arg type='s' name='thread_id' direction='in'/>
+      <arg type='b' name='pinned' direction='in'/>
+      <arg type='b' name='ok' direction='out'/>
+    </method>
+    <method name='GetChatThreadMessages'>
+      <arg type='s' name='thread_id' direction='in'/>
+      <arg type='i' name='before_index' direction='in'/>
+      <arg type='u' name='limit' direction='in'/>
+      <arg type='s' name='page_json' direction='out'/>
+    </method>
+    <method name='PruneExpiredChatThreads'>
+      <arg type='as' name='deleted_ids' direction='out'/>
+    </method>
+    <method name='AskUser'>
+      <arg type='s' name='thread_id' direction='in'/>
+      <arg type='s' name='payload_json' direction='in'/>
+      <arg type='s' name='response_json' direction='out'/>
+    </method>
+    <method name='ResolveUserQuestion'>
+      <arg type='s' name='question_id' direction='in'/>
+      <arg type='s' name='response_json' direction='in'/>
+      <arg type='b' name='ok' direction='out'/>
+    </method>
+    <method name='ReportAgentProgress'>
+      <arg type='s' name='thread_id' direction='in'/>
+      <arg type='s' name='message' direction='in'/>
+      <arg type='s' name='kind' direction='in'/>
+      <arg type='b' name='ok' direction='out'/>
     </method>
     <method name='SetAgentDriver'>
       <arg type='s' name='driver_name' direction='in'/>
@@ -330,6 +415,14 @@ DAEMON_INTROSPECTION_XML = f"""
       <arg type='b' name='paused' direction='in'/>
       <arg type='b' name='ok' direction='out'/>
     </method>
+    <method name='SetSessionLocked'>
+      <arg type='b' name='locked' direction='in'/>
+      <arg type='b' name='ok' direction='out'/>
+    </method>
+    <method name='GetSessionState'>
+      <arg type='b' name='session_locked' direction='out'/>
+      <arg type='b' name='headless_fallback_active' direction='out'/>
+    </method>
     <method name='LaunchApp'>
       <arg type='s' name='app_id' direction='in'/>
       <arg type='s' name='command' direction='in'/>
@@ -344,6 +437,24 @@ DAEMON_INTROSPECTION_XML = f"""
     <method name='Heartbeat'>
       <arg type='s' name='lease_id' direction='in'/>
     </method>
+    <method name='BindConnectionToken'>
+      <arg type='s' name='thread_token' direction='in'/>
+      <arg type='b' name='ok' direction='out'/>
+    </method>
+    <method name='AccessUserClipboard'>
+      <arg type='s' name='action' direction='in'/>
+      <arg type='s' name='text' direction='in'/>
+      <arg type='s' name='thread_token' direction='in'/>
+      <arg type='s' name='result_json' direction='out'/>
+    </method>
+    <method name='WindowHostClipboardAction'>
+      <arg type='t' name='window_id' direction='in'/>
+      <arg type='s' name='action' direction='in'/>
+      <arg type='s' name='text' direction='in'/>
+      <arg type='b' name='select_all' direction='in'/>
+      <arg type='s' name='thread_token' direction='in'/>
+      <arg type='s' name='result_json' direction='out'/>
+    </method>
 
     <signal name='PolicyChanged'>
       <arg type='s' name='policy_json'/>
@@ -355,6 +466,19 @@ DAEMON_INTROSPECTION_XML = f"""
       <arg type='s' name='role'/>
       <arg type='s' name='text'/>
       <arg type='s' name='meta_json'/>
+    </signal>
+    <signal name='ThreadStateChanged'>
+      <arg type='s' name='thread_id'/>
+      <arg type='s' name='state_json'/>
+    </signal>
+    <signal name='UserQuestionRequested'>
+      <arg type='s' name='question_id'/>
+      <arg type='s' name='thread_id'/>
+      <arg type='s' name='payload_json'/>
+    </signal>
+    <signal name='UserQuestionResolved'>
+      <arg type='s' name='question_id'/>
+      <arg type='s' name='thread_id'/>
     </signal>
     <signal name='BoostStateChanged'>
       <arg type='b' name='active'/>
@@ -379,13 +503,26 @@ class PendingApproval:
 
 
 class _AutoCaptureBackend:
-    """Uses Layer 1/2 Mutter memfd capture when Compositor is available, else fallback mock."""
+    """Uses Layer 1/2 Mutter memfd capture when Compositor is available, else fallback mock (headless tests only)."""
 
-    def __init__(self, compositor_getter: Any, fallback: FallbackMockCaptureBackend) -> None:
+    def __init__(
+        self,
+        compositor_getter: Any,
+        fallback: FallbackMockCaptureBackend,
+        headless_allowed_getter: Any = None,
+        session_locked_getter: Any = None,
+    ) -> None:
         self._get_compositor = compositor_getter
         self._fallback = fallback
+        self._headless_allowed = headless_allowed_getter
+        self._session_locked = session_locked_getter
 
     def capture(self, window_id: int, crop: dict | None = None) -> RawFrame:
+        if self._session_locked is not None and self._session_locked():
+            raise MutaError(
+                ERR_PAUSED_BY_USER,
+                "ERR_PAUSED_BY_USER: Desktop session is locked",
+            )
         comp: CompositorClient = self._get_compositor()
         if comp.is_available():
             try:
@@ -393,6 +530,12 @@ class _AutoCaptureBackend:
             except MutaError as exc:
                 if exc.code != ERR_BACKEND_UNAVAILABLE:
                     raise
+                return self._fallback.capture(window_id, crop=crop)
+        if self._headless_allowed is not None and not self._headless_allowed():
+            raise MutaError(
+                ERR_BACKEND_UNAVAILABLE,
+                "ERR_BACKEND_UNAVAILABLE: Window capture backend unavailable (session locked or compositor offline)",
+            )
         return self._fallback.capture(window_id, crop=crop)
 
 
@@ -410,6 +553,7 @@ _PRIVILEGED_DBUS_METHODS: frozenset[str] = frozenset({
     "SetAllowedDirs",
     "ResolveApproval",
     "SetBoostState",
+    "SetSessionLocked",
     "SetGeminiApiKey",
     "SetProviderApiKey",
     "OpenSettings",
@@ -422,11 +566,22 @@ _PRIVILEGED_DBUS_METHODS: frozenset[str] = frozenset({
     "LaunchSandboxedApp",
     "CloseSandbox",
     "SubmitChat",
+    "SubmitChatToThread",
+    "QueueChatMessage",
+    "CancelQueuedMessage",
+    "SteerChatThread",
     "StopChat",
+    "StopChatThread",
+    "StopAllChats",
+    "GetThreadRuntimeStates",
     "ResetChatSession",
     "CreateChatThread",
     "SelectChatThread",
     "DeleteChatThread",
+    "SetChatPinned",
+    "GetChatThreadMessages",
+    "PruneExpiredChatThreads",
+    "ResolveUserQuestion",
     "SetChatWindows",
     "SetChatInstructions",
     "GetInstructions",
@@ -481,6 +636,7 @@ class MutaDaemonService:
         chat_store_path: Path | None = None,
         use_bwrap: bool = True,
         enforce_dbus_caller_auth: bool = True,
+        allow_headless_fallback: bool = False,
     ) -> None:
         self.policy = policy or PolicyEngine()
         self.instructions = instructions or InstructionsEngine(
@@ -498,6 +654,9 @@ class MutaDaemonService:
         )
         self._boost_active = False
         self._boost_paused = False
+        self._session_locked = False
+        self._compositor_ever_seen = False
+        self._allow_headless_fallback = bool(allow_headless_fallback)
         self._enforce_dbus_caller_auth = enforce_dbus_caller_auth
         self.console.set_extra_dirs_provider(self._console_extra_dirs)
         self.console.set_use_bwrap_provider(self._console_use_bwrap)
@@ -507,8 +666,14 @@ class MutaDaemonService:
         self.agents = AgentDriverRegistry(use_bwrap=use_bwrap)
         self.compositor = CompositorClient()
         self.capture = CaptureService(
-            _AutoCaptureBackend(lambda: self.compositor, FallbackMockCaptureBackend())
+            _AutoCaptureBackend(
+                lambda: self.compositor,
+                FallbackMockCaptureBackend(),
+                headless_allowed_getter=self._is_headless_fallback_active,
+                session_locked_getter=lambda: self._session_locked,
+            )
         )
+        self.overlays = InMemoryOverlayStore()
         self.power = PowerManager(self.audit, on_prepare_for_sleep=self._on_prepare_for_sleep)
         self.watchdog = AgentWatchdog(self.audit, self.compositor)
 
@@ -516,8 +681,32 @@ class MutaDaemonService:
         self._reg_id: int = 0
         self._owner_id: int = 0
         self._signal_sub_ids: list[int] = []
+        self._ttl_timer_id: int = 0
         self._pending_approvals: dict[str, PendingApproval] = {}
         self._approval_lock = threading.Lock()
+        self._seat1_lock = threading.RLock()
+        self._sender_pid_cache: dict[str, int] = {}
+        self._sender_thread_bindings: dict[str, tuple[str, str]] = {}
+        self._sender_cache_lock = threading.Lock()
+
+        self.orchestrator = ChatThreadOrchestrator(
+            policy=self.policy,
+            instructions=self.instructions,
+            chats=self.chats,
+            agents=self.agents,
+            compositor_getter=lambda: self.compositor,
+            boost_state_getter=lambda: (self._boost_active, self._boost_paused),
+            desktop_blocked_getter=self._is_desktop_gui_blocked,
+            tool_executor_factory=lambda tid: (
+                lambda tool_name, tool_args, _tid=tid: self._execute_agent_tool(
+                    tool_name, tool_args, thread_id=_tid
+                )
+            ),
+            emit_chat_message=self._emit_chat_message,
+            emit_thread_state=self._emit_thread_state_changed,
+            emit_question_requested=self._emit_user_question_requested,
+            emit_question_resolved=self._emit_user_question_resolved,
+        )
 
         self.policy.add_listener(self._emit_policy_changed)
         self.policy.add_listener(self._sync_agent_from_policy)
@@ -529,6 +718,8 @@ class MutaDaemonService:
             drv = self.agents.get(api_name)
             if drv is not None and hasattr(drv, "set_tool_executor"):
                 drv.set_tool_executor(self._execute_agent_tool)
+        # Initial inactivity TTL cleanup on startup
+        self._prune_expired_chats()
 
     def _console_extra_dirs(self) -> list[tuple[str, str]]:
         mounts = list(self.sandbox_apps.active_mounts())
@@ -541,12 +732,732 @@ class MutaDaemonService:
             return False
         return True
 
+    def _compositor_live(self) -> bool:
+        avail = self.compositor.is_available()
+        if avail:
+            self._compositor_ever_seen = True
+        return bool(avail and not self._session_locked)
+
+    def _is_headless_fallback_active(self) -> bool:
+        return bool(
+            self._allow_headless_fallback
+            and not self._session_locked
+            and not self._compositor_ever_seen
+        )
+
+    def _is_desktop_gui_blocked(self) -> bool:
+        if self._session_locked:
+            return True
+        if self._compositor_live():
+            return False
+        return not self._is_headless_fallback_active()
+
+    def set_session_locked(self, locked: bool, *, source: str = "compositor") -> None:
+        prev = self._session_locked
+        self._session_locked = bool(locked)
+        if source == "compositor":
+            self._compositor_ever_seen = True
+        if prev != self._session_locked:
+            self.audit.log(
+                "session",
+                "lock_changed",
+                "allow",
+                actor="system",
+                detail={"locked": self._session_locked, "source": source},
+            )
+        self.orchestrator.notify_window_or_boost_changed()
+
+    def _require_compositor_or_headless(self, *, action_label: str, window_id: int = 0) -> bool:
+        """Return True if live Compositor is ready; False if explicit headless test mode; else fail-close (SEC-14)."""
+        if self._compositor_live():
+            return True
+        if self._session_locked or self._compositor_ever_seen:
+            self.audit.log(
+                "gui",
+                action_label,
+                "deny",
+                detail={"window_id": window_id, "reason": "session_locked"},
+            )
+            raise MutaError(
+                ERR_PAUSED_BY_USER,
+                "ERR_PAUSED_BY_USER: Desktop session is locked or compositor is unavailable",
+            )
+        if not self._allow_headless_fallback:
+            self.audit.log(
+                "gui",
+                action_label,
+                "deny",
+                detail={"window_id": window_id, "reason": "compositor_unavailable"},
+            )
+            raise MutaError(
+                ERR_BACKEND_UNAVAILABLE,
+                "ERR_BACKEND_UNAVAILABLE: Compositor service is unavailable",
+            )
+        return False
+
+    def _collect_excluded_a11y_windows(self, target_window_id: int = 0) -> list[dict[str, Any]]:
+        """Collect all non-readable, denied, or protected windows so AT-SPI2 never falls back to them (SEC-09/SEC-13/SEC-18)."""
+        if not self._compositor_live():
+            return []
+        excluded: list[dict[str, Any]] = []
+        seen_ids: set[int] = set()
+        privacy_ids = self.orchestrator.handoff_privacy_window_ids()
+        for w in self.compositor.list_excluded_windows():
+            wid = int(w.get("id") or 0)
+            if wid > 0 and wid == target_window_id and wid not in privacy_ids:
+                continue
+            if wid > 0:
+                seen_ids.add(wid)
+            raw_geom = w.get("geometry")
+            geom = [int(v) for v in raw_geom] if isinstance(raw_geom, (list, tuple)) and len(raw_geom) == 4 else None
+            excluded.append({
+                "id": wid,
+                "pid": int(w.get("pid") or 0),
+                "title": str(w.get("title") or ""),
+                "app_id": str(w.get("app_id") or ""),
+                "geometry": geom,
+            })
+        for w in self.compositor.list_windows():
+            wid = int(w.get("id") or 0)
+            if (wid > 0 and wid == target_window_id and wid not in privacy_ids) or (wid > 0 and wid in seen_ids):
+                continue
+            app_id = str(w.get("app_id") or "")
+            owner = str(w.get("owner") or "OWNER_USER")
+            readable = bool(w.get("readable", False))
+            if (
+                (wid > 0 and wid in privacy_ids)
+                or is_hard_protected_app(app_id)
+                or (
+                    self.policy.evaluate(
+                        "window.read",
+                        {"app_id": app_id, "owner": owner, "readable": readable},
+                    ).decision
+                    == "deny"
+                )
+            ):
+                raw_geom = w.get("geometry")
+                geom = (
+                    [int(v) for v in raw_geom]
+                    if isinstance(raw_geom, (list, tuple)) and len(raw_geom) == 4
+                    else None
+                )
+                excluded.append({
+                    "id": wid,
+                    "pid": int(w.get("pid") or 0),
+                    "title": str(w.get("title") or ""),
+                    "app_id": app_id,
+                    "geometry": geom,
+                })
+        return excluded
+
+    def _get_sender_pid(self, sender: str) -> int:
+        if not sender or self._conn is None:
+            return 0
+        with self._sender_cache_lock:
+            cached = self._sender_pid_cache.get(sender)
+        if cached is not None:
+            return cached
+        pid = 0
+        try:
+            res = self._conn.call_sync(
+                "org.freedesktop.DBus",
+                "/org/freedesktop/DBus",
+                "org.freedesktop.DBus",
+                "GetConnectionUnixProcessID",
+                GLib.Variant("(s)", (sender,)),
+                GLib.VariantType("(u)"),
+                Gio.DBusCallFlags.NONE,
+                1000,
+                None,
+            )
+            if res is not None:
+                pid = int(res.unpack()[0])
+        except Exception:
+            pid = 0
+        if pid > 0:
+            with self._sender_cache_lock:
+                self._sender_pid_cache[sender] = pid
+        return pid
+
+    def _resolve_caller_thread(self, sender: str, explicit_token: Any = None) -> str | None:
+        """Resolve verified thread_id for a D-Bus caller via xdg-dbus-proxy PID or MUTA_THREAD_TOKEN (SEC-17)."""
+        proxy_tid: str | None = None
+        peer_pid = self._get_sender_pid(sender)
+        if peer_pid > 0:
+            with self.orchestrator._lock:
+                proxy_tid = self.orchestrator._active_proxies.get(peer_pid)
+
+        tok = str(explicit_token or "").strip()
+        if tok:
+            tok_tid = self.orchestrator.resolve_thread_token(tok)
+            if tok_tid is None:
+                self.audit.log(
+                    "dbus_auth",
+                    "thread_token",
+                    "deny",
+                    detail={"sender": sender, "reason": "invalid_or_expired_token"},
+                )
+                raise MutaError(
+                    ERR_PERMISSION_DENIED,
+                    "ERR_PERMISSION_DENIED: Invalid or expired MUTA_THREAD_TOKEN",
+                )
+            if proxy_tid and tok_tid != proxy_tid:
+                self.audit.log(
+                    "dbus_auth",
+                    "thread_token",
+                    "deny",
+                    detail={"sender": sender, "reason": "proxy_token_mismatch"},
+                )
+                raise MutaError(
+                    ERR_PERMISSION_DENIED,
+                    "ERR_PERMISSION_DENIED: MUTA_THREAD_TOKEN does not match sandbox proxy",
+                )
+            return tok_tid
+
+        if proxy_tid:
+            return proxy_tid
+
+        if sender:
+            with self._sender_cache_lock:
+                bound = self._sender_thread_bindings.get(sender)
+            if bound is not None:
+                b_tid, b_tok = bound
+                resolved = self.orchestrator.resolve_thread_token(b_tok)
+                if resolved == b_tid:
+                    return b_tid
+                # Token expired after thread finished; fail-close stale bound connection
+                self.audit.log(
+                    "dbus_auth",
+                    "bound_thread_token",
+                    "deny",
+                    detail={"sender": sender, "reason": "expired_bound_token"},
+                )
+                raise MutaError(
+                    ERR_PERMISSION_DENIED,
+                    "ERR_PERMISSION_DENIED: Bound thread token has expired",
+                )
+        return None
+
+    def _ensure_window_access(
+        self,
+        thread_id: str | None,
+        window_id: int,
+        *,
+        write: bool,
+        action_label: str,
+    ) -> None:
+        ok, reason = self.orchestrator.authorize_window_access(thread_id, window_id, write=write)
+        if not ok:
+            self.audit.log(
+                "gui",
+                action_label,
+                "deny",
+                detail={"window_id": window_id, "thread_id": thread_id or "", "reason": reason},
+            )
+            raise MutaError(ERR_PERMISSION_DENIED, f"ERR_PERMISSION_DENIED: {reason}")
+
+    def _ensure_console_access(self, thread_id: str | None, session_id: str, *, action_label: str) -> None:
+        ok, reason = self.orchestrator.authorize_console_session(thread_id, session_id)
+        if not ok:
+            self.audit.log(
+                "console",
+                action_label,
+                "deny",
+                detail={"session_id": session_id, "thread_id": thread_id or "", "reason": reason},
+            )
+            raise MutaError(ERR_PERMISSION_DENIED, f"ERR_PERMISSION_DENIED: {reason}")
+
+    def _filter_console_sessions(self, thread_id: str | None) -> list[dict[str, Any]]:
+        sessions = self.console.list_sessions()
+        tid = (thread_id or "").strip()
+        if not tid:
+            return sessions
+        allowed_sid = thread_console_session_id(tid)
+        return [
+            s
+            for s in sessions
+            if not str(s.get("session_id") or "").startswith("thread_")
+            or str(s.get("session_id") or "") == allowed_sid
+        ]
+
+    def _cancel_all_pending_approvals(self) -> None:
+        with self._approval_lock:
+            items = list(self._pending_approvals.values())
+            self._pending_approvals.clear()
+        for pending in items:
+            pending.approved = False
+            pending.options = {"cancelled": "true"}
+            pending.event.set()
+
+    def _ensure_user_clipboard_approved(
+        self,
+        *,
+        mode: str,
+        summary: str,
+        thread_id: str | None = None,
+        window_id: int = 0,
+    ) -> None:
+        """Enforce explicit user approval ('今回のみ許可' / 'このスレッド中は許可') before any seat0 St.Clipboard access (SEC-19)."""
+        pol_act = "gui.clipboard_write" if mode in ("write", "set", "paste") else "gui.clipboard_read"
+        ev = self.policy.evaluate(pol_act, {})
+        if ev.decision == "deny":
+            self.audit.log("gui", "user_clipboard", "deny", detail={"mode": mode, "reason": ev.reason})
+            raise MutaError(ERR_PERMISSION_DENIED, f"ERR_PERMISSION_DENIED: {ev.reason}")
+
+        if thread_id and self.orchestrator.is_user_clipboard_approved_for_thread(thread_id):
+            return
+
+        if not self._compositor_live():
+            self.audit.log("gui", "user_clipboard", "ask", detail={"mode": mode, "reason": "compositor_offline"})
+            raise MutaError(
+                ERR_APPROVAL_REQUIRED,
+                "ERR_APPROVAL_REQUIRED: Accessing user clipboard requires interactive user approval",
+            )
+
+        cancel_ev = self.orchestrator.get_active_cancel_event(thread_id)
+        approved, opts = self._call_approval_sync(
+            "gui.user_clipboard",
+            summary,
+            {
+                "mode": mode,
+                "window_id": str(window_id) if window_id > 0 else "",
+                "allow_thread_option": "true",
+                "has_thread": "true" if thread_id else "false",
+            },
+            timeout_ms=60000,
+            cancel_event=cancel_ev,
+        )
+        if not approved:
+            self.audit.log(
+                "gui",
+                "user_clipboard",
+                "deny",
+                detail={"mode": mode, "window_id": window_id, "reason": "User denied"},
+            )
+            raise MutaError(
+                ERR_PERMISSION_DENIED,
+                "ERR_PERMISSION_DENIED: User denied access to user clipboard",
+            )
+        if thread_id and str(opts.get("scope") or "").strip().lower() == "thread":
+            self.orchestrator.set_user_clipboard_approved_for_thread(thread_id, True)
+
+    def _handle_access_user_clipboard(
+        self,
+        action: str,
+        text: str = "",
+        *,
+        thread_id: str | None = None,
+    ) -> dict[str, Any]:
+        norm = (action or "read").strip().lower()
+        is_write = norm in ("write", "set")
+        self._require_compositor_or_headless(
+            action_label="user_clipboard.write" if is_write else "user_clipboard.read"
+        )
+        summary = (
+            "ユーザーのクリップボード (seat0) への書き込みを許可しますか？"
+            if is_write
+            else "ユーザーのクリップボード (seat0) の読み取りを許可しますか？"
+        )
+        self._ensure_user_clipboard_approved(
+            mode="write" if is_write else "read",
+            summary=summary,
+            thread_id=thread_id,
+        )
+        if is_write:
+            if self._compositor_live():
+                self.compositor.set_user_clipboard(text)
+            self.audit.log(
+                "gui",
+                "user_clipboard.write",
+                "allow",
+                detail={"bytes": len(text.encode("utf-8")), "thread_id": thread_id or ""},
+            )
+            return {"ok": True, "scope": "user", "bytes": len(text.encode("utf-8"))}
+
+        val = self.compositor.get_user_clipboard() if self._compositor_live() else ""
+        self.audit.log(
+            "gui",
+            "user_clipboard.read",
+            "allow",
+            detail={"bytes": len(val.encode("utf-8")), "thread_id": thread_id or ""},
+        )
+        return {"text": val, "scope": "user"}
+
+    def _handle_window_host_clipboard(
+        self,
+        window_id: int,
+        action: str,
+        text: str = "",
+        select_all: bool = False,
+        *,
+        thread_id: str | None = None,
+    ) -> dict[str, Any]:
+        wid = int(window_id)
+        norm = (action or "copy").strip().lower()
+        is_paste = norm in ("paste", "commit", "write")
+        comp_avail = self._require_compositor_or_headless(
+            action_label=f"xwayland_clipboard.{norm}", window_id=wid
+        )
+        self._ensure_window_access(thread_id, wid, write=True, action_label=f"xwayland_clipboard.{norm}")
+        win_meta = self.compositor.get_window_by_id(wid) if comp_avail else None
+        if comp_avail and win_meta is None:
+            raise MutaError(ERR_PERMISSION_DENIED, f"Window {wid} is not accessible to AI")
+        app_id = str(win_meta.get("app_id") or "") if win_meta else ""
+        win_title = str(win_meta.get("title") or app_id or f"#{wid}") if win_meta else f"#{wid}"
+        owner = str(win_meta.get("owner") or "OWNER_AI") if win_meta else "OWNER_AI"
+        readable = bool(win_meta.get("readable", True)) if win_meta else True
+
+        if not is_paste:
+            self._enforce_window_read_policy(
+                wid, app_id, owner, readable, action_label="xwayland_clipboard.copy"
+            )
+        self._check_agent_input_target(wid, action_label=f"xwayland_clipboard.{norm}", thread_id=thread_id)
+
+        summary = (
+            f"X11ウィンドウ「{win_title[:36]}」への貼り付けのため、一時的なクリップボード退避・復元を許可しますか？"
+            if is_paste
+            else f"X11ウィンドウ「{win_title[:36]}」からのテキスト取得のため、一時的なクリップボード退避・復元を許可しますか？"
+        )
+        self._ensure_user_clipboard_approved(
+            mode="paste" if is_paste else "copy",
+            summary=summary,
+            thread_id=thread_id,
+            window_id=wid,
+        )
+
+        with self._seat1_lock:
+            self._ensure_window_access(thread_id, wid, write=True, action_label=f"xwayland_clipboard.{norm}")
+            if is_paste:
+                self.compositor.commit_text_host_clipboard(wid, text)
+                self.audit.log(
+                    "gui",
+                    "xwayland_clipboard.paste",
+                    "allow",
+                    detail={"window_id": wid, "chars": len(text), "thread_id": thread_id or ""},
+                )
+                return {"ok": True}
+            copied = self.compositor.copy_text_from_window_host_clipboard(wid, select_all=select_all)
+            self.audit.log(
+                "gui",
+                "xwayland_clipboard.copy",
+                "allow",
+                detail={"window_id": wid, "select_all": select_all, "chars": len(copied), "thread_id": thread_id or ""},
+            )
+            return {"text": copied}
+
+    def _commit_window_text_for_agent(self, wid: int, text: str, *, thread_id: str | None = None) -> None:
+        try:
+            with self._seat1_lock:
+                self.compositor.commit_text(wid, text)
+        except MutaError as exc:
+            if exc.code != ERR_APPROVAL_REQUIRED:
+                raise
+            self._handle_window_host_clipboard(wid, "paste", text, False, thread_id=thread_id)
+
+    def _copy_window_text_for_agent(
+        self, wid: int, *, select_all: bool = False, thread_id: str | None = None
+    ) -> str:
+        try:
+            with self._seat1_lock:
+                return self.compositor.copy_text_from_window(wid, select_all=select_all)
+        except MutaError as exc:
+            if exc.code != ERR_APPROVAL_REQUIRED:
+                raise
+            res = self._handle_window_host_clipboard(wid, "copy", "", select_all, thread_id=thread_id)
+            return str(res.get("text") or "")
+
+    def _effective_overlay_allowed(self, thread_id: str | None = None) -> bool:
+        default_allowed = bool(self.policy.config.windows.ai_overlay_default)
+        tdict = self.chats.get_thread(thread_id)
+        if tdict is None:
+            return default_allowed
+        tinst = ChatThreadInstructions.from_dict(tdict.get("instructions"), strict=False)
+        return resolve_overlay_allowed(default_allowed, tinst)
+
+    def _validate_overlay_image_path(self, target: Path) -> None:
+        """Enforce filesystem sandbox & sensitive-$HOME masking when loading an overlay image from disk."""
+        resolved = target.resolve(strict=False)
+        cfg = self.policy.config
+        home_resolved = Path.home().resolve()
+
+        # Always protect Muta's own secrets directory even in unrestricted Boost mode
+        muta_secrets = (home_resolved / ".config" / "muta" / "secrets").resolve(strict=False)
+        if resolved == muta_secrets or muta_secrets in resolved.parents:
+            raise MutaError(ERR_PERMISSION_DENIED, f"Access to protected path '{resolved}' is denied")
+
+        if self._boost_active and cfg.boost.sandbox_mode == "unrestricted":
+            return
+
+        if cfg.windows.mask_sensitive_home_dirs:
+            for rel in cfg.windows.sensitive_home_dirs:
+                rel_clean = rel.strip().lstrip("/")
+                if not rel_clean:
+                    continue
+                sp = (home_resolved / rel_clean).resolve(strict=False)
+                if resolved == sp or sp in resolved.parents:
+                    raise MutaError(
+                        ERR_PERMISSION_DENIED,
+                        f"Access to masked sensitive path '{resolved}' is denied",
+                    )
+
+        ev = self.policy.evaluate("console.path", {"path": str(resolved), "write": False})
+        if ev.decision == "deny":
+            raise MutaError(ERR_PERMISSION_DENIED, ev.reason)
+        if ev.decision == "allow":
+            return
+
+        for extra_dir, _mode in self._console_extra_dirs():
+            ep = Path(os.path.expanduser(extra_dir)).resolve(strict=False)
+            if resolved == ep or ep in resolved.parents:
+                return
+
+        raise MutaError(
+            ERR_PERMISSION_DENIED,
+            f"Image path '{resolved}' is outside allowed directories; use image_base64/svg or an allowed folder",
+        )
+
+    def _enforce_overlay_permission(
+        self,
+        window_id: int,
+        *,
+        require_enabled: bool,
+        action_label: str,
+        thread_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Validate window visibility, hard-protected apps, and overlay toggle."""
+        comp_avail = self._require_compositor_or_headless(
+            action_label=action_label, window_id=window_id
+        )
+        if window_id > 0:
+            self._ensure_window_access(
+                thread_id,
+                window_id,
+                write=require_enabled or action_label in ("overlay.remove", "overlay.clear"),
+                action_label=action_label,
+            )
+        win_meta = self.compositor.get_window_by_id(window_id) if (comp_avail and window_id > 0) else None
+        if comp_avail and window_id > 0 and win_meta is None:
+            self.audit.log("gui", action_label, "deny", detail={"window_id": window_id, "reason": "window_not_readable"})
+            raise MutaError(ERR_PERMISSION_DENIED, f"Window {window_id} is not visible to AI")
+
+        app_id = str(win_meta.get("app_id") or "") if win_meta else ""
+        owner = str(win_meta.get("owner") or "OWNER_AI") if win_meta else "OWNER_AI"
+        readable = bool(win_meta.get("readable", True)) if win_meta else True
+
+        if require_enabled:
+            overlay_enabled = self._effective_overlay_allowed(thread_id)
+            ev = self.policy.evaluate(
+                "gui.overlay",
+                {
+                    "app_id": app_id,
+                    "owner": owner,
+                    "readable": readable,
+                    "overlay_enabled": overlay_enabled,
+                },
+            )
+            if ev.decision == "deny":
+                self.audit.log(
+                    "gui",
+                    action_label,
+                    "deny",
+                    detail={"window_id": window_id, "app_id": app_id, "reason": ev.reason},
+                )
+                raise MutaError(ERR_PERMISSION_DENIED, ev.reason)
+            if ev.decision == "ask":
+                ok_appr, _ = self._request_approval_sync(
+                    "gui.overlay",
+                    f"Allow AI to draw transparent overlay on '{app_id or window_id}'?",
+                    {"window_id": window_id, "app_id": app_id, "reason": ev.reason},
+                )
+                if not ok_appr:
+                    self.audit.log(
+                        "gui",
+                        action_label,
+                        "deny",
+                        detail={"window_id": window_id, "app_id": app_id, "reason": "User denied"},
+                    )
+                    raise MutaError(ERR_PERMISSION_DENIED, "User denied window overlay")
+        elif window_id > 0:
+            ev = self.policy.evaluate(
+                "window.read",
+                {"app_id": app_id, "owner": owner, "readable": readable},
+            )
+            if ev.decision == "deny":
+                self.audit.log(
+                    "gui",
+                    action_label,
+                    "deny",
+                    detail={"window_id": window_id, "app_id": app_id, "reason": ev.reason},
+                )
+                raise MutaError(ERR_PERMISSION_DENIED, ev.reason)
+
+        return {"app_id": app_id, "owner": owner, "readable": readable}
+
+    def _handle_set_window_overlay(
+        self,
+        window_id: int,
+        mode: str,
+        raw_items: Any,
+        *,
+        ttl_ms: int | None = None,
+        thread_id: str | None = None,
+    ) -> dict[str, Any]:
+        wid = int(window_id)
+        if wid <= 0:
+            raise MutaError(ERR_INVALID_ARGUMENT, "window_id must be a positive integer for set/add")
+        norm_mode = str(mode or "set").strip().lower()
+        if norm_mode == "upsert":
+            norm_mode = "add"
+        if norm_mode not in ("set", "add"):
+            raise MutaError(ERR_INVALID_ARGUMENT, f"Invalid overlay mode '{mode}' (expected 'set' or 'add')")
+
+        meta = self._enforce_overlay_permission(
+            wid, require_enabled=True, action_label=f"overlay.{norm_mode}", thread_id=thread_id
+        )
+        default_ttl = int(ttl_ms) if (ttl_ms is not None and int(ttl_ms) > 0) else None
+        normalized = normalize_overlay_items(
+            raw_items,
+            default_ttl_ms=default_ttl,
+            path_validator=self._validate_overlay_image_path,
+        )
+
+        if self.compositor.is_available():
+            res = self.compositor.set_window_overlay(wid, norm_mode, json.dumps(normalized, ensure_ascii=False))
+        else:
+            res = self.overlays.set_items(wid, normalized, mode=norm_mode)
+
+        self.audit.log(
+            "gui",
+            f"overlay.{norm_mode}",
+            "allow",
+            detail={
+                "window_id": wid,
+                "app_id": meta["app_id"],
+                "item_count": len(normalized),
+                "types": sorted({str(it.get("type")) for it in normalized}),
+            },
+        )
+        return res
+
+    def _handle_clear_window_overlay(
+        self,
+        window_id: int,
+        item_ids: list[str] | None = None,
+        *,
+        thread_id: str | None = None,
+    ) -> dict[str, Any]:
+        wid = int(window_id)
+        if wid < 0:
+            raise MutaError(ERR_INVALID_ARGUMENT, "window_id must be >= 0")
+        clean_ids = [str(x).strip() for x in (item_ids or []) if str(x).strip()]
+
+        # SEC-17: If a thread calls ClearWindowOverlay(0), clear only windows writable by that thread
+        if wid == 0 and thread_id:
+            if self.compositor.is_available():
+                cleared_wins = 0
+                cleared_items = 0
+                for w in self.compositor.list_windows():
+                    cand_wid = int(w.get("id") or 0)
+                    if cand_wid <= 0:
+                        continue
+                    ok_w, _ = self.orchestrator.authorize_window_access(thread_id, cand_wid, write=True)
+                    if not ok_w:
+                        continue
+                    sub = self.compositor.clear_window_overlay(cand_wid, clean_ids)
+                    sub_cleared = int(sub.get("cleared_items") or 0)
+                    if sub_cleared > 0:
+                        cleared_wins += 1
+                        cleared_items += sub_cleared
+                res: dict[str, Any] = {
+                    "ok": True,
+                    "window_id": 0,
+                    "cleared_windows": cleared_wins,
+                    "cleared_items": cleared_items,
+                    "remaining_count": 0,
+                }
+            else:
+                res = self.overlays.clear(0, clean_ids)
+            self.audit.log(
+                "gui",
+                "overlay.remove" if clean_ids else "overlay.clear",
+                "allow",
+                detail={"window_id": 0, "thread_id": thread_id, "item_ids": clean_ids},
+            )
+            return res
+
+        meta = self._enforce_overlay_permission(
+            wid,
+            require_enabled=False,
+            action_label="overlay.remove" if clean_ids else "overlay.clear",
+            thread_id=thread_id,
+        )
+        if self.compositor.is_available():
+            res = self.compositor.clear_window_overlay(wid, clean_ids)
+        else:
+            res = self.overlays.clear(wid, clean_ids)
+        self.audit.log(
+            "gui",
+            "overlay.remove" if clean_ids else "overlay.clear",
+            "allow",
+            detail={"window_id": wid, "app_id": meta["app_id"], "item_ids": clean_ids},
+        )
+        return res
+
+    def _handle_list_window_overlays(
+        self, window_id: int = 0, *, thread_id: str | None = None
+    ) -> dict[str, Any]:
+        wid = int(window_id)
+        if wid < 0:
+            raise MutaError(ERR_INVALID_ARGUMENT, "window_id must be >= 0")
+        if wid > 0:
+            self._enforce_overlay_permission(
+                wid, require_enabled=False, action_label="overlay.list", thread_id=thread_id
+            )
+        if self.compositor.is_available():
+            res = self.compositor.list_window_overlays(wid)
+        else:
+            res = self.overlays.list_overlays(wid)
+        if wid == 0 and isinstance(res.get("windows"), list):
+            filtered_wins = []
+            for entry in res["windows"]:
+                ewid = int(entry.get("window_id") or 0)
+                ok_r, _ = self.orchestrator.authorize_window_access(thread_id, ewid, write=False)
+                if ok_r:
+                    filtered_wins.append(entry)
+            res["windows"] = filtered_wins
+        res["overlay_allowed"] = self._effective_overlay_allowed(thread_id)
+        return res
+
+    def _call_approval_sync(
+        self,
+        category: str,
+        summary: str,
+        detail: dict[str, Any],
+        *,
+        timeout_ms: int = 60000,
+        cancel_event: threading.Event | None = None,
+    ) -> tuple[bool, dict[str, Any]]:
+        if cancel_event is not None:
+            try:
+                return self._request_approval_sync(
+                    category,
+                    summary,
+                    detail,
+                    timeout_ms=timeout_ms,
+                    cancel_event=cancel_event,
+                )
+            except TypeError:
+                pass
+        return self._request_approval_sync(category, summary, detail, timeout_ms=timeout_ms)
+
     def _request_approval_sync(
         self,
         category: str,
         summary: str,
         detail: dict[str, Any],
         timeout_ms: int = 60000,
+        *,
+        cancel_event: threading.Event | None = None,
     ) -> tuple[bool, dict[str, Any]]:
         req_id = f"req_{uuid.uuid4().hex[:10]}"
         pending = PendingApproval(req_id)
@@ -556,9 +1467,19 @@ class MutaDaemonService:
         if self.compositor.is_available():
             self.compositor.show_approval_request(req_id, category, summary, detail)
         wait_sec = max(1.0, (timeout_ms or 60000) / 1000.0)
-        pending.event.wait(timeout=wait_sec)
+        deadline = time.monotonic() + wait_sec
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                break
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                break
+            if pending.event.wait(timeout=min(rem, 0.2)):
+                break
         with self._approval_lock:
             self._pending_approvals.pop(req_id, None)
+        if cancel_event is not None and cancel_event.is_set() and not pending.event.is_set():
+            return False, {"cancelled": "true"}
         return pending.approved, pending.options
 
     def _approve_console_path(
@@ -1014,6 +1935,7 @@ class MutaDaemonService:
         paused: bool = False,
         action_label: str,
         keys: list[Any] | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> None:
         ctx: dict[str, Any] = {"app_id": app_id, "owner": owner, "paused": paused}
         if keys:
@@ -1043,10 +1965,11 @@ class MutaDaemonService:
                 if "shortcut" in ctx
                 else f"Allow AI GUI input ({action_label}) on {app_id or window_id}?"
             )
-            approved, _ = self._request_approval_sync(
+            approved, _ = self._call_approval_sync(
                 "gui.input",
                 summary,
                 {"window_id": window_id, "app_id": app_id, "reason": ev.reason, **ctx},
+                cancel_event=cancel_event,
             )
             if not approved:
                 self.audit.log(
@@ -1058,19 +1981,33 @@ class MutaDaemonService:
                 raise MutaError(ERR_PERMISSION_DENIED, "ERR_PERMISSION_DENIED: User denied GUI input")
 
     def _check_agent_input_target(
-        self, wid: int, *, action_label: str, keys: list[Any] | None = None
+        self,
+        wid: int,
+        *,
+        action_label: str,
+        keys: list[Any] | None = None,
+        thread_id: str | None = None,
     ) -> dict[str, Any] | None:
+        comp_avail = self._require_compositor_or_headless(action_label=action_label, window_id=wid)
+        self._ensure_window_access(thread_id, wid, write=True, action_label=action_label)
         win_meta: dict[str, Any] | None = None
         app_id = ""
         owner = "OWNER_AI"
         paused = False
-        if self.compositor.is_available():
+        if comp_avail:
             win_meta = self.compositor.get_window_by_id(wid)
             owner = str(win_meta.get("owner") or "OWNER_USER") if win_meta else "OWNER_USER"
             paused = bool(win_meta.get("paused", False)) if win_meta else False
             app_id = str(win_meta.get("app_id") or "") if win_meta else ""
+        cancel_ev = self.orchestrator.get_active_cancel_event(thread_id)
         self._enforce_gui_input_policy(
-            wid, app_id, owner=owner, paused=paused, action_label=action_label, keys=keys
+            wid,
+            app_id,
+            owner=owner,
+            paused=paused,
+            action_label=action_label,
+            keys=keys,
+            cancel_event=cancel_ev,
         )
         return win_meta
 
@@ -1103,8 +2040,24 @@ class MutaDaemonService:
             mime = "image/jpeg"
         return base64.b64encode(buf.getvalue()).decode("ascii"), mime
 
-    def _execute_agent_tool(self, name: str, args: dict[str, Any]) -> Any:
-        """Direct in-process tool execution for API-based drivers with full policy & audit enforcement."""
+    _SEAT1_MUTATING_TOOLS: frozenset[str] = frozenset({
+        "desktop_click_ref",
+        "desktop_pointer_action",
+        "desktop_type_text",
+        "desktop_key_event",
+        "desktop_batch_actions",
+        "desktop_clipboard",
+        "desktop_edit_window_text",
+        "desktop_global_shortcut",
+    })
+
+    def _execute_agent_tool(self, name: str, args: dict[str, Any], *, thread_id: str = "") -> Any:
+        """Direct in-process tool execution for API-based drivers with fine-grained seat1 locking (FUNC-15)."""
+        return self._execute_agent_tool_inner(name, args, thread_id=thread_id)
+
+    def _execute_agent_tool_inner(self, name: str, args: dict[str, Any], *, thread_id: str = "") -> Any:
+        tid_opt = thread_id or None
+        cancel_ev = self.orchestrator.get_active_cancel_event(tid_opt)
         try:
             if name == "desktop_get_status":
                 cfg = self.policy.config
@@ -1117,6 +2070,8 @@ class MutaDaemonService:
                     "policy": {
                         "profile": str(cfg.profile),
                         "ai_read_scope": str(cfg.windows.ai_read_scope),
+                        "ai_overlay_default": bool(cfg.windows.ai_overlay_default),
+                        "window_overlay_allowed": self._effective_overlay_allowed(tid_opt),
                         "console_network": str(cfg.console.network),
                         "console_default_command": str(cfg.console.default_command),
                         "gui_default_input": str(cfg.gui.default_input),
@@ -1125,11 +2080,12 @@ class MutaDaemonService:
                         {"path": p, "mode": m} for p, m in self.policy.get_allowed_dirs()
                     ],
                     "active_sandboxes": self.sandbox_apps.list_instances(),
-                    "console_sessions": self.console.list_sessions(),
+                    "console_sessions": self._filter_console_sessions(tid_opt),
                 }
 
             if name == "desktop_list_windows":
-                if self.compositor.is_available():
+                comp_avail = self._require_compositor_or_headless(action_label="list_windows")
+                if comp_avail:
                     wins = [
                         w
                         for w in self.compositor.list_windows()
@@ -1145,6 +2101,7 @@ class MutaDaemonService:
                     ]
                 else:
                     wins = self._filtered_a11y_windows()
+                wins = self.orchestrator.filter_visible_windows_for_thread(tid_opt, wins)
                 if self.sandbox_apps.list_instances():
                     for w in wins:
                         wpid = int(w.get("pid") or 0)
@@ -1160,20 +2117,26 @@ class MutaDaemonService:
 
             if name == "desktop_get_a11y_tree":
                 wid = int(args["window_id"])
-                win_meta = self.compositor.get_window_by_id(wid) if self.compositor.is_available() else None
-                if self.compositor.is_available() and win_meta is None:
+                comp_avail = self._require_compositor_or_headless(
+                    action_label="get_a11y_tree", window_id=wid
+                )
+                self._ensure_window_access(tid_opt, wid, write=False, action_label="get_a11y_tree")
+                win_meta = self.compositor.get_window_by_id(wid) if comp_avail else None
+                if comp_avail and win_meta is None:
                     raise MutaError(ERR_PERMISSION_DENIED, "window not readable")
                 app_id = str(win_meta.get("app_id") or "") if win_meta else ""
                 owner = str(win_meta.get("owner") or "OWNER_AI") if win_meta else "OWNER_AI"
                 readable = bool(win_meta.get("readable", True)) if win_meta else True
                 self._enforce_window_read_policy(wid, app_id, owner, readable, action_label="get_a11y_tree")
                 geom = win_meta.get("geometry") if win_meta else None
+                excluded_wins = self._collect_excluded_a11y_windows(wid) if comp_avail else None
                 _, tree_json, _ = self.a11y.get_snapshot(
                     wid,
                     pid=int(win_meta["pid"]) if win_meta and win_meta.get("pid") else None,
                     title=str(win_meta["title"]) if win_meta and win_meta.get("title") else None,
                     app_id=app_id or None,
                     geometry=[int(v) for v in geom] if isinstance(geom, (list, tuple)) and len(geom) == 4 else None,
+                    excluded_windows=excluded_wins,
                     diff_from=str(args["diff_from"]) if args.get("diff_from") else None,
                     max_depth=int(args.get("max_depth", 12)),
                     max_nodes=int(args.get("max_nodes", 250)),
@@ -1183,20 +2146,26 @@ class MutaDaemonService:
 
             if name == "desktop_read_window_text":
                 wid = int(args["window_id"])
-                win_meta = self.compositor.get_window_by_id(wid) if self.compositor.is_available() else None
-                if self.compositor.is_available() and win_meta is None:
+                comp_avail = self._require_compositor_or_headless(
+                    action_label="read_a11y_text", window_id=wid
+                )
+                self._ensure_window_access(tid_opt, wid, write=False, action_label="read_a11y_text")
+                win_meta = self.compositor.get_window_by_id(wid) if comp_avail else None
+                if comp_avail and win_meta is None:
                     raise MutaError(ERR_PERMISSION_DENIED, "window not readable")
                 app_id = str(win_meta.get("app_id") or "") if win_meta else ""
                 owner = str(win_meta.get("owner") or "OWNER_AI") if win_meta else "OWNER_AI"
                 readable = bool(win_meta.get("readable", True)) if win_meta else True
                 self._enforce_window_read_policy(wid, app_id, owner, readable, action_label="read_a11y_text")
                 geom = win_meta.get("geometry") if win_meta else None
+                excluded_wins = self._collect_excluded_a11y_windows(wid) if comp_avail else None
                 res = self.a11y.read_window_text(
                     wid,
                     pid=int(win_meta["pid"]) if win_meta and win_meta.get("pid") else None,
                     title=str(win_meta["title"]) if win_meta and win_meta.get("title") else None,
                     app_id=app_id or None,
                     geometry=[int(v) for v in geom] if isinstance(geom, (list, tuple)) and len(geom) == 4 else None,
+                    excluded_windows=excluded_wins,
                     snapshot_id=str(args["snapshot_id"]) if args.get("snapshot_id") else None,
                     ref_id=str(args["ref"]) if args.get("ref") else None,
                     max_chars=int(args.get("max_chars", 32000)),
@@ -1230,8 +2199,10 @@ class MutaDaemonService:
 
             if name in ("desktop_capture_window", "desktop_zoom_region"):
                 wid = int(args["window_id"])
-                win_meta = self.compositor.get_window_by_id(wid) if self.compositor.is_available() else None
-                if self.compositor.is_available() and win_meta is None:
+                comp_avail = self._require_compositor_or_headless(action_label=name, window_id=wid)
+                self._ensure_window_access(tid_opt, wid, write=False, action_label=name)
+                win_meta = self.compositor.get_window_by_id(wid) if comp_avail else None
+                if comp_avail and win_meta is None:
                     raise MutaError(ERR_PERMISSION_DENIED, "window not readable")
                 app_id = str(win_meta.get("app_id") or "") if win_meta else ""
                 owner = str(win_meta.get("owner") or "OWNER_AI") if win_meta else "OWNER_AI"
@@ -1269,6 +2240,7 @@ class MutaDaemonService:
                 return payload
 
             if name == "desktop_capture_screen":
+                self._require_compositor_or_headless(action_label="capture_screen")
                 if not self._boost_active:
                     raise MutaError(ERR_PERMISSION_DENIED, "desktop_capture_screen requires Boost mode")
                 if self._boost_paused:
@@ -1297,7 +2269,7 @@ class MutaDaemonService:
                 ref = str(args["ref"])
                 act = str(args.get("action") or "click")
                 btn = int(args.get("button", 1))
-                self._check_agent_input_target(wid, action_label=f"click_ref.{act}")
+                self._check_agent_input_target(wid, action_label=f"click_ref.{act}", thread_id=tid_opt)
                 if btn == 1 or act != "click":
                     handled = self.a11y.invoke_action(wid, sid, ref, act, "")
                     if handled:
@@ -1307,7 +2279,8 @@ class MutaDaemonService:
                         return {"handled": False, "method": "atspi_action_failed", "action": act}
                 x, y, w, h = self.a11y.get_ref_bounds(wid, sid, ref)
                 cx, cy = x + w / 2.0, y + h / 2.0
-                self.compositor.inject_pointer_click(wid, cx, cy, button=btn, count=1)
+                with self._seat1_lock:
+                    self.compositor.inject_pointer_click(wid, cx, cy, button=btn, count=1)
                 self.audit.log("gui", "click_ref.pointer", "allow", detail={"window_id": wid, "ref": ref, "button": btn})
                 return {"handled": True, "method": "seat1_pointer_fallback", "x": cx, "y": cy, "button": btn}
 
@@ -1316,25 +2289,26 @@ class MutaDaemonService:
                 act = str(args.get("action", "click"))
                 x, y = float(args["x"]), float(args["y"])
                 btn = int(args.get("button", 1))
-                self._check_agent_input_target(wid, action_label=f"pointer.{act}")
-                if act == "move":
-                    self.compositor.inject_pointer_move(wid, x, y)
-                elif act == "click":
-                    self.compositor.inject_pointer_click(wid, x, y, button=btn, count=1)
-                elif act == "double_click":
-                    self.compositor.inject_pointer_click(wid, x, y, button=btn, count=2)
-                elif act == "drag":
-                    if "to_x" not in args or "to_y" not in args:
-                        raise MutaError(ERR_INVALID_ARGUMENT, "drag requires to_x and to_y")
-                    self.compositor.inject_pointer_drag(
-                        wid, x, y, float(args["to_x"]), float(args["to_y"]), button=btn
-                    )
-                elif act == "scroll":
-                    dx = float(args.get("dx", args.get("scroll_dx", 0.0)))
-                    dy = float(args.get("dy", args.get("scroll_dy", 0.0)))
-                    self.compositor.inject_pointer_scroll_at(wid, x, y, dx=dx, dy=dy)
-                else:
-                    raise MutaError(ERR_INVALID_ARGUMENT, f"Unknown pointer action: {act}")
+                self._check_agent_input_target(wid, action_label=f"pointer.{act}", thread_id=tid_opt)
+                with self._seat1_lock:
+                    if act == "move":
+                        self.compositor.inject_pointer_move(wid, x, y)
+                    elif act == "click":
+                        self.compositor.inject_pointer_click(wid, x, y, button=btn, count=1)
+                    elif act == "double_click":
+                        self.compositor.inject_pointer_click(wid, x, y, button=btn, count=2)
+                    elif act == "drag":
+                        if "to_x" not in args or "to_y" not in args:
+                            raise MutaError(ERR_INVALID_ARGUMENT, "drag requires to_x and to_y")
+                        self.compositor.inject_pointer_drag(
+                            wid, x, y, float(args["to_x"]), float(args["to_y"]), button=btn
+                        )
+                    elif act == "scroll":
+                        dx = float(args.get("dx", args.get("scroll_dx", 0.0)))
+                        dy = float(args.get("dy", args.get("scroll_dy", 0.0)))
+                        self.compositor.inject_pointer_scroll_at(wid, x, y, dx=dx, dy=dy)
+                    else:
+                        raise MutaError(ERR_INVALID_ARGUMENT, f"Unknown pointer action: {act}")
                 self.audit.log("gui", f"pointer.{act}", "allow", detail={"window_id": wid, "x": x, "y": y})
                 return {"ok": True}
 
@@ -1343,27 +2317,29 @@ class MutaDaemonService:
                 txt = str(args["text"])
                 sid = str(args.get("snapshot_id") or "").strip()
                 ref = str(args.get("ref") or "").strip()
-                self._check_agent_input_target(wid, action_label="type_text")
+                self._check_agent_input_target(wid, action_label="type_text", thread_id=tid_opt)
                 if sid and ref:
                     focused = self.a11y.invoke_action(wid, sid, ref, "click", "")
                     if not focused:
                         bx, by, bw, bh = self.a11y.get_ref_bounds(wid, sid, ref)
                         if bw > 0 and bh > 0:
-                            self.compositor.inject_pointer_click(wid, bx + bw / 2.0, by + bh / 2.0, button=1, count=1)
+                            with self._seat1_lock:
+                                self.compositor.inject_pointer_click(wid, bx + bw / 2.0, by + bh / 2.0, button=1, count=1)
                     time.sleep(0.03)
-                self.compositor._call("CommitText", GLib.Variant("(ts)", (wid, txt)))
+                self._commit_window_text_for_agent(wid, txt, thread_id=tid_opt)
                 self.audit.log("gui", "type_text", "allow", detail={"window_id": wid, "length": len(txt), "ref": ref or None})
                 return {"ok": True}
 
             if name == "desktop_key_event":
                 wid = int(args["window_id"])
                 keys = list(args.get("keys") or [])
-                self._check_agent_input_target(wid, action_label="key_event", keys=keys)
+                self._check_agent_input_target(wid, action_label="key_event", keys=keys, thread_id=tid_opt)
                 kvs = [_resolve_xkb_keyval(k) for k in keys]
-                for kv in kvs:
-                    self.compositor._call("InjectKeyEvent", GLib.Variant("(tub)", (wid, kv, True)))
-                for kv in reversed(kvs):
-                    self.compositor._call("InjectKeyEvent", GLib.Variant("(tub)", (wid, kv, False)))
+                with self._seat1_lock:
+                    for kv in kvs:
+                        self.compositor._call("InjectKeyEvent", GLib.Variant("(tub)", (wid, kv, True)))
+                    for kv in reversed(kvs):
+                        self.compositor._call("InjectKeyEvent", GLib.Variant("(tub)", (wid, kv, False)))
                 self.audit.log("gui", "key_event", "allow", detail={"window_id": wid, "keys": [str(k) for k in keys]})
                 return {"ok": True}
 
@@ -1372,28 +2348,49 @@ class MutaDaemonService:
                 steps = list(args.get("actions") or [])
                 if len(steps) > 50:
                     raise MutaError(ERR_INVALID_ARGUMENT, "actions must contain at most 50 steps")
-                self._check_agent_input_target(wid, action_label="batch_actions")
+                self._check_agent_input_target(wid, action_label="batch_actions", thread_id=tid_opt)
                 results: list[dict[str, Any]] = []
                 for idx, step in enumerate(steps):
+                    if cancel_ev is not None and cancel_ev.is_set():
+                        return {
+                            "ok": False,
+                            "cancelled": True,
+                            "executed": len(results),
+                            "results": results,
+                        }
                     if not isinstance(step, dict):
                         continue
                     op = str(step.get("type") or "").strip().lower()
                     if op == "sleep_ms":
+                        # FUNC-14 / FUNC-15: Sleep WITHOUT holding _seat1_lock and abort immediately on cancel_ev
                         ms = min(max(int(step.get("ms", 0)), 0), 5000)
-                        time.sleep(ms / 1000.0)
+                        if cancel_ev is not None:
+                            if cancel_ev.wait(timeout=ms / 1000.0):
+                                return {
+                                    "ok": False,
+                                    "cancelled": True,
+                                    "executed": len(results),
+                                    "results": results,
+                                }
+                        else:
+                            time.sleep(ms / 1000.0)
+                        self._check_agent_input_target(wid, action_label="batch_actions", thread_id=tid_opt)
                         results.append({"index": idx, "type": op, "ms": ms})
                     elif op == "key":
                         keys = list(step.get("keys") or [])
-                        self._check_agent_input_target(wid, action_label="batch.key", keys=keys)
+                        self._check_agent_input_target(
+                            wid, action_label="batch.key", keys=keys, thread_id=tid_opt
+                        )
                         kvs = [_resolve_xkb_keyval(k) for k in keys]
-                        for kv in kvs:
-                            self.compositor._call("InjectKeyEvent", GLib.Variant("(tub)", (wid, kv, True)))
-                        for kv in reversed(kvs):
-                            self.compositor._call("InjectKeyEvent", GLib.Variant("(tub)", (wid, kv, False)))
+                        with self._seat1_lock:
+                            for kv in kvs:
+                                self.compositor._call("InjectKeyEvent", GLib.Variant("(tub)", (wid, kv, True)))
+                            for kv in reversed(kvs):
+                                self.compositor._call("InjectKeyEvent", GLib.Variant("(tub)", (wid, kv, False)))
                         results.append({"index": idx, "type": op, "keys": [str(k) for k in keys]})
                     elif op in ("type_text", "type"):
                         txt = str(step.get("text", ""))
-                        self.compositor._call("CommitText", GLib.Variant("(ts)", (wid, txt)))
+                        self._commit_window_text_for_agent(wid, txt, thread_id=tid_opt)
                         next_step = steps[idx + 1] if idx + 1 < len(steps) else None
                         if isinstance(next_step, dict) and str(next_step.get("type") or "").strip().lower() == "key":
                             time.sleep(0.04)
@@ -1412,31 +2409,33 @@ class MutaDaemonService:
                         if not handled and act == "click":
                             bx, by, bw, bh = self.a11y.get_ref_bounds(wid, sid, ref)
                             if bw > 0 and bh > 0:
-                                self.compositor.inject_pointer_click(
-                                    wid, bx + bw / 2.0, by + bh / 2.0, button=btn, count=1
-                                )
+                                with self._seat1_lock:
+                                    self.compositor.inject_pointer_click(
+                                        wid, bx + bw / 2.0, by + bh / 2.0, button=btn, count=1
+                                    )
                                 handled = True
                                 method = "seat1_pointer_fallback"
                         results.append({"index": idx, "type": op, "ref": ref, "handled": handled, "method": method})
                     elif op in ("click", "double_click", "move", "drag", "scroll"):
                         x, y = float(step.get("x", 0)), float(step.get("y", 0))
                         btn = int(step.get("button", 1))
-                        if op == "move":
-                            self.compositor.inject_pointer_move(wid, x, y)
-                        elif op == "click":
-                            self.compositor.inject_pointer_click(wid, x, y, button=btn, count=1)
-                        elif op == "double_click":
-                            self.compositor.inject_pointer_click(wid, x, y, button=btn, count=2)
-                        elif op == "drag":
-                            if "to_x" not in step or "to_y" not in step:
-                                return {"error": "drag step requires to_x and to_y", "executed": len(results)}
-                            self.compositor.inject_pointer_drag(
-                                wid, x, y, float(step["to_x"]), float(step["to_y"]), button=btn
-                            )
-                        elif op == "scroll":
-                            dx = float(step.get("dx", step.get("scroll_dx", 0)))
-                            dy = float(step.get("dy", step.get("scroll_dy", 0)))
-                            self.compositor.inject_pointer_scroll_at(wid, x, y, dx=dx, dy=dy)
+                        with self._seat1_lock:
+                            if op == "move":
+                                self.compositor.inject_pointer_move(wid, x, y)
+                            elif op == "click":
+                                self.compositor.inject_pointer_click(wid, x, y, button=btn, count=1)
+                            elif op == "double_click":
+                                self.compositor.inject_pointer_click(wid, x, y, button=btn, count=2)
+                            elif op == "drag":
+                                if "to_x" not in step or "to_y" not in step:
+                                    return {"error": "drag step requires to_x and to_y", "executed": len(results)}
+                                self.compositor.inject_pointer_drag(
+                                    wid, x, y, float(step["to_x"]), float(step["to_y"]), button=btn
+                                )
+                            elif op == "scroll":
+                                dx = float(step.get("dx", step.get("scroll_dx", 0)))
+                                dy = float(step.get("dy", step.get("scroll_dy", 0)))
+                                self.compositor.inject_pointer_scroll_at(wid, x, y, dx=dx, dy=dy)
                         results.append({"index": idx, "type": op})
                     else:
                         return {"error": f"Unknown batch action: {op}", "executed": len(results)}
@@ -1445,35 +2444,50 @@ class MutaDaemonService:
 
             if name == "desktop_clipboard":
                 mode = str(args.get("mode") or args.get("action") or "read").strip().lower()
+                scope = str(args.get("scope") or "ai").strip().lower()
+                if scope == "user" and mode != "copy_from_window":
+                    return self._handle_access_user_clipboard(
+                        mode, str(args.get("text") or ""), thread_id=tid_opt
+                    )
                 act = "gui.clipboard_write" if mode in ("write", "set") else "gui.clipboard_read"
                 ev = self.policy.evaluate(act, {})
                 if ev.decision == "deny":
                     self.audit.log("gui", act, "deny", detail={"reason": ev.reason})
                     raise MutaError(ERR_PERMISSION_DENIED, ev.reason)
                 if ev.decision == "ask":
-                    approved, _ = self._request_approval_sync(act, f"Allow AI {act}?", {"mode": mode})
+                    approved, _ = self._call_approval_sync(
+                        act, f"Allow AI {act}?", {"mode": mode}, cancel_event=cancel_ev
+                    )
                     if not approved:
                         self.audit.log("gui", act, "deny", detail={"reason": "User denied"})
                         raise MutaError(ERR_PERMISSION_DENIED, "User denied clipboard access")
                 if mode in ("write", "set"):
+                    self._require_compositor_or_headless(action_label="clipboard.write")
                     txt = str(args.get("text") or "")
-                    self.compositor.set_clipboard("text/plain;charset=utf-8", txt.encode("utf-8"))
+                    with self._seat1_lock:
+                        self.compositor.set_clipboard("text/plain;charset=utf-8", txt.encode("utf-8"))
                     self.audit.log("gui", act, "allow", detail={"bytes": len(txt.encode("utf-8"))})
-                    return {"ok": True}
+                    return {"ok": True, "scope": "ai"}
                 if mode == "copy_from_window":
                     if "window_id" not in args or args["window_id"] is None:
                         raise MutaError(ERR_INVALID_ARGUMENT, "copy_from_window requires window_id")
                     wid = int(args["window_id"])
                     select_all = bool(args.get("select_all", False))
-                    win_meta = self.compositor.get_window_by_id(wid) if self.compositor.is_available() else None
-                    if self.compositor.is_available() and win_meta is None:
+                    comp_avail = self._require_compositor_or_headless(
+                        action_label="copy_from_window", window_id=wid
+                    )
+                    self._ensure_window_access(tid_opt, wid, write=True, action_label="copy_from_window")
+                    win_meta = self.compositor.get_window_by_id(wid) if comp_avail else None
+                    if comp_avail and win_meta is None:
                         raise MutaError(ERR_PERMISSION_DENIED, "window not readable")
                     app_id = str(win_meta.get("app_id") or "") if win_meta else ""
                     owner = str(win_meta.get("owner") or "OWNER_AI") if win_meta else "OWNER_AI"
                     readable = bool(win_meta.get("readable", True)) if win_meta else True
                     self._enforce_window_read_policy(wid, app_id, owner, readable, action_label="copy_from_window")
-                    self._check_agent_input_target(wid, action_label="copy_from_window")
-                    copied = self.compositor.copy_text_from_window(wid, select_all=select_all)
+                    self._check_agent_input_target(wid, action_label="copy_from_window", thread_id=tid_opt)
+                    copied = self._copy_window_text_for_agent(
+                        wid, select_all=select_all, thread_id=tid_opt
+                    )
                     line_numbers = bool(args.get("line_numbers", False))
                     start_line = int(args["start_line"]) if args.get("start_line") is not None else None
                     end_line = int(args["end_line"]) if args.get("end_line") is not None else None
@@ -1501,9 +2515,11 @@ class MutaDaemonService:
                         out_clip["end_line"] = sliced["end_line"]
                         out_clip["line_numbers"] = sliced["line_numbers"]
                     return out_clip
-                data = self.compositor.get_clipboard("text/plain;charset=utf-8")
+                self._require_compositor_or_headless(action_label="clipboard.read")
+                with self._seat1_lock:
+                    data = self.compositor.get_clipboard("text/plain;charset=utf-8")
                 self.audit.log("gui", act, "allow", detail={"bytes": len(data)})
-                return {"text": data.decode("utf-8", errors="replace")}
+                return {"text": data.decode("utf-8", errors="replace"), "scope": "ai"}
 
             if name == "desktop_edit_window_text":
                 wid = int(args["window_id"])
@@ -1513,31 +2529,40 @@ class MutaDaemonService:
                 verify = bool(args.get("verify", True))
                 save = bool(args.get("save", False))
 
+                comp_avail = self._require_compositor_or_headless(
+                    action_label="edit_window_text", window_id=wid
+                )
+                self._ensure_window_access(tid_opt, wid, write=True, action_label="edit_window_text")
                 for clip_act in ("gui.clipboard_read", "gui.clipboard_write"):
                     ev = self.policy.evaluate(clip_act, {})
                     if ev.decision == "deny":
                         self.audit.log("gui", clip_act, "deny", detail={"reason": ev.reason})
                         raise MutaError(ERR_PERMISSION_DENIED, ev.reason)
                     if ev.decision == "ask":
-                        approved, _ = self._request_approval_sync(
-                            clip_act, f"Allow AI {clip_act} for desktop_edit_window_text?", {"window_id": wid}
+                        approved, _ = self._call_approval_sync(
+                            clip_act,
+                            f"Allow AI {clip_act} for desktop_edit_window_text?",
+                            {"window_id": wid},
+                            cancel_event=cancel_ev,
                         )
                         if not approved:
                             self.audit.log("gui", clip_act, "deny", detail={"reason": "User denied"})
                             raise MutaError(ERR_PERMISSION_DENIED, f"User denied {clip_act}")
 
-                win_meta = self.compositor.get_window_by_id(wid) if self.compositor.is_available() else None
-                if self.compositor.is_available() and win_meta is None:
+                win_meta = self.compositor.get_window_by_id(wid) if comp_avail else None
+                if comp_avail and win_meta is None:
                     raise MutaError(ERR_PERMISSION_DENIED, "window not readable")
                 app_id = str(win_meta.get("app_id") or "") if win_meta else ""
                 owner = str(win_meta.get("owner") or "OWNER_AI") if win_meta else "OWNER_AI"
                 readable = bool(win_meta.get("readable", True)) if win_meta else True
                 self._enforce_window_read_policy(wid, app_id, owner, readable, action_label="edit_window_text")
-                self._check_agent_input_target(wid, action_label="edit_window_text")
+                self._check_agent_input_target(wid, action_label="edit_window_text", thread_id=tid_opt)
                 if save:
-                    self._check_agent_input_target(wid, action_label="edit_window_text.save", keys=["Control_L", "s"])
+                    self._check_agent_input_target(
+                        wid, action_label="edit_window_text.save", keys=["Control_L", "s"], thread_id=tid_opt
+                    )
 
-                original = self.compositor.copy_text_from_window(wid, select_all=True)
+                original = self._copy_window_text_for_agent(wid, select_all=True, thread_id=tid_opt)
                 try:
                     patch = apply_window_text_edits(
                         original,
@@ -1553,32 +2578,35 @@ class MutaDaemonService:
                 if patch["changed"]:
                     ctrl_kv = _resolve_xkb_keyval("Control_L")
                     a_kv = _resolve_xkb_keyval("a")
-                    self.compositor._call("InjectKeyEvent", GLib.Variant("(tub)", (wid, ctrl_kv, True)))
-                    self.compositor._call("InjectKeyEvent", GLib.Variant("(tub)", (wid, a_kv, True)))
-                    self.compositor._call("InjectKeyEvent", GLib.Variant("(tub)", (wid, a_kv, False)))
-                    self.compositor._call("InjectKeyEvent", GLib.Variant("(tub)", (wid, ctrl_kv, False)))
+                    with self._seat1_lock:
+                        self.compositor._call("InjectKeyEvent", GLib.Variant("(tub)", (wid, ctrl_kv, True)))
+                        self.compositor._call("InjectKeyEvent", GLib.Variant("(tub)", (wid, a_kv, True)))
+                        self.compositor._call("InjectKeyEvent", GLib.Variant("(tub)", (wid, a_kv, False)))
+                        self.compositor._call("InjectKeyEvent", GLib.Variant("(tub)", (wid, ctrl_kv, False)))
                     time.sleep(0.04)
 
                     new_doc = str(patch["new_text"])
                     if new_doc == "":
                         bs_kv = _resolve_xkb_keyval("BackSpace")
-                        self.compositor._call("InjectKeyEvent", GLib.Variant("(tub)", (wid, bs_kv, True)))
-                        self.compositor._call("InjectKeyEvent", GLib.Variant("(tub)", (wid, bs_kv, False)))
+                        with self._seat1_lock:
+                            self.compositor._call("InjectKeyEvent", GLib.Variant("(tub)", (wid, bs_kv, True)))
+                            self.compositor._call("InjectKeyEvent", GLib.Variant("(tub)", (wid, bs_kv, False)))
                     else:
-                        self.compositor._call("CommitText", GLib.Variant("(ts)", (wid, new_doc)))
+                        self._commit_window_text_for_agent(wid, new_doc, thread_id=tid_opt)
                     time.sleep(0.06)
 
                     if verify:
-                        actual = self.compositor.copy_text_from_window(wid, select_all=True)
+                        actual = self._copy_window_text_for_agent(wid, select_all=True, thread_id=tid_opt)
                         verify_res = verify_pasted_text(new_doc, actual, original)
 
                 if save and (not verify or verify_res.get("verified", True)):
                     ctrl_kv = _resolve_xkb_keyval("Control_L")
                     s_kv = _resolve_xkb_keyval("s")
-                    self.compositor._call("InjectKeyEvent", GLib.Variant("(tub)", (wid, ctrl_kv, True)))
-                    self.compositor._call("InjectKeyEvent", GLib.Variant("(tub)", (wid, s_kv, True)))
-                    self.compositor._call("InjectKeyEvent", GLib.Variant("(tub)", (wid, s_kv, False)))
-                    self.compositor._call("InjectKeyEvent", GLib.Variant("(tub)", (wid, ctrl_kv, False)))
+                    with self._seat1_lock:
+                        self.compositor._call("InjectKeyEvent", GLib.Variant("(tub)", (wid, ctrl_kv, True)))
+                        self.compositor._call("InjectKeyEvent", GLib.Variant("(tub)", (wid, s_kv, True)))
+                        self.compositor._call("InjectKeyEvent", GLib.Variant("(tub)", (wid, s_kv, False)))
+                        self.compositor._call("InjectKeyEvent", GLib.Variant("(tub)", (wid, ctrl_kv, False)))
                     saved_flag = True
 
                 self.audit.log(
@@ -1608,28 +2636,70 @@ class MutaDaemonService:
                 }
 
             if name == "console_exec":
-                sid = str(args.get("session_id") or "default")
+                default_sid = thread_console_session_id(thread_id) if thread_id else "default"
+                sid = str(args.get("session_id") or default_sid)
+                self._ensure_console_access(tid_opt, sid, action_label="exec")
                 timeout_ms = int(args.get("timeout_ms") or 0) or None
-                res = self.console.exec(sid, str(args["command"]), timeout_ms=timeout_ms)
+                res = self.console.exec(sid, str(args["command"]), timeout_ms=timeout_ms, cancel_event=cancel_ev)
                 return {
                     "exit_code": res.exit_code,
                     "stdout": res.stdout,
                     "stderr": res.stderr,
                     "cwd": res.cwd,
                     "timed_out": res.timed_out,
+                    "session_id": sid,
                 }
 
             if name == "console_interactive":
                 raw_input = args.get("input_text") if "input_text" in args else args.get("input")
                 mode = str(args.get("mode") or ("send" if raw_input else "read")).strip().lower()
-                sid = str(args.get("session_id") or "default")
+                default_sid = thread_console_session_id(thread_id) if thread_id else "default"
+                sid = str(args.get("session_id") or default_sid)
+                if mode == "list":
+                    return {"sessions": self._filter_console_sessions(tid_opt)}
+                self._ensure_console_access(tid_opt, sid, action_label=f"interactive.{mode}")
                 if mode == "send":
                     self.console.send_input(sid, str(raw_input or ""))
                     return {"ok": True}
-                if mode == "list":
-                    return {"sessions": self.console.list_sessions()}
                 next_seq, text_out = self.console.read_buffer(sid, int(args.get("since_seq", 0)))
                 return {"next_seq": next_seq, "text": text_out}
+
+            if name == "desktop_window_overlay":
+                wid = int(args.get("window_id") or 0)
+                act = str(args.get("action") or "set").strip().lower()
+                if act in ("set", "add", "upsert"):
+                    raw_items = args.get("items")
+                    if raw_items is None:
+                        raw_items = []
+                    ttl_raw = args.get("ttl_ms")
+                    ttl_val = int(ttl_raw) if ttl_raw is not None else None
+                    return self._handle_set_window_overlay(
+                        wid, act, raw_items, ttl_ms=ttl_val, thread_id=tid_opt
+                    )
+                if act == "remove":
+                    ids = [str(x) for x in (args.get("item_ids") or [])]
+                    if not ids:
+                        raise MutaError(ERR_INVALID_ARGUMENT, "remove requires non-empty item_ids")
+                    return self._handle_clear_window_overlay(wid, ids, thread_id=tid_opt)
+                if act == "clear":
+                    return self._handle_clear_window_overlay(wid, [], thread_id=tid_opt)
+                if act == "list":
+                    return self._handle_list_window_overlays(wid, thread_id=tid_opt)
+                raise MutaError(
+                    ERR_INVALID_ARGUMENT,
+                    f"Unknown desktop_window_overlay action {act!r} (expected set, add, remove, clear, or list)",
+                )
+
+            if name == "desktop_ask_user":
+                return self.orchestrator.ask_user(thread_id, args)
+
+            if name == "chat_report_progress":
+                ok = self.orchestrator.report_progress(
+                    thread_id,
+                    str(args.get("message") or ""),
+                    str(args.get("kind") or "note"),
+                )
+                return {"ok": ok}
 
             if name == "desktop_request_approval":
                 category = str(args.get("category") or "").strip()
@@ -1647,7 +2717,9 @@ class MutaDaemonService:
                     except Exception:
                         detail = {"note": raw_detail}
                 timeout_ms = int(args.get("timeout_ms") or 60000)
-                approved, opts = self._request_approval_sync(category, summary, detail, timeout_ms=timeout_ms)
+                approved, opts = self._call_approval_sync(
+                    category, summary, detail, timeout_ms=timeout_ms, cancel_event=cancel_ev
+                )
                 return {"approved": bool(approved), "options": opts}
 
             if name == "desktop_launch_app":
@@ -1659,11 +2731,14 @@ class MutaDaemonService:
                 )
 
             if name == "desktop_window_manage":
+                wid = int(args.get("window_id") or 0)
+                self._require_compositor_or_headless(action_label="window_manage", window_id=wid)
+                if wid > 0:
+                    self._ensure_window_access(tid_opt, wid, write=True, action_label="window_manage")
                 if not self._boost_active:
                     raise MutaError(ERR_PERMISSION_DENIED, "desktop_window_manage requires Boost mode")
                 if self._boost_paused:
                     raise MutaError(ERR_PAUSED_BY_USER, "Boost mode is paused by user intervention")
-                wid = int(args.get("window_id") or 0)
                 act = str(args.get("action") or "")
                 vparams: dict[str, GLib.Variant] = {}
                 for k in ("x", "y", "width", "height", "workspace_index"):
@@ -1674,6 +2749,7 @@ class MutaDaemonService:
                 return {"ok": bool(ok)}
 
             if name == "desktop_global_shortcut":
+                self._require_compositor_or_headless(action_label="global_shortcut")
                 keys = [str(k) for k in (args.get("keys") or [])]
                 shortcut_str = format_shortcut_keys(keys)
                 ev = self.policy.evaluate("gui.shortcut", {"shortcut": shortcut_str})
@@ -1681,13 +2757,17 @@ class MutaDaemonService:
                     self.audit.log("gui", "global_shortcut", "deny", detail={"shortcut": shortcut_str, "reason": ev.reason})
                     raise MutaError(ERR_PERMISSION_DENIED, ev.reason)
                 if ev.decision == "ask":
-                    ok_appr, _ = self._request_approval_sync(
-                        "gui.shortcut", f"Allow global shortcut {shortcut_str}?", {"shortcut": shortcut_str}
+                    ok_appr, _ = self._call_approval_sync(
+                        "gui.shortcut",
+                        f"Allow global shortcut {shortcut_str}?",
+                        {"shortcut": shortcut_str},
+                        cancel_event=cancel_ev,
                     )
                     if not ok_appr:
                         self.audit.log("gui", "global_shortcut", "deny", detail={"shortcut": shortcut_str, "reason": "User denied"})
                         raise MutaError(ERR_PERMISSION_DENIED, "User denied shortcut")
-                (ok,) = self.compositor._call("TriggerGlobalShortcut", GLib.Variant("(as)", (keys,)))
+                with self._seat1_lock:
+                    (ok,) = self.compositor._call("TriggerGlobalShortcut", GLib.Variant("(as)", (keys,)))
                 self.audit.log("gui", "global_shortcut", "allow", detail={"shortcut": shortcut_str})
                 return {"ok": bool(ok)}
 
@@ -1695,15 +2775,20 @@ class MutaDaemonService:
         except MutaError as exc:
             return {"error_code": exc.code, "error": exc.message}
 
-    def _filtered_a11y_windows(self) -> list[dict[str, Any]]:
-        """List AT-SPI2 windows filtered by hard-protected apps, read policy, and compositor visibility."""
+    def _filtered_a11y_windows(self, *, thread_id: str | None = None) -> list[dict[str, Any]]:
+        """List AT-SPI2 windows filtered by hard-protected apps, read policy, privacy locks, and compositor visibility."""
+        comp_avail = self._require_compositor_or_headless(action_label="list_a11y_windows")
         raw = self.a11y.list_atspi_windows()
+        privacy_ids = self.orchestrator.handoff_privacy_window_ids()
         comp_pids: set[int] | None = None
-        if self.compositor.is_available():
+        if comp_avail:
             comp_wins = self.compositor.list_windows()
             comp_pids = {int(w.get("pid") or 0) for w in comp_wins if int(w.get("pid") or 0) > 0}
         out: list[dict[str, Any]] = []
         for w in raw:
+            wid = int(w.get("id") or 0)
+            if wid > 0 and wid in privacy_ids:
+                continue
             app_id = str(w.get("app_id") or "")
             if is_hard_protected_app(app_id):
                 continue
@@ -1718,17 +2803,50 @@ class MutaDaemonService:
                 if wpid <= 0 or wpid not in comp_pids:
                     continue
             out.append(w)
-        return out
+        return self.orchestrator.filter_visible_windows_for_thread(thread_id, out)
 
     def _on_prepare_for_sleep(self, going_to_sleep: bool) -> None:
         if going_to_sleep:
+            self._cancel_all_pending_approvals()
+            self.orchestrator.stop_all()
             self.agents.active().stop()
             try:
                 self.compositor.emergency_reset_seat()
             except Exception:
                 pass
 
+    def _prune_expired_chats(self) -> list[str]:
+        ttl_days = int(getattr(self.policy.config.agent, "history_ttl_days", 30) or 0)
+        if ttl_days <= 0:
+            return []
+        protected = self.orchestrator.protected_thread_ids()
+        deleted = self.chats.prune_expired_threads(ttl_days, protected_ids=protected)
+        for dtid in deleted:
+            self.orchestrator.purge_thread(dtid)
+            self.console.close_session(thread_console_session_id(dtid), ignore_missing=True)
+        if deleted:
+            self.audit.log(
+                "chat",
+                "ttl_prune",
+                "allow",
+                actor="system",
+                detail={"ttl_days": ttl_days, "deleted_count": len(deleted), "deleted_ids": deleted},
+            )
+        return deleted
+
+    def _on_ttl_timer(self) -> bool:
+        try:
+            self._prune_expired_chats()
+        except Exception:
+            pass
+        return True
+
     def start(self, connection: Gio.DBusConnection | None = None) -> None:
+        if not self._ttl_timer_id:
+            try:
+                self._ttl_timer_id = GLib.timeout_add_seconds(1800, self._on_ttl_timer)
+            except Exception:
+                self._ttl_timer_id = 0
         if connection is not None:
             self._register_on_connection(connection)
             return
@@ -1743,6 +2861,13 @@ class MutaDaemonService:
         )
 
     def stop(self) -> None:
+        if self._ttl_timer_id:
+            try:
+                GLib.source_remove(self._ttl_timer_id)
+            except Exception:
+                pass
+            self._ttl_timer_id = 0
+        self.orchestrator.stop_all()
         self.agents.shutdown()
         self.power.stop()
         self.watchdog.stop()
@@ -1781,7 +2906,50 @@ class MutaDaemonService:
             None,
             None,
         )
-        # Subscribe to Layer 2 Compositor approval signal
+        # Subscribe to Layer 2 Compositor approval & window-state signals
+        if self.compositor.is_available():
+            self._compositor_ever_seen = True
+        try:
+            ss_res = conn.call_sync(
+                "org.gnome.ScreenSaver",
+                "/org/gnome/ScreenSaver",
+                "org.gnome.ScreenSaver",
+                "GetActive",
+                None,
+                GLib.VariantType("(b)"),
+                Gio.DBusCallFlags.NO_AUTO_START,
+                300,
+                None,
+            )
+            if ss_res is not None and bool(ss_res.unpack()[0]):
+                self._session_locked = True
+        except Exception:
+            pass
+
+        self._signal_sub_ids.append(
+            conn.signal_subscribe(
+                "org.gnome.ScreenSaver",
+                "org.gnome.ScreenSaver",
+                "ActiveChanged",
+                "/org/gnome/ScreenSaver",
+                None,
+                Gio.DBusSignalFlags.NONE,
+                lambda _c, _s, _p, _i, _sig, params: self.set_session_locked(
+                    bool(params.unpack()[0]), source="screensaver"
+                ),
+            )
+        )
+        self._signal_sub_ids.append(
+            conn.signal_subscribe(
+                "org.freedesktop.DBus",
+                "org.freedesktop.DBus",
+                "NameOwnerChanged",
+                "/org/freedesktop/DBus",
+                None,
+                Gio.DBusSignalFlags.NONE,
+                self._on_bus_name_owner_changed,
+            )
+        )
         self._signal_sub_ids.append(
             conn.signal_subscribe(
                 COMPOSITOR_BUS_NAME,
@@ -1791,6 +2959,28 @@ class MutaDaemonService:
                 None,
                 Gio.DBusSignalFlags.NONE,
                 self._on_compositor_approval_resolved,
+            )
+        )
+        self._signal_sub_ids.append(
+            conn.signal_subscribe(
+                COMPOSITOR_BUS_NAME,
+                COMPOSITOR_IFACE,
+                "WindowStateChanged",
+                COMPOSITOR_OBJ_PATH,
+                None,
+                Gio.DBusSignalFlags.NONE,
+                lambda *_a: self.orchestrator.notify_window_or_boost_changed(),
+            )
+        )
+        self._signal_sub_ids.append(
+            conn.signal_subscribe(
+                COMPOSITOR_BUS_NAME,
+                COMPOSITOR_IFACE,
+                "EmergencyStopTriggered",
+                COMPOSITOR_OBJ_PATH,
+                None,
+                Gio.DBusSignalFlags.NONE,
+                self._on_compositor_emergency_stop,
             )
         )
 
@@ -1856,6 +3046,48 @@ class MutaDaemonService:
             except Exception:
                 pass
 
+    def _emit_thread_state_changed(self, thread_id: str, state: dict[str, Any]) -> None:
+        if self._conn is not None:
+            try:
+                self._conn.emit_signal(
+                    None,
+                    DAEMON_OBJ_PATH,
+                    DAEMON_IFACE,
+                    "ThreadStateChanged",
+                    GLib.Variant("(ss)", (str(thread_id), json.dumps(state, ensure_ascii=False))),
+                )
+            except Exception:
+                pass
+
+    def _emit_user_question_requested(self, question_id: str, thread_id: str, payload: dict[str, Any]) -> None:
+        if self._conn is not None:
+            try:
+                self._conn.emit_signal(
+                    None,
+                    DAEMON_OBJ_PATH,
+                    DAEMON_IFACE,
+                    "UserQuestionRequested",
+                    GLib.Variant(
+                        "(sss)",
+                        (str(question_id), str(thread_id), json.dumps(payload, ensure_ascii=False)),
+                    ),
+                )
+            except Exception:
+                pass
+
+    def _emit_user_question_resolved(self, question_id: str, thread_id: str) -> None:
+        if self._conn is not None:
+            try:
+                self._conn.emit_signal(
+                    None,
+                    DAEMON_OBJ_PATH,
+                    DAEMON_IFACE,
+                    "UserQuestionResolved",
+                    GLib.Variant("(ss)", (str(question_id), str(thread_id))),
+                )
+            except Exception:
+                pass
+
     def _on_compositor_chat_submitted(
         self, _conn: Any, _sender: str, _path: str, _iface: str, _sig: str, params: GLib.Variant
     ) -> None:
@@ -1866,8 +3098,29 @@ class MutaDaemonService:
             self.instructions.config,
             thread.instructions,
             boost_active=self._boost_active,
+            overlay_allowed=resolve_overlay_allowed(
+                self.policy.config.windows.ai_overlay_default, thread.instructions
+            ),
         )
         drv.submit(str(text), [int(x) for x in attached_ids], self._emit_chat_message)
+
+    def _on_bus_name_owner_changed(
+        self, _conn: Any, _sender: str, _path: str, _iface: str, _sig: str, params: GLib.Variant
+    ) -> None:
+        name, old_owner, new_owner = params.unpack()
+        if old_owner and not new_owner:
+            with self._sender_cache_lock:
+                self._sender_pid_cache.pop(str(old_owner), None)
+                self._sender_thread_bindings.pop(str(old_owner), None)
+        if name == COMPOSITOR_BUS_NAME:
+            if new_owner:
+                self._compositor_ever_seen = True
+            self.orchestrator.notify_window_or_boost_changed()
+
+    def _on_compositor_emergency_stop(self, *_args: Any) -> None:
+        self._cancel_all_pending_approvals()
+        self.orchestrator.stop_all()
+        self.agents.active().stop()
 
     def _on_compositor_approval_resolved(
         self, _conn: Any, _sender: str, _path: str, _iface: str, _sig: str, params: GLib.Variant
@@ -1902,15 +3155,21 @@ class MutaDaemonService:
         params: GLib.Variant,
         invocation: Gio.DBusMethodInvocation,
     ) -> None:
-        # Dispatch potentially blocking calls on worker threads so GLib MainLoop stays responsive
+        # Dispatch potentially blocking calls on worker threads so GLib MainLoop stays responsive (FUNC-13)
         blocking_methods = {
             "ConsoleExec",
             "ConsoleSendInput",
             "RequestApproval",
+            "AskUser",
             "GetA11ySnapshot",
             "ReadA11yText",
             "InvokeA11yAction",
             "CaptureWindowPng",
+            "SetWindowOverlay",
+            "ClearWindowOverlay",
+            "ListWindowOverlays",
+            "AccessUserClipboard",
+            "WindowHostClipboardAction",
             "ListAgentModels",
             "TestAgentConnection",
             "DetectWindowDirectory",
@@ -1959,6 +3218,17 @@ class MutaDaemonService:
 
         if method == "EvaluatePermission":
             action, ctx = args[0], dict(args[1])
+            caller_tid = self._resolve_caller_thread(sender, ctx.pop("thread_token", None))
+            if "window_id" in ctx and int(ctx.get("window_id") or 0) > 0:
+                wid_eval = int(ctx["window_id"])
+                is_write_eval = action in ("gui.input",)
+                ok_w, reason_w = self.orchestrator.authorize_window_access(
+                    caller_tid, wid_eval, write=is_write_eval
+                )
+                if not ok_w:
+                    return GLib.Variant("(ss)", ("deny", reason_w))
+            if action == "gui.overlay" and "overlay_enabled" not in ctx:
+                ctx["overlay_enabled"] = self._effective_overlay_allowed(caller_tid)
             ev = self.policy.evaluate(action, ctx)
             return GLib.Variant("(ss)", (ev.decision, ev.reason))
 
@@ -1988,13 +3258,16 @@ class MutaDaemonService:
         if method == "GetA11ySnapshot":
             window_id = int(args[0])
             opts = dict(args[1])
-            pid = int(opts["pid"]) if "pid" in opts else None
-            title = str(opts["title"]) if "title" in opts else None
-            app_id = str(opts["app_id"]) if "app_id" in opts else None
+            caller_tid = self._resolve_caller_thread(sender, opts.pop("thread_token", None))
+            comp_avail = self._require_compositor_or_headless(
+                action_label="get_a11y_snapshot", window_id=window_id
+            )
+            self._ensure_window_access(
+                caller_tid, window_id, write=False, action_label="get_a11y_snapshot"
+            )
             geometry: list[int] | None = None
-            owner = "OWNER_AI"
-            readable = True
-            if self.compositor.is_available():
+            excluded_wins: list[dict[str, Any]] | None = None
+            if comp_avail:
                 win_meta = self.compositor.get_window_by_id(window_id)
                 if win_meta is None:
                     self.audit.log("gui", "get_a11y_snapshot", "deny", detail={"window_id": window_id, "reason": "not_readable"})
@@ -2002,17 +3275,22 @@ class MutaDaemonService:
                         ERR_PERMISSION_DENIED,
                         f"Window {window_id} is not readable by AI (OWNER_USER and not flagged readable)",
                     )
-                if pid is None and win_meta.get("pid"):
-                    pid = int(win_meta["pid"])
-                if title is None and win_meta.get("title"):
-                    title = str(win_meta["title"])
-                if app_id is None and win_meta.get("app_id"):
-                    app_id = str(win_meta["app_id"])
+                # SEC-13: Never allow caller-supplied opts["pid"|"title"|"app_id"] to override compositor metadata
+                pid = int(win_meta["pid"]) if win_meta.get("pid") else None
+                title = str(win_meta["title"]) if win_meta.get("title") is not None else None
+                app_id = str(win_meta["app_id"]) if win_meta.get("app_id") is not None else None
                 owner = str(win_meta.get("owner") or "OWNER_USER")
                 readable = bool(win_meta.get("readable", False))
                 raw_geom = win_meta.get("geometry")
                 if isinstance(raw_geom, (list, tuple)) and len(raw_geom) == 4:
                     geometry = [int(v) for v in raw_geom]
+                excluded_wins = self._collect_excluded_a11y_windows(window_id)
+            else:
+                pid = int(opts["pid"]) if "pid" in opts else None
+                title = str(opts["title"]) if "title" in opts else None
+                app_id = str(opts["app_id"]) if "app_id" in opts else None
+                owner = "OWNER_AI"
+                readable = True
             self._enforce_window_read_policy(
                 window_id, app_id or "", owner, readable, action_label="get_a11y_snapshot"
             )
@@ -2022,6 +3300,7 @@ class MutaDaemonService:
                 title=title,
                 app_id=app_id,
                 geometry=geometry,
+                excluded_windows=excluded_wins,
                 diff_from=str(opts["diff_from"]) if opts.get("diff_from") else None,
                 max_depth=int(opts.get("max_depth", 12)),
                 max_nodes=int(opts.get("max_nodes", 250)),
@@ -2032,13 +3311,16 @@ class MutaDaemonService:
         if method == "ReadA11yText":
             window_id = int(args[0])
             opts = dict(args[1])
-            pid = int(opts["pid"]) if "pid" in opts else None
-            title = str(opts["title"]) if "title" in opts else None
-            app_id = str(opts["app_id"]) if "app_id" in opts else None
+            caller_tid = self._resolve_caller_thread(sender, opts.pop("thread_token", None))
+            comp_avail = self._require_compositor_or_headless(
+                action_label="read_a11y_text", window_id=window_id
+            )
+            self._ensure_window_access(
+                caller_tid, window_id, write=False, action_label="read_a11y_text"
+            )
             geometry: list[int] | None = None
-            owner = "OWNER_AI"
-            readable = True
-            if self.compositor.is_available():
+            excluded_wins: list[dict[str, Any]] | None = None
+            if comp_avail:
                 win_meta = self.compositor.get_window_by_id(window_id)
                 if win_meta is None:
                     self.audit.log("gui", "read_a11y_text", "deny", detail={"window_id": window_id, "reason": "not_readable"})
@@ -2046,17 +3328,22 @@ class MutaDaemonService:
                         ERR_PERMISSION_DENIED,
                         f"Window {window_id} is not readable by AI (OWNER_USER and not flagged readable)",
                     )
-                if pid is None and win_meta.get("pid"):
-                    pid = int(win_meta["pid"])
-                if title is None and win_meta.get("title"):
-                    title = str(win_meta["title"])
-                if app_id is None and win_meta.get("app_id"):
-                    app_id = str(win_meta["app_id"])
+                # SEC-13: Never allow caller-supplied opts["pid"|"title"|"app_id"] to override compositor metadata
+                pid = int(win_meta["pid"]) if win_meta.get("pid") else None
+                title = str(win_meta["title"]) if win_meta.get("title") is not None else None
+                app_id = str(win_meta["app_id"]) if win_meta.get("app_id") is not None else None
                 owner = str(win_meta.get("owner") or "OWNER_USER")
                 readable = bool(win_meta.get("readable", False))
                 raw_geom = win_meta.get("geometry")
                 if isinstance(raw_geom, (list, tuple)) and len(raw_geom) == 4:
                     geometry = [int(v) for v in raw_geom]
+                excluded_wins = self._collect_excluded_a11y_windows(window_id)
+            else:
+                pid = int(opts["pid"]) if "pid" in opts else None
+                title = str(opts["title"]) if "title" in opts else None
+                app_id = str(opts["app_id"]) if "app_id" in opts else None
+                owner = "OWNER_AI"
+                readable = True
             self._enforce_window_read_policy(
                 window_id, app_id or "", owner, readable, action_label="read_a11y_text"
             )
@@ -2066,6 +3353,7 @@ class MutaDaemonService:
                 title=title,
                 app_id=app_id,
                 geometry=geometry,
+                excluded_windows=excluded_wins,
                 snapshot_id=str(opts["snapshot_id"]) if opts.get("snapshot_id") else None,
                 ref_id=str(opts["ref_id"]) if opts.get("ref_id") else None,
                 max_chars=int(opts.get("max_chars", 32000)),
@@ -2085,10 +3373,15 @@ class MutaDaemonService:
         if method == "InvokeA11yAction":
             window_id, snap_id, ref_id, action, value = args
             wid = int(window_id)
+            caller_tid = self._resolve_caller_thread(sender)
+            comp_avail = self._require_compositor_or_headless(
+                action_label=f"a11y.{action}", window_id=wid
+            )
+            self._ensure_window_access(caller_tid, wid, write=True, action_label=f"a11y.{action}")
             app_id = ""
             owner = "OWNER_AI"
             paused = False
-            if self.compositor.is_available():
+            if comp_avail:
                 win_meta = self.compositor.get_window_by_id(wid)
                 owner = str(win_meta.get("owner", "OWNER_USER")) if win_meta else "OWNER_USER"
                 paused = bool(win_meta.get("paused", False)) if win_meta else False
@@ -2118,20 +3411,36 @@ class MutaDaemonService:
 
         if method == "GetA11yRefBounds":
             window_id, snap_id, ref_id = args
+            caller_tid = self._resolve_caller_thread(sender)
+            self._require_compositor_or_headless(
+                action_label="get_a11y_ref_bounds", window_id=int(window_id)
+            )
+            self._ensure_window_access(
+                caller_tid, int(window_id), write=False, action_label="get_a11y_ref_bounds"
+            )
             bounds = self.a11y.get_ref_bounds(int(window_id), str(snap_id), str(ref_id))
             return GLib.Variant("(iiii)", (int(bounds[0]), int(bounds[1]), int(bounds[2]), int(bounds[3])))
 
         if method == "ListA11yWindows":
-            wins = self._filtered_a11y_windows()
+            caller_tid = self._resolve_caller_thread(sender)
+            wins = self._filtered_a11y_windows(thread_id=caller_tid)
             return GLib.Variant("(s)", (json.dumps(wins, ensure_ascii=False),))
 
         if method == "CaptureWindowPng":
             window_id = int(args[0])
             overlay_som = bool(args[1])
-            crop = dict(args[2]) or None
+            raw_crop = dict(args[2])
+            caller_tid = self._resolve_caller_thread(sender, raw_crop.pop("thread_token", None))
+            crop = raw_crop or None
+            comp_avail = self._require_compositor_or_headless(
+                action_label="capture_window", window_id=window_id
+            )
+            self._ensure_window_access(
+                caller_tid, window_id, write=False, action_label="capture_window"
+            )
             logical_size: tuple[int, int] | None = None
             app_id = ""
-            if self.compositor.is_available():
+            if comp_avail:
                 win_meta = self.compositor.get_window_by_id(window_id)
                 if win_meta is None:
                     self.audit.log("gui", "capture_window", "deny", detail={"window_id": window_id, "reason": "not_readable"})
@@ -2150,6 +3459,10 @@ class MutaDaemonService:
                 raw_geom = win_meta.get("geometry")
                 if isinstance(raw_geom, (list, tuple)) and len(raw_geom) == 4 and int(raw_geom[2]) > 0 and int(raw_geom[3]) > 0:
                     logical_size = (int(raw_geom[2]), int(raw_geom[3]))
+            else:
+                self._enforce_window_read_policy(
+                    window_id, "", "OWNER_AI", True, action_label="capture_window"
+                )
             snap = self.a11y.get_latest_snapshot(window_id) if overlay_som else None
             payload = self.capture.capture_png_b64(
                 window_id,
@@ -2166,24 +3479,71 @@ class MutaDaemonService:
             )
             return GLib.Variant("(s)", (json.dumps(payload, ensure_ascii=False),))
 
+        if method == "SetWindowOverlay":
+            caller_tid = self._resolve_caller_thread(sender)
+            wid = int(args[0])
+            mode = str(args[1] or "set")
+            raw_json = str(args[2] or "[]")
+            ttl_ms = int(args[3])
+            try:
+                parsed_items = json.loads(raw_json)
+            except json.JSONDecodeError as exc:
+                raise MutaError(ERR_INVALID_ARGUMENT, f"Invalid items_json: {exc}") from exc
+            res = self._handle_set_window_overlay(
+                wid,
+                mode,
+                parsed_items,
+                ttl_ms=ttl_ms if ttl_ms > 0 else None,
+                thread_id=caller_tid,
+            )
+            return GLib.Variant("(s)", (json.dumps(res, ensure_ascii=False),))
+
+        if method == "ClearWindowOverlay":
+            caller_tid = self._resolve_caller_thread(sender)
+            wid = int(args[0])
+            item_ids = [str(x) for x in (args[1] or [])]
+            res = self._handle_clear_window_overlay(wid, item_ids, thread_id=caller_tid)
+            return GLib.Variant("(s)", (json.dumps(res, ensure_ascii=False),))
+
+        if method == "ListWindowOverlays":
+            caller_tid = self._resolve_caller_thread(sender)
+            wid = int(args[0])
+            res = self._handle_list_window_overlays(wid, thread_id=caller_tid)
+            return GLib.Variant("(s)", (json.dumps(res, ensure_ascii=False),))
+
         if method == "ConsoleExec":
+            caller_tid = self._resolve_caller_thread(sender)
             session_id, command, timeout_ms = str(args[0]), str(args[1]), int(args[2])
-            res = self.console.exec(session_id, command, timeout_ms=timeout_ms)
+            self._ensure_console_access(caller_tid, session_id, action_label="exec")
+            cancel_ev = self.orchestrator.get_active_cancel_event(caller_tid)
+            res = self.console.exec(
+                session_id, command, timeout_ms=timeout_ms, cancel_event=cancel_ev
+            )
             return GLib.Variant(
                 "(isssb)",
                 (res.exit_code, res.stdout, res.stderr, res.cwd, res.timed_out),
             )
 
         if method == "ConsoleSendInput":
-            self.console.send_input(str(args[0]), str(args[1]))
+            caller_tid = self._resolve_caller_thread(sender)
+            session_id = str(args[0])
+            self._ensure_console_access(caller_tid, session_id, action_label="send_input")
+            self.console.send_input(session_id, str(args[1]))
             return None
 
         if method == "ConsoleReadBuffer":
-            next_seq, text = self.console.read_buffer(str(args[0]), int(args[1]))
+            caller_tid = self._resolve_caller_thread(sender)
+            session_id = str(args[0])
+            self._ensure_console_access(caller_tid, session_id, action_label="read_buffer")
+            next_seq, text = self.console.read_buffer(session_id, int(args[1]))
             return GLib.Variant("(us)", (next_seq, text))
 
         if method == "ConsoleListSessions":
-            return GLib.Variant("(s)", (json.dumps(self.console.list_sessions(), ensure_ascii=False),))
+            caller_tid = self._resolve_caller_thread(sender)
+            return GLib.Variant(
+                "(s)",
+                (json.dumps(self._filter_console_sessions(caller_tid), ensure_ascii=False),),
+            )
 
         if method == "ConsoleOpenExternalTerminal":
             ok = self.console.open_external_terminal(str(args[0]), wayland_display=str(args[1]))
@@ -2241,44 +3601,109 @@ class MutaDaemonService:
 
         if method == "SubmitChat":
             text, attached = str(args[0]), [int(x) for x in args[1]]
-            drv = self.agents.active()
-            thread = self.chats.ensure_active(driver=self.agents.active_name, model=drv.get_model())
-            thread_id = thread.id
-            prior_messages = list(thread.messages)
-            backend_sid = thread.backend_session_id
-            self.chats.append_message(
-                thread_id,
-                "user",
-                text,
-                {"thread_id": thread_id},
-                driver=self.agents.active_name,
-                model=drv.get_model(),
-            )
-            drv.set_session_context(backend_sid, prior_messages)
-            drv.set_prompt_context(
-                self.instructions.config,
-                thread.instructions,
-                boost_active=self._boost_active,
-            )
-
-            def _on_thread_msg(role: str, msg_text: str, meta: dict[str, Any]) -> None:
-                enriched = {**meta, "thread_id": thread_id}
-                bsid = str(enriched.get("backend_session_id") or "").strip()
-                if bsid:
-                    self.chats.set_backend_session_id(thread_id, bsid)
-                if not (role == "system" and enriched.get("status") == "running"):
-                    self.chats.append_message(
-                        thread_id,
-                        role,
-                        msg_text,
-                        enriched,
-                        driver=str(enriched.get("driver") or self.agents.active_name),
-                        model=str(enriched.get("model") or drv.get_model()),
-                    )
-                self._emit_chat_message(role, msg_text, enriched)
-
-            drv.submit(text, attached, _on_thread_msg)
+            self.orchestrator.submit(None, text, attached, conflict_mode="exclude")
             return None
+
+        if method == "SubmitChatToThread":
+            tid = str(args[0]).strip() or None
+            text = str(args[1])
+            attached = [int(x) for x in args[2]]
+            cmode_raw = str(args[3] or "ask").strip().lower()
+            cmode: Literal["ask", "wait", "exclude"] = (
+                cmode_raw if cmode_raw in ("ask", "wait", "exclude") else "ask"  # type: ignore[assignment]
+            )
+            res = self.orchestrator.submit(tid, text, attached, conflict_mode=cmode)
+            return GLib.Variant("(s)", (json.dumps(res, ensure_ascii=False),))
+
+        if method == "QueueChatMessage":
+            tid, text = str(args[0]).strip(), str(args[1])
+            res = self.orchestrator.queue_message(tid, text)
+            return GLib.Variant("(s)", (json.dumps(res, ensure_ascii=False),))
+
+        if method == "CancelQueuedMessage":
+            tid, item_id = str(args[0]).strip(), str(args[1]).strip()
+            ok = self.orchestrator.cancel_queued_message(tid, item_id)
+            return GLib.Variant("(b)", (ok,))
+
+        if method == "SteerChatThread":
+            tid, item_id = str(args[0]).strip(), str(args[1]).strip()
+            ok = self.orchestrator.steer_thread(tid, item_id)
+            return GLib.Variant("(b)", (ok,))
+
+        if method == "StopChatThread":
+            tid = str(args[0]).strip()
+            ok = self.orchestrator.stop_thread(tid)
+            return GLib.Variant("(b)", (ok,))
+
+        if method == "StopAllChats":
+            self._cancel_all_pending_approvals()
+            cnt = self.orchestrator.stop_all()
+            self.agents.active().stop()
+            return GLib.Variant("(u)", (int(cnt),))
+
+        if method == "GetThreadRuntimeStates":
+            return GLib.Variant("(s)", (json.dumps(self.orchestrator.get_all_states(), ensure_ascii=False),))
+
+        if method == "SetChatPinned":
+            tid, pinned = str(args[0]).strip(), bool(args[1])
+            ok = self.chats.set_thread_pinned(tid, pinned)
+            return GLib.Variant("(b)", (ok,))
+
+        if method == "GetChatThreadMessages":
+            tid = str(args[0]).strip() or None
+            before_idx = int(args[1])
+            limit = int(args[2]) or 50
+            page = self.chats.get_thread_messages_page(
+                tid,
+                before_index=before_idx if before_idx >= 0 else None,
+                limit=limit,
+            )
+            if page is None:
+                page = {
+                    "thread_id": tid or "",
+                    "messages": [],
+                    "start_index": 0,
+                    "end_index": 0,
+                    "total_count": 0,
+                    "has_more": False,
+                }
+            return GLib.Variant("(s)", (json.dumps(page, ensure_ascii=False),))
+
+        if method == "PruneExpiredChatThreads":
+            deleted = self._prune_expired_chats()
+            return GLib.Variant("(as)", (deleted,))
+
+        if method == "AskUser":
+            tid = str(args[0]).strip()
+            raw_payload = str(args[1] or "{}")
+            try:
+                parsed = json.loads(raw_payload)
+                if not isinstance(parsed, dict):
+                    parsed = {"prompt": raw_payload}
+            except Exception:
+                parsed = {"prompt": raw_payload}
+            caller_tid = self._resolve_caller_thread(sender, parsed.pop("_thread_token", None))
+            eff_tid = caller_tid or tid
+            res = self.orchestrator.ask_user(eff_tid, parsed)
+            return GLib.Variant("(s)", (json.dumps(res, ensure_ascii=False),))
+
+        if method == "ResolveUserQuestion":
+            qid = str(args[0]).strip()
+            raw_resp = str(args[1] or "{}")
+            try:
+                parsed = json.loads(raw_resp)
+                if not isinstance(parsed, dict):
+                    parsed = {"status": "answered", "answer": raw_resp}
+            except Exception:
+                parsed = {"status": "answered", "answer": raw_resp}
+            ok = self.orchestrator.resolve_user_question(qid, parsed)
+            return GLib.Variant("(b)", (ok,))
+
+        if method == "ReportAgentProgress":
+            tid, msg, kind = str(args[0]).strip(), str(args[1]), str(args[2] or "note")
+            caller_tid = self._resolve_caller_thread(sender)
+            ok = self.orchestrator.report_progress(caller_tid or tid, msg, kind)
+            return GLib.Variant("(b)", (ok,))
 
         if method == "SetAgentDriver":
             drv_name = str(args[0])
@@ -2314,47 +3739,63 @@ class MutaDaemonService:
             return GLib.Variant("(b)", (True,))
 
         if method == "StopChat":
+            aid = self.chats.active_id
+            if aid:
+                self.orchestrator.stop_thread(aid)
             self.agents.active().stop()
             return None
 
         if method == "ResetChatSession":
+            aid = self.chats.active_id
+            if aid:
+                self.orchestrator.stop_thread(aid)
             drv = self.agents.active()
-            drv.reset_session()
             self.chats.create_thread(driver=self.agents.active_name, model=drv.get_model())
             return None
 
         if method == "ListChatThreads":
-            return GLib.Variant("(s)", (json.dumps(self.chats.list_threads(), ensure_ascii=False),))
+            ttl_days = int(getattr(self.policy.config.agent, "history_ttl_days", 30) or 0)
+            prot = self.orchestrator.protected_thread_ids()
+            listing = self.chats.list_threads(ttl_days=ttl_days, protected_ids=prot)
+            all_rt = self.orchestrator.get_all_states().get("threads", {})
+            for item in listing.get("threads", []):
+                rt = all_rt.get(item["id"])
+                item["runtime_state"] = rt["state"] if rt else "idle"
+                item["unread"] = bool(rt["unread"]) if rt else False
+                item["has_pending_question"] = bool(rt and rt.get("pending_question"))
+                item["queued_count"] = len(rt.get("queued_messages") or []) if rt else 0
+            return GLib.Variant("(s)", (json.dumps(listing, ensure_ascii=False),))
 
         if method == "GetChatThread":
             tid = str(args[0]).strip() or None
-            thread_dict = self.chats.get_thread(tid)
+            thread_dict = self.chats.get_thread(tid, touch=True)
             if thread_dict is None:
                 drv = self.agents.active()
                 thread_dict = self.chats.ensure_active(
                     driver=self.agents.active_name, model=drv.get_model()
                 ).to_dict()
+            self.orchestrator.mark_thread_read(str(thread_dict["id"]))
+            thread_dict["runtime"] = self.orchestrator.get_thread_state(str(thread_dict["id"]))
             return GLib.Variant("(s)", (json.dumps(thread_dict, ensure_ascii=False),))
 
         if method == "CreateChatThread":
             drv = self.agents.active()
-            drv.reset_session()
             thread = self.chats.create_thread(driver=self.agents.active_name, model=drv.get_model())
-            return GLib.Variant("(s)", (json.dumps(thread.to_dict(), ensure_ascii=False),))
+            tdict = thread.to_dict()
+            tdict["runtime"] = self.orchestrator.get_thread_state(thread.id)
+            return GLib.Variant("(s)", (json.dumps(tdict, ensure_ascii=False),))
 
         if method == "SelectChatThread":
             tid = str(args[0]).strip()
-            drv = self.agents.active()
-            drv.stop()
             thread_dict = self.chats.select_thread(tid)
-            drv.set_session_context(
-                str(thread_dict.get("backend_session_id") or ""),
-                list(thread_dict.get("messages") or []),
-            )
+            self.orchestrator.mark_thread_read(tid)
+            thread_dict["runtime"] = self.orchestrator.get_thread_state(tid)
             return GLib.Variant("(s)", (json.dumps(thread_dict, ensure_ascii=False),))
 
         if method == "DeleteChatThread":
             tid = str(args[0]).strip()
+            self.orchestrator.purge_thread(tid)
+            self.console.close_session(thread_console_session_id(tid), ignore_missing=True)
             ok = self.chats.delete_thread(tid)
             return GLib.Variant("(b)", (ok,))
 
@@ -2387,6 +3828,7 @@ class MutaDaemonService:
                     "disable_global": bool(saved.get("disable_global")),
                     "override_count": len(saved.get("rule_overrides") or {}),
                     "has_custom_text": bool(str(saved.get("custom_text") or "").strip()),
+                    "allow_overlay": saved.get("allow_overlay"),
                 },
             )
             return GLib.Variant("(b)", (True,))
@@ -2436,6 +3878,12 @@ class MutaDaemonService:
                 driver_kind=driver_kind_for(self.agents.active_name),
                 thread_instructions=thread_inst,
                 boost_active=boost_flag,
+                overlay_allowed=resolve_overlay_allowed(
+                    self.policy.config.windows.ai_overlay_default, thread_inst
+                ),
+                autonomous_mode=resolve_autonomous_mode(
+                    bool(self.policy.config.agent.autonomous_default), thread_inst
+                ),
             )
             return GLib.Variant("(s)", (json.dumps(composed.to_preview_dict(), ensure_ascii=False),))
 
@@ -2498,7 +3946,11 @@ class MutaDaemonService:
 
         if method == "RequestApproval":
             category, summary, detail, timeout_ms = str(args[0]), str(args[1]), dict(args[2]), int(args[3])
-            approved, opts = self._request_approval_sync(category, summary, detail, timeout_ms=timeout_ms)
+            caller_tid = self._resolve_caller_thread(sender, detail.pop("thread_token", None))
+            cancel_ev = self.orchestrator.get_active_cancel_event(caller_tid)
+            approved, opts = self._request_approval_sync(
+                category, summary, detail, timeout_ms=timeout_ms, cancel_event=cancel_ev
+            )
             return GLib.Variant("(bs)", (approved, json.dumps(opts, ensure_ascii=False)))
 
         if method == "ResolveApproval":
@@ -2532,9 +3984,11 @@ class MutaDaemonService:
 
         if method == "SetBoostState":
             active, paused = bool(args[0]), bool(args[1])
+            self._compositor_ever_seen = True
             self._boost_active = active
             self._boost_paused = paused if active else False
             self.console.refresh_sandbox_mounts()
+            self.orchestrator.notify_window_or_boost_changed()
             self.audit.log(
                 "boost",
                 "set_state",
@@ -2549,6 +4003,16 @@ class MutaDaemonService:
             self._emit_boost_state_changed()
             return GLib.Variant("(b)", (True,))
 
+        if method == "SetSessionLocked":
+            self.set_session_locked(bool(args[0]), source="compositor")
+            return GLib.Variant("(b)", (True,))
+
+        if method == "GetSessionState":
+            return GLib.Variant(
+                "(bb)",
+                (bool(self._session_locked), self._is_headless_fallback_active()),
+            )
+
         if method == "LaunchApp":
             res = self._launch_app_for_boost(
                 str(args[0]), str(args[1]), str(args[2]), str(args[3])
@@ -2562,5 +4026,35 @@ class MutaDaemonService:
         if method == "Heartbeat":
             self.watchdog.heartbeat(str(args[0]))
             return None
+
+        if method == "BindConnectionToken":
+            tok = str(args[0] or "").strip()
+            tid = self._resolve_caller_thread(sender, tok)
+            if not tid:
+                raise MutaError(ERR_PERMISSION_DENIED, "ERR_PERMISSION_DENIED: Invalid thread token")
+            if sender:
+                with self._sender_cache_lock:
+                    self._sender_thread_bindings[sender] = (tid, tok)
+            return GLib.Variant("(b)", (True,))
+
+        if method == "AccessUserClipboard":
+            act, text_val, tok = str(args[0] or "read"), str(args[1] or ""), str(args[2] or "")
+            caller_tid = self._resolve_caller_thread(sender, tok or None)
+            res = self._handle_access_user_clipboard(act, text_val, thread_id=caller_tid)
+            return GLib.Variant("(s)", (json.dumps(res, ensure_ascii=False),))
+
+        if method == "WindowHostClipboardAction":
+            wid, act, text_val, sel_all, tok = (
+                int(args[0]),
+                str(args[1] or "copy"),
+                str(args[2] or ""),
+                bool(args[3]),
+                str(args[4] or ""),
+            )
+            caller_tid = self._resolve_caller_thread(sender, tok or None)
+            res = self._handle_window_host_clipboard(
+                wid, act, text_val, sel_all, thread_id=caller_tid
+            )
+            return GLib.Variant("(s)", (json.dumps(res, ensure_ascii=False),))
 
         raise ValueError(f"Unknown D-Bus method: {method}")

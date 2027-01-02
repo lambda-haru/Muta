@@ -19,6 +19,7 @@ import {
   type SidebarThemePalette,
 } from './theme.js';
 import type {
+  ActivityLogItem,
   AiOwner,
   ApprovalRequest,
   BoostSandboxMode,
@@ -28,7 +29,11 @@ import type {
   InstructionsConfig,
   PolicyConfig,
   PolicyProfile,
+  QueuedChatMessage,
   SandboxDirMode,
+  ThreadRuntimeState,
+  UserQuestionRequest,
+  WindowConflictItem,
   WindowContextEntry,
   WindowInfo,
 } from './types.js';
@@ -82,6 +87,7 @@ export class MutaSidebar {
   private _consoleOpenTermBtn: any = null;
   private _footerBox: any = null;
   private _chatComposerCard: any = null;
+  private _chatQueueBox: any = null;
   private _chatInputRow: any = null;
   private _chatInputScroll: any = null;
   private _chatEntry: any = null;
@@ -153,6 +159,8 @@ export class MutaSidebar {
     disable_global: false,
     rule_overrides: {},
     custom_text: '',
+    allow_overlay: null,
+    autonomous_mode: null,
   };
   private _instEntryDirty = false;
   private _instSaveTimerId = 0;
@@ -164,13 +172,28 @@ export class MutaSidebar {
   private _thinkingLabel: any = null;
   private _approvals: ApprovalRequest[] = [];
   private _chatLog: ChatMessage[] = [];
+  private _chatTotalCount = 0;
+  private _chatLoadedStartIndex = 0;
+  private _loadingOlderMessages = false;
+  private _expandedActivityIds = new Set<string>();
+  private _threadStates = new Map<string, ThreadRuntimeState>();
+  private _questionDraftById = new Map<string, string>();
+  private _pendingWindowConflict: {
+    threadId: string;
+    text: string;
+    attachedWindowIds: number[];
+    conflicts: WindowConflictItem[];
+  } | null = null;
   private _activeThreadId = '';
   private _activeThreadTitle = '新しいチャット';
   private _chatThreads: Array<{
     id: string;
     title: string;
     updated_at: number;
+    last_used_at?: number;
     updated_label: string;
+    pinned?: boolean;
+    expires_in_days?: number | null;
     driver: string;
     model: string;
     has_backend_session: boolean;
@@ -179,6 +202,10 @@ export class MutaSidebar {
     window_contexts?: WindowContextEntry[];
     has_custom_instructions?: boolean;
     instructions?: ChatThreadInstructions;
+    runtime_state?: string;
+    unread?: boolean;
+    has_pending_question?: boolean;
+    queued_count?: number;
     preview: string;
   }> = [];
   private _shellLoginSessionId = '';
@@ -192,7 +219,7 @@ export class MutaSidebar {
   private _historyRenderSig = '';
   private _historyCardPressing = false;
   private _historyRefreshGen = 0;
-  private _consoleLog = '';
+  private _consoleLogsBySession = new Map<string, string>();
   private _consoleScrollPending = false;
   private _lastBodyScrollVal = 0;
   private _monitorsChangedId = 0;
@@ -272,6 +299,54 @@ export class MutaSidebar {
         return GLib.SOURCE_REMOVE;
       });
     });
+  }
+
+  private _activeConsoleSessionId(): string {
+    const tid = (this._activeThreadId || '').trim();
+    if (!tid) return 'default';
+    const clean = `thread_${tid}`.replace(/[^A-Za-z0-9_.-]/g, '_').slice(0, 48);
+    return clean || 'default';
+  }
+
+  private _getActiveConsoleLog(): string {
+    return this._consoleLogsBySession.get(this._activeConsoleSessionId()) || '';
+  }
+
+  private _appendActiveConsoleLog(text: string, sessionId = this._activeConsoleSessionId()): void {
+    const prev = this._consoleLogsBySession.get(sessionId) || '';
+    this._consoleLogsBySession.set(sessionId, prev + text);
+  }
+
+  shouldDeferContextWindow(win: WindowInfo, targetOwner: AiOwner): boolean {
+    if (targetOwner === 'OWNER_USER') return false;
+    if (this._handover.getSandboxMeta(win.id) || this._handover.isParkedOriginal(win.id)) {
+      return false;
+    }
+    const pol = this._policy;
+    if (targetOwner === 'OWNER_SHARED' && pol && !pol.windows.apply_handover_to_shared) {
+      return false;
+    }
+    const cls = classifyHighPrivilege(win.appId, pol);
+    if (!cls.isHighPrivilege || !cls.kind) {
+      return false;
+    }
+    const mode: HandoverMode =
+      cls.kind === 'nautilus'
+        ? (pol?.windows.nautilus_handover_mode ?? 'ask')
+        : cls.kind === 'terminal'
+          ? (pol?.windows.terminal_handover_mode ?? 'ask')
+          : 'direct';
+    if (mode === 'direct' && pol && !pol.windows.warn_high_privilege_confirm) {
+      return false;
+    }
+    return true;
+  }
+
+  handleDeferredContextWindows(items: Array<{ win: WindowInfo; targetOwner: AiOwner }>): void {
+    if (!Array.isArray(items) || items.length === 0) return;
+    // Route restored high-privilege non-sandboxed windows through normal HandoverManager flow (SEC-20)
+    const first = items[0];
+    this._requestWindowOwnerChange(first.win, first.targetOwner);
   }
 
   shouldDeferBoostWindow(win: WindowInfo): boolean {
@@ -1097,7 +1172,13 @@ export class MutaSidebar {
       this._consoleRunBtn.label = this._t('con.run');
     }
     if (this._consoleTopTitle && !this._consoleTopTitle.is_destroyed?.()) {
-      this._consoleTopTitle.text = this._t('con.title');
+      const sid = this._activeConsoleSessionId();
+      if (sid === 'default') {
+        this._consoleTopTitle.text = this._t('con.title');
+      } else {
+        const shortSid = sid.length > 18 ? `${sid.slice(0, 17)}…` : sid;
+        this._consoleTopTitle.text = this._t('con.title_thread', { id: shortSid });
+      }
     }
     if (this._consoleOpenTermBtn && !this._consoleOpenTermBtn.is_destroyed?.()) {
       this._consoleOpenTermBtn.label = this._t('con.open_term');
@@ -1277,6 +1358,9 @@ export class MutaSidebar {
         .filter((r) => r.decision === 'deny')
         .map((r) => r.app_id_pattern)
     );
+    if (this._instructionsDrawerOpen && !this._isInstEntryFocused()) {
+      this._renderInstructionsDrawer();
+    }
 
     let geomChanged = false;
     let chromeChanged = false;
@@ -1367,13 +1451,106 @@ export class MutaSidebar {
     this._thinkingLabel = null;
   }
 
-  private _startThinking(labelText: string): void {
+  private _activeThreadState(): ThreadRuntimeState | null {
+    return this._activeThreadId ? (this._threadStates.get(this._activeThreadId) ?? null) : null;
+  }
+
+  private _backgroundLockedWindowIds(): Set<number> {
+    const locked = new Set<number>();
+    for (const [tid, st] of this._threadStates.entries()) {
+      if (tid === this._activeThreadId) continue;
+      if (st.state !== 'running' && st.state !== 'waiting_user') continue;
+      for (const wid of st.locked_window_ids || []) {
+        locked.add(Number(wid));
+      }
+    }
+    return locked;
+  }
+
+  private _syncThinkingFromActiveState(): void {
+    const st = this._activeThreadState();
+    if (st && st.state === 'running') {
+      this._startThinking(st.thinking_text || 'Thinking', false);
+    } else {
+      this._stopThinking();
+    }
+    this._renderChatQueueCards();
+    this._updateChatComposerControls();
+  }
+
+  handleThreadStateChanged(threadId: string, state: ThreadRuntimeState): void {
+    if (!threadId) return;
+    this._threadStates.set(threadId, state);
+
+    const cached = this._chatThreads.find((t) => t.id === threadId);
+    if (cached) {
+      cached.runtime_state = state.state;
+      cached.unread = Boolean(state.unread);
+      cached.has_pending_question = Boolean(state.pending_question);
+      cached.queued_count = (state.queued_messages || []).length;
+    }
+
+    if (threadId === this._activeThreadId) {
+      if (state.state === 'running') {
+        this._startThinking(state.thinking_text || 'Thinking', false);
+      } else {
+        this._stopThinking();
+      }
+      this._renderChatQueueCards();
+      this._updateChatComposerControls();
+      if (this._activeTab === 'chat' && !this._historyOpen) {
+        this.render();
+      }
+    } else {
+      if (state.unread || state.pending_question) {
+        this._chatUnread = true;
+      }
+      if (this._historyOpen) {
+        this._historyRenderSig = '';
+        this.render();
+      }
+    }
+    this._updateTabStyles();
+  }
+
+  handleUserQuestionRequested(_questionId: string, threadId: string, payload: UserQuestionRequest): void {
+    const isViewingTarget =
+      this._visible &&
+      this._activeTab === 'chat' &&
+      !this._historyOpen &&
+      threadId === this._activeThreadId;
+    if (!isViewingTarget) {
+      this._chatUnread = true;
+      const snippet = (payload.prompt || '').replace(/\s+/g, ' ').slice(0, 140);
+      Main.notify(this._t('chat.ask_notify_title'), snippet);
+    }
+    this._updateTabStyles();
+    if (threadId === this._activeThreadId && this._activeTab === 'chat' && !this._historyOpen) {
+      this.render();
+    } else if (this._historyOpen) {
+      this._historyRenderSig = '';
+      this.render();
+    }
+  }
+
+  handleUserQuestionResolved(questionId: string, threadId: string): void {
+    this._questionDraftById.delete(questionId);
+    this._updateTabStyles();
+    if (threadId === this._activeThreadId && this._activeTab === 'chat' && !this._historyOpen) {
+      this.render();
+    } else if (this._historyOpen) {
+      this._historyRenderSig = '';
+      this.render();
+    }
+  }
+
+  private _startThinking(labelText: string, shouldRender = true): void {
     this._stopThinkingTimer();
     this._isThinking = true;
     this._thinkingText = labelText.replace(/\.+$/, '').trim() || 'Thinking';
     this._thinkingDotCount = 1;
     this._updateChatComposerControls();
-    if (this._activeTab === 'chat') {
+    if (shouldRender && this._activeTab === 'chat' && !this._historyOpen) {
       this.render();
     }
     this._thinkingTimerId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 420, () => {
@@ -1399,10 +1576,12 @@ export class MutaSidebar {
     this._updateChatComposerControls();
   }
 
-  appendChatMessage(role: string, text: string, meta: Record<string, string> = {}): void {
-    const incomingThread = meta.thread_id || '';
+  appendChatMessage(role: string, text: string, meta: Record<string, any> = {}): void {
+    const incomingThread = String(meta.thread_id || '');
     if (incomingThread && this._activeThreadId && incomingThread !== this._activeThreadId) {
       if (role !== 'user' && meta.status !== 'running') {
+        this._chatUnread = true;
+        this._updateTabStyles();
         this._refreshChatThreads();
       }
       return;
@@ -1412,11 +1591,19 @@ export class MutaSidebar {
     }
 
     if (role === 'system' && meta.status === 'running') {
-      this._startThinking(text);
+      this._startThinking(text, false);
+      if (this._thinkingLabel && !this._thinkingLabel.is_destroyed?.()) {
+        this._thinkingLabel.text = `${this._thinkingText}${'.'.repeat(this._thinkingDotCount)}`;
+      } else if (this._activeTab === 'chat' && !this._historyOpen) {
+        this.render();
+      }
       return;
     }
     if (role !== 'user') {
-      this._stopThinking();
+      const st = this._activeThreadState();
+      if (!st || st.state !== 'running') {
+        this._stopThinking();
+      }
       if (this._activeTab !== 'chat') {
         this._chatUnread = true;
       }
@@ -1424,10 +1611,26 @@ export class MutaSidebar {
     const now = new Date();
     const hh = String(now.getHours()).padStart(2, '0');
     const mm = String(now.getMinutes()).padStart(2, '0');
-    this._chatLog.push({ role, text, meta, timestamp: `${hh}:${mm}` });
-    if (this._chatLog.length > 200) {
-      this._chatLog.shift();
+    const cleanMeta: Record<string, string> = {};
+    for (const [k, v] of Object.entries(meta || {})) {
+      if (k === 'activity_log' || k === 'question_card') continue;
+      cleanMeta[k] = String(v);
     }
+    const msgObj: ChatMessage = {
+      id: `live_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      role,
+      text,
+      meta: cleanMeta,
+      timestamp: `${hh}:${mm}`,
+    };
+    if (Array.isArray(meta.activity_log) && meta.activity_log.length > 0) {
+      msgObj.activity_log = meta.activity_log as ActivityLogItem[];
+    }
+    if (meta.question_card && typeof meta.question_card === 'object') {
+      msgObj.question_card = meta.question_card;
+    }
+    this._chatLog.push(msgObj);
+    this._chatTotalCount += 1;
     this._updateTabStyles();
     if (this._activeTab === 'chat' && !this._historyOpen) {
       this.render();
@@ -1449,7 +1652,7 @@ export class MutaSidebar {
     if (!Array.isArray(raw) || raw.length === 0) return [];
     const liveById = new Map<number, WindowInfo>();
     for (const w of this._compositor.getManagedWindows()) {
-      if (!this._handover.isParkedOriginal(w.id) && !this._compositor.isProtectedApp(w.appId)) {
+      if (!this._handover.isParkedOriginal(w.id) && !this._compositor.isBoostExcludedApp(w.appId)) {
         liveById.set(w.id, w);
       }
     }
@@ -1490,9 +1693,10 @@ export class MutaSidebar {
       this._compositor.replaceBoostSnapshot(target);
       return;
     }
+    const bgProtected = this._backgroundLockedWindowIds();
     this._applyingWindowContext = true;
     try {
-      this._compositor.applyWindowContextMap(target);
+      this._compositor.applyWindowContextMap(target, bgProtected);
     } finally {
       this._applyingWindowContext = false;
     }
@@ -1521,7 +1725,7 @@ export class MutaSidebar {
 
     const liveWins = this._compositor
       .getManagedWindows()
-      .filter((w) => !this._handover.isParkedOriginal(w.id) && !this._compositor.isProtectedApp(w.appId));
+      .filter((w) => !this._handover.isParkedOriginal(w.id) && !this._compositor.isBoostExcludedApp(w.appId));
     const liveIds = new Set<number>(liveWins.map((w) => w.id));
 
     let globalDirty = false;
@@ -1541,7 +1745,12 @@ export class MutaSidebar {
       }
     }
 
+    const bgLocked = this._backgroundLockedWindowIds();
     for (const w of liveWins) {
+      // Never attribute windows actively locked by a background running thread into the active viewed thread
+      if (bgLocked.has(w.id)) {
+        continue;
+      }
       const isActive = w.owner !== 'OWNER_USER' || w.readable;
       if (this._pendingGlobalIds.has(w.id) && isActive) {
         this._pendingGlobalIds.delete(w.id);
@@ -1598,7 +1807,7 @@ export class MutaSidebar {
   }
 
   private _toggleWindowGlobal(w: WindowInfo): void {
-    if (this._compositor.isProtectedApp(w.appId)) return;
+    if (this._compositor.isBoostExcludedApp(w.appId)) return;
 
     if (this._globalWindows.has(w.id)) {
       // Turning Global OFF keeps the window in the current session only (stopped from following other sessions)
@@ -1662,11 +1871,39 @@ export class MutaSidebar {
         if (k) overrides[k] = Boolean(v);
       }
     }
+    const rawOverlay = raw?.allow_overlay;
+    const allowOverlay: boolean | null =
+      rawOverlay === true ? true : rawOverlay === false ? false : null;
+    const rawAuto = raw?.autonomous_mode;
+    const autonomousMode: boolean | null =
+      rawAuto === true ? true : rawAuto === false ? false : null;
     return {
       disable_global: Boolean(raw?.disable_global),
       rule_overrides: overrides,
       custom_text: String(raw?.custom_text ?? ''),
+      allow_overlay: allowOverlay,
+      autonomous_mode: autonomousMode,
     };
+  }
+
+  private _getGlobalOverlayDefault(): boolean {
+    return this._policy?.windows?.ai_overlay_default !== false;
+  }
+
+  private _getEffectiveOverlayAllowed(): boolean {
+    const ov = this._threadInstructions.allow_overlay;
+    if (ov === true || ov === false) return ov;
+    return this._getGlobalOverlayDefault();
+  }
+
+  private _getGlobalAutonomousDefault(): boolean {
+    return Boolean(this._policy?.agent?.autonomous_default);
+  }
+
+  private _getEffectiveAutonomousMode(): boolean {
+    const am = this._threadInstructions.autonomous_mode;
+    if (am === true || am === false) return am;
+    return this._getGlobalAutonomousDefault();
   }
 
   private _isInstEntryFocused(): boolean {
@@ -1716,6 +1953,18 @@ export class MutaSidebar {
       disable_global: Boolean(this._threadInstructions.disable_global),
       rule_overrides: { ...this._threadInstructions.rule_overrides },
       custom_text: this._threadInstructions.custom_text,
+      allow_overlay:
+        this._threadInstructions.allow_overlay === true
+          ? true
+          : this._threadInstructions.allow_overlay === false
+            ? false
+            : null,
+      autonomous_mode:
+        this._threadInstructions.autonomous_mode === true
+          ? true
+          : this._threadInstructions.autonomous_mode === false
+            ? false
+            : null,
     };
     this._setInstStatusText('chat.inst_saving');
     return this._daemon
@@ -1753,7 +2002,15 @@ export class MutaSidebar {
     if (hasCustomText) {
       activeCount++;
     }
-    const hasOverrides = ti.disable_global || Object.keys(ti.rule_overrides).length > 0;
+    const hasOverlayOverride =
+      ti.allow_overlay === true || ti.allow_overlay === false;
+    const hasAutoOverride =
+      ti.autonomous_mode === true || ti.autonomous_mode === false;
+    const hasOverrides =
+      ti.disable_global ||
+      Object.keys(ti.rule_overrides).length > 0 ||
+      hasOverlayOverride ||
+      hasAutoOverride;
     const hasThreadCustom = hasOverrides || hasCustomText;
     const modeModified = this._instructionsConfig.system_prompt_mode !== 'append';
     return { activeCount, hasThreadCustom, hasOverrides, modeModified };
@@ -1763,20 +2020,40 @@ export class MutaSidebar {
     thread: {
       id: string;
       title: string;
-      messages: Array<{ role: string; text: string; timestamp?: string; meta?: Record<string, string> }>;
+      messages: ChatMessage[];
       window_contexts?: WindowContextEntry[];
       instructions?: ChatThreadInstructions;
+      runtime?: ThreadRuntimeState;
     },
     applyWindows = true
   ): void {
     this._activeThreadId = thread.id || '';
     this._activeThreadTitle = thread.title || '新しいチャット';
-    this._chatLog = (thread.messages || []).map((m) => ({
+    const allMsgs: ChatMessage[] = (thread.messages || []).map((m, idx) => ({
+      id: m.id || `m_${idx}`,
       role: m.role,
       text: m.text,
       timestamp: m.timestamp || '',
       meta: m.meta || {},
+      activity_log: Array.isArray(m.activity_log) ? m.activity_log : undefined,
+      question_card: m.question_card && typeof m.question_card === 'object' ? m.question_card : undefined,
     }));
+    const INITIAL_PAGE = 50;
+    this._chatTotalCount = allMsgs.length;
+    if (allMsgs.length > INITIAL_PAGE) {
+      this._chatLoadedStartIndex = allMsgs.length - INITIAL_PAGE;
+      this._chatLog = allMsgs.slice(this._chatLoadedStartIndex);
+    } else {
+      this._chatLoadedStartIndex = 0;
+      this._chatLog = allMsgs;
+    }
+    this._loadingOlderMessages = false;
+    this._pendingWindowConflict = null;
+
+    if (thread.runtime && this._activeThreadId) {
+      this._threadStates.set(this._activeThreadId, thread.runtime);
+    }
+
     this._cancelInstSaveTimer();
     this._instEntryDirty = false;
     this._threadInstructions = this._normalizeThreadInstructions(thread.instructions);
@@ -1792,12 +2069,46 @@ export class MutaSidebar {
       this._applyActiveWindowContextToCompositor();
     }
 
+    this._syncThinkingFromActiveState();
     this._updateChatTopBar();
     this._updateChatComposerControls();
     if (this._instructionsDrawerOpen) {
       this._renderActiveDrawer();
     }
     this.render();
+  }
+
+  private _loadOlderChatMessages(): void {
+    if (this._loadingOlderMessages || this._chatLoadedStartIndex <= 0 || !this._activeThreadId) {
+      return;
+    }
+    this._loadingOlderMessages = true;
+    const tid = this._activeThreadId;
+    const beforeIdx = this._chatLoadedStartIndex;
+    this._daemon
+      .getChatThreadMessages(tid, beforeIdx, 50)
+      .then((page) => {
+        if (tid !== this._activeThreadId) return;
+        const older = (page.messages || []).map((m, idx) => ({
+          id: m.id || `m_${page.start_index + idx}`,
+          role: m.role,
+          text: m.text,
+          timestamp: m.timestamp || '',
+          meta: m.meta || {},
+          activity_log: Array.isArray(m.activity_log) ? m.activity_log : undefined,
+          question_card: m.question_card && typeof m.question_card === 'object' ? m.question_card : undefined,
+        }));
+        this._chatLog = [...older, ...this._chatLog];
+        this._chatLoadedStartIndex = page.start_index;
+        this._chatTotalCount = Math.max(this._chatTotalCount, page.total_count);
+      })
+      .catch((e) => logError(e, 'Muta: getChatThreadMessages failed'))
+      .finally(() => {
+        this._loadingOlderMessages = false;
+        if (this._activeTab === 'chat' && !this._historyOpen) {
+          this.render();
+        }
+      });
   }
 
   private _loadActiveChatThread(initialBootstrap = false): void {
@@ -1840,17 +2151,25 @@ export class MutaSidebar {
     return JSON.stringify([
       activeId,
       Array.from(this._globalWindows.keys()),
-      threads.map((t) => [
-        t.id,
-        t.title,
-        t.updated_at,
-        t.message_count,
-        this._liveWindowCountForThread(t),
-        t.preview,
-        t.driver,
-        t.has_backend_session,
-        Boolean(t.has_custom_instructions),
-      ]),
+      threads.map((t) => {
+        const rt = this._threadStates.get(t.id);
+        return [
+          t.id,
+          t.title,
+          t.updated_at,
+          t.message_count,
+          this._liveWindowCountForThread(t),
+          t.preview,
+          t.driver,
+          t.has_backend_session,
+          Boolean(t.has_custom_instructions),
+          Boolean(t.pinned),
+          t.expires_in_days ?? null,
+          rt?.state ?? t.runtime_state ?? 'idle',
+          Boolean(rt?.unread ?? t.unread),
+          Boolean(rt?.pending_question ?? t.has_pending_question),
+        ];
+      }),
     ]);
   }
 
@@ -1991,32 +2310,88 @@ export class MutaSidebar {
     }
   }
 
-  private _sendChatPrompt(rawText: string): void {
+  private _sendChatPrompt(rawText: string, conflictMode: 'ask' | 'wait' | 'exclude' = 'ask'): void {
     const text = rawText.trim();
     if (!text) return;
     const savePromise = this._flushThreadInstructionsNow();
-    if (this._chatEntry) {
+    if (this._chatEntry && conflictMode === 'ask') {
       this._chatEntry.set_text('');
     }
     this._pickerOpen = false;
     this._instructionsDrawerOpen = false;
     this._historyOpen = false;
+    this._pendingWindowConflict = null;
     this._renderActiveDrawer();
     this._updateChatComposerControls();
-    if (this._activeThreadTitle === '新しいチャット') {
-      const oneLine = text.replace(/\s+/g, ' ');
-      this._activeThreadTitle = oneLine.length <= 42 ? oneLine : `${oneLine.slice(0, 41)}…`;
+
+    const activeState = this._activeThreadState();
+    const tid = this._activeThreadId;
+
+    // 1. If waiting for a user question/action, route chat input directly as the answer!
+    if (activeState?.pending_question && tid) {
+      const q = activeState.pending_question;
+      const status = q.kind === 'action' ? 'completed' : 'answered';
+      this._daemon
+        .resolveUserQuestion(q.question_id, { status, answer: text, selected_choice: '' })
+        .catch((err) => {
+          this.appendChatMessage('system', `Failed to send reply: ${err}`, { status: 'error' });
+        });
+      return;
     }
-    this.appendChatMessage('user', text);
+
+    // 2. If active thread is currently running, append to mid-run queue card (never cancels!)
+    if (activeState?.state === 'running' && tid) {
+      this._daemon
+        .queueChatMessage(tid, text)
+        .catch((err) => {
+          this.appendChatMessage('system', `Failed to queue message: ${err}`, { status: 'error' });
+        });
+      return;
+    }
+
+    // 3. Normal or queued start: compute attached windows (excluding windows locked by background threads only when user chooses 'exclude')
     const aiIds = this._compositor
       .getManagedWindows()
-      .filter((w) => w.owner !== 'OWNER_USER' || w.readable)
+      .filter((w) => {
+        if (this._handover.isParkedOriginal(w.id) || this._compositor.isBoostExcludedApp(w.appId)) {
+          return false;
+        }
+        if (this._compositor.isBoostActive()) {
+          return w.owner !== 'OWNER_USER' || w.readable;
+        }
+        return this._sessionWindows.has(w.id) || this._globalWindows.has(w.id) || (w.owner !== 'OWNER_USER' || w.readable);
+      })
       .map((w) => w.id);
+
     savePromise.finally(() => {
-      this._daemon.submitChat(text, aiIds).catch((err) => {
-        this._stopThinking();
-        this.appendChatMessage('system', `Failed to send: ${err}`, { status: 'error' });
-      });
+      this._daemon
+        .submitChatToThread(tid, text, aiIds, conflictMode)
+        .then((res) => {
+          if (res.status === 'window_conflict' && Array.isArray(res.conflicts) && res.conflicts.length > 0) {
+            this._pendingWindowConflict = {
+              threadId: res.thread_id || tid,
+              text,
+              attachedWindowIds: aiIds,
+              conflicts: res.conflicts,
+            };
+            this.render();
+            return;
+          }
+          if (res.thread_id && !this._activeThreadId) {
+            this._activeThreadId = res.thread_id;
+          }
+          if (res.status === 'started' || res.status === 'queued') {
+            if (this._activeThreadTitle === '新しいチャット') {
+              const oneLine = text.replace(/\s+/g, ' ');
+              this._activeThreadTitle = oneLine.length <= 42 ? oneLine : `${oneLine.slice(0, 41)}…`;
+            }
+            this.appendChatMessage('user', text, { thread_id: this._activeThreadId });
+          }
+        })
+        .catch((err) => {
+          this._stopThinking();
+          this.appendChatMessage('system', `Failed to send: ${err}`, { status: 'error' });
+        });
     });
   }
 
@@ -2107,12 +2482,14 @@ export class MutaSidebar {
         : 'muta-inst-pill';
     }
     if (this._chatSendBtn && !this._chatSendBtn.is_destroyed?.()) {
+      const hasDraft = Boolean(this._chatEntry && !this._chatEntry.is_destroyed?.() && this._chatEntry.get_text().trim().length > 0);
+      const showStop = this._isThinking && !hasDraft;
       if (this._chatSendIcon && !this._chatSendIcon.is_destroyed?.()) {
-        this._chatSendIcon.icon_name = this._isThinking
+        this._chatSendIcon.icon_name = showStop
           ? 'media-playback-stop-symbolic'
           : 'go-up-symbolic';
       }
-      this._chatSendBtn.style_class = this._isThinking
+      this._chatSendBtn.style_class = showStop
         ? 'muta-chat-send muta-chat-send-stop'
         : 'muta-chat-send';
     }
@@ -2349,6 +2726,110 @@ export class MutaSidebar {
     top.add_child(closeBtn);
     this._chatPickerBox.add_child(top);
 
+    // 1b. Per-chat Window Overlay permission toggle (inherits global Settings default when null)
+    const globalOverlayDefault = this._getGlobalOverlayDefault();
+    const effOverlayAllowed = this._getEffectiveOverlayAllowed();
+    const hasOverlayDelta = ti.allow_overlay === true || ti.allow_overlay === false;
+    const overlayBtn = new St.Button({
+      style_class: effOverlayAllowed ? 'muta-picker-item muta-picker-item-active' : 'muta-picker-item',
+      x_expand: true,
+    });
+    const overlayRow = new St.BoxLayout({ style_class: 'muta-inst-rule-row', x_expand: true });
+    overlayRow.add_child(
+      new St.Label({
+        text: effOverlayAllowed ? '☑' : '☐',
+        style_class: effOverlayAllowed ? 'muta-picker-check' : 'muta-inst-check-off',
+        y_align: Clutter.ActorAlign.CENTER,
+      })
+    );
+    overlayRow.add_child(
+      new St.Label({
+        text: this._t('chat.inst_overlay_label'),
+        style_class: 'muta-picker-item-label',
+        x_expand: true,
+        y_align: Clutter.ActorAlign.CENTER,
+      })
+    );
+    overlayRow.add_child(
+      new St.Label({
+        text: effOverlayAllowed ? this._t('chat.inst_overlay_on') : this._t('chat.inst_overlay_off'),
+        style_class: effOverlayAllowed
+          ? 'muta-inst-tag muta-inst-tag-overlay-on'
+          : 'muta-inst-tag muta-inst-tag-overlay-off',
+        y_align: Clutter.ActorAlign.CENTER,
+      })
+    );
+    if (hasOverlayDelta) {
+      overlayRow.add_child(
+        new St.Label({
+          text: this._t('chat.inst_custom_tag'),
+          style_class: 'muta-inst-tag',
+          y_align: Clutter.ActorAlign.CENTER,
+        })
+      );
+    }
+    overlayBtn.set_child(overlayRow);
+    overlayBtn.connect('clicked', () => {
+      const nextVal = !effOverlayAllowed;
+      ti.allow_overlay = nextVal === globalOverlayDefault ? null : nextVal;
+      this._instEntryDirty = true;
+      this._flushThreadInstructionsNow(this._activeThreadId, true);
+      this._renderInstructionsDrawer();
+    });
+    this._chatPickerBox.add_child(overlayBtn);
+
+    // 1c. Per-chat Autonomous Task Completion Mode toggle (inherits global Settings default when null)
+    const globalAutoDefault = this._getGlobalAutonomousDefault();
+    const effAutoMode = this._getEffectiveAutonomousMode();
+    const hasAutoDelta = ti.autonomous_mode === true || ti.autonomous_mode === false;
+    const autoBtn = new St.Button({
+      style_class: effAutoMode ? 'muta-picker-item muta-picker-item-active' : 'muta-picker-item',
+      x_expand: true,
+    });
+    const autoRow = new St.BoxLayout({ style_class: 'muta-inst-rule-row', x_expand: true });
+    autoRow.add_child(
+      new St.Label({
+        text: effAutoMode ? '☑' : '☐',
+        style_class: effAutoMode ? 'muta-picker-check' : 'muta-inst-check-off',
+        y_align: Clutter.ActorAlign.CENTER,
+      })
+    );
+    autoRow.add_child(
+      new St.Label({
+        text: this._t('chat.inst_auto_label'),
+        style_class: 'muta-picker-item-label',
+        x_expand: true,
+        y_align: Clutter.ActorAlign.CENTER,
+      })
+    );
+    autoRow.add_child(
+      new St.Label({
+        text: effAutoMode ? this._t('chat.inst_auto_on') : this._t('chat.inst_auto_off'),
+        style_class: effAutoMode
+          ? 'muta-inst-tag muta-inst-tag-auto-on'
+          : 'muta-inst-tag muta-inst-tag-auto-off',
+        y_align: Clutter.ActorAlign.CENTER,
+      })
+    );
+    if (hasAutoDelta) {
+      autoRow.add_child(
+        new St.Label({
+          text: this._t('chat.inst_custom_tag'),
+          style_class: 'muta-inst-tag',
+          y_align: Clutter.ActorAlign.CENTER,
+        })
+      );
+    }
+    autoBtn.set_child(autoRow);
+    autoBtn.connect('clicked', () => {
+      const nextVal = !effAutoMode;
+      ti.autonomous_mode = nextVal === globalAutoDefault ? null : nextVal;
+      this._instEntryDirty = true;
+      this._flushThreadInstructionsNow(this._activeThreadId, true);
+      this._renderInstructionsDrawer();
+    });
+    this._chatPickerBox.add_child(autoBtn);
+
     // 2. Global Rules section with per-thread delta toggles & one-click Mute Global / Reset
     const rulesHeader = new St.BoxLayout({ style_class: 'muta-inst-section-head', x_expand: true });
     rulesHeader.add_child(
@@ -2359,7 +2840,8 @@ export class MutaSidebar {
         y_align: Clutter.ActorAlign.CENTER,
       })
     );
-    const hasOverrides = ti.disable_global || Object.keys(ti.rule_overrides).length > 0;
+    const hasOverrides =
+      ti.disable_global || Object.keys(ti.rule_overrides).length > 0 || hasOverlayDelta || hasAutoDelta;
     if (hasOverrides) {
       const resetBtn = new St.Button({
         label: this._t('chat.inst_reset_global'),
@@ -2368,6 +2850,8 @@ export class MutaSidebar {
       resetBtn.connect('clicked', () => {
         ti.disable_global = false;
         ti.rule_overrides = {};
+        ti.allow_overlay = null;
+        ti.autonomous_mode = null;
         this._instEntryDirty = true;
         this._flushThreadInstructionsNow(this._activeThreadId, true);
         this._renderInstructionsDrawer();
@@ -2706,6 +3190,75 @@ export class MutaSidebar {
     }
   }
 
+  private _renderChatQueueCards(): void {
+    if (!this._chatQueueBox || this._chatQueueBox.is_destroyed?.()) return;
+    this._chatQueueBox.destroy_all_children();
+    const st = this._activeThreadState();
+    const items: QueuedChatMessage[] = st?.queued_messages || [];
+    this._chatQueueBox.visible = items.length > 0;
+    if (items.length === 0) return;
+
+    this._chatQueueBox.add_child(
+      new St.Label({
+        text: this._t('chat.queued_header', { n: items.length }),
+        style_class: 'muta-queue-header',
+        x_expand: true,
+      })
+    );
+
+    const tid = this._activeThreadId;
+    items.forEach((item, idx) => {
+      const card = new St.BoxLayout({ style_class: 'muta-queue-card', x_expand: true });
+      card.add_child(
+        new St.Label({
+          text: `#${idx + 1}`,
+          style_class: 'muta-queue-idx',
+          y_align: Clutter.ActorAlign.CENTER,
+        })
+      );
+      const previewText = item.text.replace(/\s+/g, ' ').trim();
+      const shortPreview = previewText.length > 80 ? `${previewText.slice(0, 79)}…` : previewText;
+      const lbl = new St.Label({
+        text: shortPreview,
+        style_class: 'muta-queue-text',
+        x_expand: true,
+        y_align: Clutter.ActorAlign.CENTER,
+      });
+      lbl.clutter_text.line_wrap = true;
+      lbl.clutter_text.line_wrap_mode = 2;
+      lbl.clutter_text.ellipsize = 0;
+      card.add_child(lbl);
+
+      const steerBtn = new St.Button({
+        label: this._t('chat.queued_send_now'),
+        style_class: 'muta-queue-steer-btn',
+        y_align: Clutter.ActorAlign.CENTER,
+      });
+      steerBtn.connect('clicked', () => {
+        if (!tid) return;
+        this._daemon
+          .steerChatThread(tid, item.id)
+          .catch((e) => logError(e, 'Muta: steerChatThread failed'));
+      });
+      card.add_child(steerBtn);
+
+      const delBtn = new St.Button({
+        label: '×',
+        style_class: 'muta-queue-del-btn',
+        y_align: Clutter.ActorAlign.CENTER,
+      });
+      delBtn.connect('clicked', () => {
+        if (!tid) return;
+        this._daemon
+          .cancelQueuedMessage(tid, item.id)
+          .catch((e) => logError(e, 'Muta: cancelQueuedMessage failed'));
+      });
+      card.add_child(delBtn);
+
+      this._chatQueueBox.add_child(card);
+    });
+  }
+
   private _buildChatFooter(): void {
     this._footerBox = new St.BoxLayout({
       vertical: true,
@@ -2751,6 +3304,15 @@ export class MutaSidebar {
       x_expand: true,
     });
     this._footerBox.add_child(this._chatPickerBox);
+
+    // Mid-run append queue cards (with immediate steer & cancel buttons)
+    this._chatQueueBox = new St.BoxLayout({
+      vertical: true,
+      style_class: 'muta-chat-queue-box',
+      visible: false,
+      x_expand: true,
+    });
+    this._footerBox.add_child(this._chatQueueBox);
 
     // Unified rounded composer card
     const card = new St.BoxLayout({
@@ -2838,6 +3400,7 @@ export class MutaSidebar {
       }
     });
     ct.connect('text-changed', () => {
+      this._updateChatComposerControls();
       GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
         try {
           const vadj =
@@ -2854,12 +3417,19 @@ export class MutaSidebar {
     });
 
     const onSubmitOrStop = () => {
-      if (this._isThinking) {
-        this._daemon.stopChat().catch(() => {});
-        this._stopThinking();
+      const raw = this._chatEntry.get_text();
+      if (raw.trim().length > 0) {
+        this._sendChatPrompt(raw);
         return;
       }
-      this._sendChatPrompt(this._chatEntry.get_text());
+      if (this._isThinking) {
+        if (this._activeThreadId) {
+          this._daemon.stopChatThread(this._activeThreadId).catch(() => {});
+        } else {
+          this._daemon.stopChat().catch(() => {});
+        }
+        this._stopThinking();
+      }
     };
 
     // Use ClutterText's built-in `activate` signal (plain Enter with modifier 0)
@@ -2868,8 +3438,9 @@ export class MutaSidebar {
     // Shift+Enter does not match the modifier-0 `activate` binding and falls through
     // to ClutterText's multi-line newline insertion (`single_line_mode = false`).
     ct.connect('activate', () => {
-      if (!this._isThinking) {
-        this._sendChatPrompt(this._chatEntry.get_text());
+      const raw = this._chatEntry.get_text();
+      if (raw.trim().length > 0) {
+        this._sendChatPrompt(raw);
       }
     });
     ct.connect_after('key-press-event', (_actor: any, ev: any) => {
@@ -2990,23 +3561,28 @@ export class MutaSidebar {
     const runCmd = () => {
       const cmd = this._consoleEntry.get_text().trim();
       if (!cmd) return;
+      const sid = this._activeConsoleSessionId();
       this._consoleEntry.set_text('');
-      this._consoleLog += `$ ${cmd}\n`;
+      this._appendActiveConsoleLog(`$ ${cmd}\n`, sid);
       this._consoleScrollPending = true;
       this.render();
       this._daemon
-        .consoleExec('default', cmd)
+        .consoleExec(sid, cmd)
         .then((res) => {
-          if (res.stdout) this._consoleLog += `${res.stdout}\n`;
-          if (res.stderr) this._consoleLog += `[stderr] ${res.stderr}\n`;
-          this._consoleLog += `[exit=${res.exitCode} cwd=${res.cwd}]\n`;
-          this._consoleScrollPending = true;
-          this.render();
+          if (res.stdout) this._appendActiveConsoleLog(`${res.stdout}\n`, sid);
+          if (res.stderr) this._appendActiveConsoleLog(`[stderr] ${res.stderr}\n`, sid);
+          this._appendActiveConsoleLog(`[exit=${res.exitCode} cwd=${res.cwd}]\n`, sid);
+          if (sid === this._activeConsoleSessionId()) {
+            this._consoleScrollPending = true;
+            this.render();
+          }
         })
         .catch((err) => {
-          this._consoleLog += `[error] ${err}\n`;
-          this._consoleScrollPending = true;
-          this.render();
+          this._appendActiveConsoleLog(`[error] ${err}\n`, sid);
+          if (sid === this._activeConsoleSessionId()) {
+            this._consoleScrollPending = true;
+            this.render();
+          }
         });
     };
     this._consoleEntry.clutter_text.connect('activate', runCmd);
@@ -3186,7 +3762,8 @@ export class MutaSidebar {
       y_align: Clutter.ActorAlign.CENTER,
     });
     killBtn.connect('clicked', () => {
-      this._compositor.EmergencyResetSeat();
+      this._daemon.stopAllChats().catch(() => {});
+      this._compositor.emergencyResetSeat();
       Main.notify(this._t('hdr.kill_notify_title'), this._t('hdr.kill_notify_body'));
     });
 
@@ -3653,10 +4230,22 @@ export class MutaSidebar {
       .getManagedWindows()
       .filter((w) => !this._handover.isParkedOriginal(w.id) && (w.owner !== 'OWNER_USER' || w.readable)).length;
 
+    let anyWaitingQuestion = false;
+    let anyActiveThread = this._isThinking;
+    for (const st of this._threadStates.values()) {
+      if (st.pending_question) anyWaitingQuestion = true;
+      if (st.state === 'running' || st.state === 'queued') anyActiveThread = true;
+    }
+    const chatBadge = anyWaitingQuestion
+      ? ' ❓'
+      : anyActiveThread || this._chatUnread
+        ? ' ●'
+        : '';
+
     const labels: Record<SidebarTab, string> = {
       windows: `▣ ${this._t('tab.windows')}${aiCount > 0 ? ` (${aiCount})` : ''}`,
       console: `▸ ${this._t('tab.console')}`,
-      chat: `✦ ${this._t('tab.chat')}${this._isThinking || this._chatUnread ? ' ●' : ''}`,
+      chat: `✦ ${this._t('tab.chat')}${chatBadge}`,
     };
     for (const [id, btn] of this._tabButtons.entries()) {
       if (!btn || btn.is_destroyed?.()) continue;
@@ -3861,6 +4450,37 @@ export class MutaSidebar {
         row2.add_child(rwPerm);
         row2.add_child(denyBtn);
         card.add_child(row2);
+        this._approvalBox.add_child(card);
+        continue;
+      }
+
+      if (req.category === 'gui.user_clipboard' || req.detail.allow_thread_option === 'true') {
+        const row1 = new St.BoxLayout({ style_class: 'muta-tabs', x_expand: true });
+        const onceBtn = new St.Button({
+          label: this._t('appr.allow_once'),
+          style_class: 'muta-btn muta-btn-active',
+          x_expand: true,
+        });
+        onceBtn.connect('clicked', () => resolve(true, { scope: 'once' }));
+        row1.add_child(onceBtn);
+
+        if (req.detail.has_thread === 'true') {
+          const threadBtn = new St.Button({
+            label: this._t('appr.allow_thread'),
+            style_class: 'muta-btn',
+            x_expand: true,
+          });
+          threadBtn.connect('clicked', () => resolve(true, { scope: 'thread' }));
+          row1.add_child(threadBtn);
+        }
+
+        const denyBtn = new St.Button({
+          label: this._t('appr.deny'),
+          style_class: 'muta-btn',
+        });
+        denyBtn.connect('clicked', () => resolve(false));
+        row1.add_child(denyBtn);
+        card.add_child(row1);
         this._approvalBox.add_child(card);
         continue;
       }
@@ -4101,7 +4721,7 @@ export class MutaSidebar {
 
   cycleWindowOwnerViaHandover(): void {
     const target = this._compositor.getTargetWindowForShortcut();
-    if (!target || this._compositor.isProtectedApp(target.appId)) return;
+    if (!target || this._compositor.isBoostExcludedApp(target.appId)) return;
     const next: AiOwner =
       target.owner === 'OWNER_USER'
         ? 'OWNER_AI'
@@ -4240,12 +4860,27 @@ export class MutaSidebar {
     const windows = this._compositor
       .getManagedWindows()
       .filter((w) => !this._handover.isParkedOriginal(w.id));
-    this._bodyBox.add_child(
+    const headRow = new St.BoxLayout({ x_expand: true });
+    headRow.add_child(
       new St.Label({
         text: `${this._t('win.title')} (${windows.length})`,
         style_class: 'muta-section-title',
+        x_expand: true,
+        y_align: Clutter.ActorAlign.CENTER,
       })
     );
+    if (this._compositor.hasAnyWindowOverlay()) {
+      const clearAllBtn = new St.Button({
+        label: this._t('win.btn.clear_all_overlays'),
+        style_class: 'muta-btn',
+        y_align: Clutter.ActorAlign.CENTER,
+      });
+      clearAllBtn.connect('clicked', () => {
+        this._compositor.clearWindowOverlayLocal(0);
+      });
+      headRow.add_child(clearAllBtn);
+    }
+    this._bodyBox.add_child(headRow);
 
     if (windows.length === 0) {
       this._bodyBox.add_child(
@@ -4281,11 +4916,20 @@ export class MutaSidebar {
             : 'muta-badge muta-badge-user';
     const isMin = Boolean(w.metaWindow?.minimized);
     const isGlobal = this._globalWindows.has(w.id);
+    const overlayCount = this._compositor.getWindowOverlayCount(w.id);
     const badge = new St.Label({
       text: `${w.paused ? 'PAUSED' : w.owner.replace('OWNER_', '')}${isMin ? ' · MIN' : ''}`,
       style_class: badgeClass,
     });
     top.add_child(titleLabel);
+    if (overlayCount > 0) {
+      top.add_child(
+        new St.Label({
+          text: this._t('win.badge.overlay', { n: overlayCount }),
+          style_class: 'muta-badge muta-badge-overlay',
+        })
+      );
+    }
     if (isGlobal) {
       top.add_child(
         new St.Label({
@@ -4366,11 +5010,13 @@ export class MutaSidebar {
     }
 
     const isProtected = this._compositor.isProtectedApp(w.appId);
+    const isPolicyDenied = !isProtected && this._compositor.isBoostExcludedApp(w.appId);
+    const isExcluded = isProtected || isPolicyDenied;
     const controls = new St.BoxLayout({ style_class: 'muta-tabs' });
-    if (isProtected) {
+    if (isExcluded) {
       controls.add_child(
         new St.Label({
-          text: `🔒 ${this._t('win.protected')}`,
+          text: `🔒 ${this._t(isProtected ? 'win.protected' : 'win.denied')}`,
           style_class: 'muta-badge muta-badge-protected',
         })
       );
@@ -4405,7 +5051,7 @@ export class MutaSidebar {
       controls.add_child(minBtn);
     }
 
-    if (!isProtected && w.owner === 'OWNER_USER') {
+    if (!isExcluded && w.owner === 'OWNER_USER') {
       const rBtn = new St.Button({
         label: w.readable ? `${this._t('win.btn.read')}: ON` : `${this._t('win.btn.read')}: OFF`,
         style_class: w.readable ? 'muta-btn muta-btn-active' : 'muta-btn',
@@ -4418,13 +5064,22 @@ export class MutaSidebar {
       controls.add_child(resumeBtn);
     }
 
-    if (!isProtected) {
+    if (!isExcluded) {
       const gBtn = new St.Button({
         label: this._t('win.btn.global'),
         style_class: isGlobal ? 'muta-btn muta-btn-global-active' : 'muta-btn',
       });
       gBtn.connect('clicked', () => this._toggleWindowGlobal(w));
       controls.add_child(gBtn);
+    }
+
+    if (overlayCount > 0) {
+      const clearOvBtn = new St.Button({
+        label: this._t('win.btn.clear_overlay'),
+        style_class: 'muta-btn',
+      });
+      clearOvBtn.connect('clicked', () => this._compositor.clearWindowOverlayLocal(w.id));
+      controls.add_child(clearOvBtn);
     }
 
     card.add_child(controls);
@@ -4449,10 +5104,13 @@ export class MutaSidebar {
       y_align: Clutter.ActorAlign.CENTER,
     });
     this._consoleOpenTermBtn.connect('clicked', () => {
-      this._daemon.consoleOpenExternalTerminal('default').catch((e) => {
-        this._consoleLog += `\n[error] ${e}\n`;
-        this._consoleScrollPending = true;
-        this.render();
+      const sid = this._activeConsoleSessionId();
+      this._daemon.consoleOpenExternalTerminal(sid).catch((e) => {
+        this._appendActiveConsoleLog(`\n[error] ${e}\n`, sid);
+        if (sid === this._activeConsoleSessionId()) {
+          this._consoleScrollPending = true;
+          this.render();
+        }
       });
     });
     this._consoleTopBar.add_child(this._consoleTopTitle);
@@ -4466,7 +5124,7 @@ export class MutaSidebar {
       style_class: 'muta-console-log',
       x_expand: true,
     });
-    const rawText = this._consoleLog || this._t('con.empty');
+    const rawText = this._getActiveConsoleLog() || this._t('con.empty');
     const lines = rawText.split('\n');
     const CHUNK_LINES = 25;
     for (let i = 0; i < lines.length; i += CHUNK_LINES) {
@@ -4556,6 +5214,7 @@ export class MutaSidebar {
   private _renderChatTab(): void {
     this._updateChatTopBar();
     this._renderChatContextChips();
+    this._renderChatQueueCards();
     this._updateChatComposerControls();
 
     if (this._historyOpen) {
@@ -4563,7 +5222,22 @@ export class MutaSidebar {
       return;
     }
 
-    if (this._chatLog.length === 0 && !this._isThinking) {
+    const activeState = this._activeThreadState();
+    const hasConflict = Boolean(
+      this._pendingWindowConflict &&
+        (!this._pendingWindowConflict.threadId ||
+          this._pendingWindowConflict.threadId === this._activeThreadId)
+    );
+    const hasPendingQuestion = Boolean(activeState?.pending_question);
+    const isQueuedStart = activeState?.state === 'queued';
+
+    if (
+      this._chatLog.length === 0 &&
+      !this._isThinking &&
+      !hasPendingQuestion &&
+      !isQueuedStart &&
+      !hasConflict
+    ) {
       const welcome = new St.BoxLayout({
         vertical: true,
         style_class: 'muta-chat-welcome',
@@ -4611,6 +5285,33 @@ export class MutaSidebar {
       style_class: 'muta-chat-stream',
       x_expand: true,
     });
+
+    // Pagination button to load older messages beyond the initial 50
+    if (this._chatLoadedStartIndex > 0) {
+      const olderBtn = new St.Button({
+        label: this._loadingOlderMessages
+          ? '…'
+          : this._t('chat.load_older', { n: this._chatLoadedStartIndex }),
+        style_class: 'muta-load-older-btn',
+        x_expand: true,
+      });
+      olderBtn.connect('clicked', () => this._loadOlderChatMessages());
+      stream.add_child(olderBtn);
+    }
+
+    const activityIcon = (item: ActivityLogItem): string => {
+      if (item.status === 'error') return '⚠';
+      if (item.kind === 'tool') return '⚙';
+      if (item.kind === 'question') return '❓';
+      if (item.kind === 'steer') return '⚡';
+      if (item.kind === 'paused' || item.kind === 'paused_wait') return '⏸';
+      if (item.kind === 'cycle') return '🔄';
+      if (item.kind === 'verify') return '✓';
+      if (item.kind === 'step') return '▸';
+      if (item.kind === 'plan') return '📋';
+      if (item.kind === 'note') return '💬';
+      return '•';
+    };
 
     for (const msg of this._chatLog) {
       const isUser = msg.role === 'user';
@@ -4708,6 +5409,49 @@ export class MutaSidebar {
       metaRow.add_child(copyBtn);
       aiCard.add_child(metaRow);
 
+      // Collapsible persisted activity log above assistant reply
+      if (Array.isArray(msg.activity_log) && msg.activity_log.length > 0) {
+        const msgKey = msg.id || `${msg.timestamp}_${msg.text.slice(0, 16)}`;
+        const isExpanded = this._expandedActivityIds.has(msgKey);
+        const toggleBtn = new St.Button({
+          label: `${isExpanded ? '▾' : '▸'} ${this._t('chat.activity_log_title', { n: msg.activity_log.length })}`,
+          style_class: 'muta-activity-toggle',
+          x_expand: true,
+        });
+        toggleBtn.connect('clicked', () => {
+          if (this._expandedActivityIds.has(msgKey)) {
+            this._expandedActivityIds.delete(msgKey);
+          } else {
+            this._expandedActivityIds.add(msgKey);
+          }
+          this.render();
+        });
+        aiCard.add_child(toggleBtn);
+
+        if (isExpanded) {
+          const logBox = new St.BoxLayout({
+            vertical: true,
+            style_class: 'muta-activity-list',
+            x_expand: true,
+          });
+          for (const item of msg.activity_log) {
+            const line = new St.Label({
+              text: `${activityIcon(item)} ${item.text}`,
+              style_class:
+                item.status === 'error'
+                  ? 'muta-activity-item muta-activity-item-err'
+                  : 'muta-activity-item',
+              x_expand: true,
+            });
+            line.clutter_text.line_wrap = true;
+            line.clutter_text.line_wrap_mode = 2;
+            line.clutter_text.ellipsize = 0;
+            logBox.add_child(line);
+          }
+          aiCard.add_child(logBox);
+        }
+      }
+
       aiCard.add_child(
         renderMarkdownWidget(msg.text, {
           fontSize: this._fontSize,
@@ -4723,29 +5467,296 @@ export class MutaSidebar {
       stream.add_child(aiCard);
     }
 
-    // Ephemeral live thinking card (auto-removed when reply arrives)
+    // Inline overlapping-window conflict card (Non-Boost parallel safety)
+    if (hasConflict && this._pendingWindowConflict) {
+      const conf = this._pendingWindowConflict;
+      const confCard = new St.BoxLayout({
+        vertical: true,
+        style_class: 'muta-card-conflict',
+        x_expand: true,
+      });
+      confCard.add_child(
+        new St.Label({
+          text: this._t('chat.conflict_title'),
+          style_class: 'muta-handover-title',
+          x_expand: true,
+        })
+      );
+      const listStr = conf.conflicts
+        .map((c) => {
+          const wTitle =
+            this._compositor.getManagedWindows().find((w) => w.id === c.window_id)?.title ||
+            `#${c.window_id}`;
+          return `• ${wTitle} (${c.holder_title || c.holder_thread_id})`;
+        })
+        .join('\n');
+      const descLbl = new St.Label({
+        text: this._t('chat.conflict_desc', { list: listStr }),
+        style_class: 'muta-handover-sub',
+        x_expand: true,
+      });
+      descLbl.clutter_text.line_wrap = true;
+      descLbl.clutter_text.line_wrap_mode = 2;
+      descLbl.clutter_text.ellipsize = 0;
+      confCard.add_child(descLbl);
+
+      const waitBtn = new St.Button({
+        label: this._t('chat.conflict_wait'),
+        style_class: 'muta-btn muta-btn-active',
+        x_expand: true,
+      });
+      waitBtn.connect('clicked', () => {
+        const pendingText = conf.text;
+        this._pendingWindowConflict = null;
+        this._sendChatPrompt(pendingText, 'wait');
+      });
+      const exclBtn = new St.Button({
+        label: this._t('chat.conflict_exclude'),
+        style_class: 'muta-btn',
+        x_expand: true,
+      });
+      exclBtn.connect('clicked', () => {
+        const pendingText = conf.text;
+        this._pendingWindowConflict = null;
+        this._sendChatPrompt(pendingText, 'exclude');
+      });
+      const cancelBtn = new St.Button({
+        label: this._t('ho.btn.cancel'),
+        style_class: 'muta-composer-ghost-btn',
+        x_expand: true,
+      });
+      cancelBtn.connect('clicked', () => {
+        const restoreText = conf.text;
+        this._pendingWindowConflict = null;
+        if (this._chatEntry && !this._chatEntry.is_destroyed?.() && !this._chatEntry.get_text()) {
+          this._chatEntry.set_text(restoreText);
+        }
+        this.render();
+      });
+      confCard.add_child(waitBtn);
+      confCard.add_child(exclBtn);
+      confCard.add_child(cancelBtn);
+      stream.add_child(confCard);
+    }
+
+    // Inline queued-start banner (Boost serial / concurrency limit / window wait)
+    if (isQueuedStart && activeState) {
+      const qCard = new St.BoxLayout({
+        vertical: true,
+        style_class: 'muta-card-queued-banner',
+        x_expand: true,
+      });
+      const reasonKey =
+        activeState.queue_reason === 'boost_serial'
+          ? 'chat.queued_waiting_boost'
+          : activeState.queue_reason === 'window_conflict'
+            ? 'chat.queued_waiting_window'
+            : 'chat.queued_waiting_limit';
+      const qLbl = new St.Label({
+        text: this._t(reasonKey),
+        style_class: 'muta-handover-sub',
+        x_expand: true,
+      });
+      qLbl.clutter_text.line_wrap = true;
+      qLbl.clutter_text.line_wrap_mode = 2;
+      qLbl.clutter_text.ellipsize = 0;
+      qCard.add_child(qLbl);
+
+      const cancelQBtn = new St.Button({
+        label: this._t('ho.btn.cancel'),
+        style_class: 'muta-btn',
+        x_align: Clutter.ActorAlign.END,
+      });
+      cancelQBtn.connect('clicked', () => {
+        if (this._activeThreadId) {
+          this._daemon.stopChatThread(this._activeThreadId).catch(() => {});
+        }
+      });
+      qCard.add_child(cancelQBtn);
+      stream.add_child(qCard);
+    }
+
+    // Inline Human-in-the-Loop Question / Manual Action Handoff Card
+    if (hasPendingQuestion && activeState?.pending_question) {
+      const q = activeState.pending_question;
+      const askCard = new St.BoxLayout({
+        vertical: true,
+        style_class: 'muta-card-ask',
+        x_expand: true,
+      });
+      askCard.add_child(
+        new St.Label({
+          text: q.kind === 'action' ? this._t('chat.ask_action_title') : this._t('chat.ask_question_title'),
+          style_class: 'muta-handover-title',
+          x_expand: true,
+        })
+      );
+
+      const promptLbl = new St.Label({
+        text: q.prompt,
+        style_class: 'muta-chat-text',
+        x_expand: true,
+      });
+      promptLbl.clutter_text.line_wrap = true;
+      promptLbl.clutter_text.line_wrap_mode = 2;
+      promptLbl.clutter_text.ellipsize = 0;
+      askCard.add_child(promptLbl);
+
+      if (q.handoff_applied) {
+        const winLabel = q.handoff_window_title || `#${q.window_id}`;
+        const handoffKey =
+          q.handoff_target_owner === 'OWNER_SHARED'
+            ? 'chat.ask_handoff_shared'
+            : 'chat.ask_handoff_private';
+        const hBanner = new St.Label({
+          text: this._t(handoffKey, { win: winLabel }),
+          style_class: 'muta-ask-handoff-banner',
+          x_expand: true,
+        });
+        hBanner.clutter_text.line_wrap = true;
+        hBanner.clutter_text.line_wrap_mode = 2;
+        hBanner.clutter_text.ellipsize = 0;
+        askCard.add_child(hBanner);
+      }
+
+      const submitAnswer = (status: 'answered' | 'completed' | 'cancelled', answer: string, choice = '') => {
+        this._questionDraftById.delete(q.question_id);
+        this._daemon
+          .resolveUserQuestion(q.question_id, { status, answer, selected_choice: choice })
+          .catch((e) => logError(e, 'Muta: resolveUserQuestion failed'));
+      };
+
+      if (Array.isArray(q.choices) && q.choices.length > 0) {
+        const choicesBox = new St.BoxLayout({
+          vertical: true,
+          style_class: 'muta-starter-list',
+          x_expand: true,
+        });
+        for (const ch of q.choices) {
+          const cBtn = new St.Button({ style_class: 'muta-ask-choice-btn', x_expand: true });
+          const cLbl = new St.Label({ text: ch, style_class: 'muta-starter-label', x_expand: true });
+          cLbl.clutter_text.line_wrap = true;
+          cLbl.clutter_text.line_wrap_mode = 2;
+          cLbl.clutter_text.ellipsize = 0;
+          cBtn.set_child(cLbl);
+          cBtn.connect('clicked', () =>
+            submitAnswer(q.kind === 'action' ? 'completed' : 'answered', ch, ch)
+          );
+          choicesBox.add_child(cBtn);
+        }
+        askCard.add_child(choicesBox);
+      }
+
+      let askEntry: any = null;
+      if (q.allow_free_text !== false) {
+        askEntry = new St.Entry({
+          text: this._questionDraftById.get(q.question_id) || '',
+          hint_text: this._t('chat.ask_hint'),
+          style_class: 'muta-entry muta-ask-entry',
+          x_expand: true,
+          can_focus: true,
+          reactive: true,
+        });
+        askEntry.connect('button-press-event', () => {
+          askEntry.clutter_text.grab_key_focus();
+          return Clutter.EVENT_PROPAGATE;
+        });
+        askEntry.clutter_text.connect('text-changed', () => {
+          this._questionDraftById.set(q.question_id, askEntry.get_text());
+        });
+        askEntry.clutter_text.connect('activate', () => {
+          const val = askEntry.get_text().trim();
+          if (val || q.kind === 'action') {
+            submitAnswer(q.kind === 'action' ? 'completed' : 'answered', val);
+          }
+        });
+        askCard.add_child(askEntry);
+      }
+
+      const btnRow = new St.BoxLayout({ style_class: 'muta-tabs', x_expand: true });
+      const primaryLbl =
+        q.action_label ||
+        (q.kind === 'action' ? this._t('chat.ask_done_btn') : this._t('chat.ask_submit_btn'));
+      const primaryBtn = new St.Button({
+        label: primaryLbl,
+        style_class: 'muta-btn muta-btn-active',
+        x_expand: true,
+      });
+      primaryBtn.connect('clicked', () => {
+        const val = askEntry ? askEntry.get_text().trim() : '';
+        if (q.kind === 'question' && !val && (!q.choices || q.choices.length === 0)) {
+          askEntry?.clutter_text?.grab_key_focus();
+          return;
+        }
+        submitAnswer(q.kind === 'action' ? 'completed' : 'answered', val);
+      });
+      const cancelAskBtn = new St.Button({
+        label: this._t('chat.ask_cancel_btn'),
+        style_class: 'muta-btn',
+      });
+      cancelAskBtn.connect('clicked', () => submitAnswer('cancelled', ''));
+      btnRow.add_child(primaryBtn);
+      btnRow.add_child(cancelAskBtn);
+      askCard.add_child(btnRow);
+      stream.add_child(askCard);
+    }
+
+    // Ephemeral live thinking + streaming progress card (auto-removed when reply arrives)
     if (this._isThinking) {
       const thinkCard = new St.BoxLayout({
+        vertical: true,
         style_class: 'muta-chat-thinking',
         x_expand: true,
       });
-      thinkCard.add_child(new St.Label({ text: '✦', style_class: 'muta-chat-thinking-icon' }));
+      const headRow = new St.BoxLayout({ style_class: 'muta-tabs', x_expand: true });
+      headRow.add_child(new St.Label({ text: '✦', style_class: 'muta-chat-thinking-icon' }));
       this._thinkingLabel = new St.Label({
         text: `${this._thinkingText}${'.'.repeat(this._thinkingDotCount)}`,
         style_class: 'muta-chat-thinking-text',
         x_expand: true,
       });
-      thinkCard.add_child(this._thinkingLabel);
+      headRow.add_child(this._thinkingLabel);
       const stopBtn = new St.Button({
         label: `■ ${this._t('chat.stop')}`,
         style_class: 'muta-chat-stop-btn',
       });
       stopBtn.connect('clicked', () => {
-        this._daemon.stopChat().catch(() => {});
+        if (this._activeThreadId) {
+          this._daemon.stopChatThread(this._activeThreadId).catch(() => {});
+        } else {
+          this._daemon.stopChat().catch(() => {});
+        }
         this._stopThinking();
         this.render();
       });
-      thinkCard.add_child(stopBtn);
+      headRow.add_child(stopBtn);
+      thinkCard.add_child(headRow);
+
+      const liveItems = activeState?.progress_items || [];
+      if (liveItems.length > 0) {
+        const liveBox = new St.BoxLayout({
+          vertical: true,
+          style_class: 'muta-activity-live',
+          x_expand: true,
+        });
+        const tail = liveItems.slice(-8);
+        for (const item of tail) {
+          const line = new St.Label({
+            text: `${activityIcon(item)} ${item.text}`,
+            style_class:
+              item.status === 'error'
+                ? 'muta-activity-item muta-activity-item-err'
+                : 'muta-activity-item',
+            x_expand: true,
+          });
+          line.clutter_text.line_wrap = true;
+          line.clutter_text.line_wrap_mode = 2;
+          line.clutter_text.ellipsize = 0;
+          liveBox.add_child(line);
+        }
+        thinkCard.add_child(liveBox);
+      }
+
       stream.add_child(thinkCard);
     } else {
       this._thinkingLabel = null;
@@ -4798,6 +5809,63 @@ export class MutaSidebar {
       titleRow.add_child(titleLbl);
       head.add_child(titleRow);
 
+      const rt = this._threadStates.get(t.id);
+      const rtState = rt?.state ?? t.runtime_state ?? 'idle';
+      const hasWaiting = Boolean(rt?.pending_question ?? t.has_pending_question) || rtState === 'waiting_user';
+      const isUnread = !isActive && Boolean(rt?.unread ?? t.unread);
+      if (hasWaiting) {
+        head.add_child(
+          new St.Label({
+            text: this._t('chat.history_waiting'),
+            style_class: 'muta-badge muta-history-status-waiting',
+            y_align: Clutter.ActorAlign.CENTER,
+          })
+        );
+      } else if (rtState === 'running') {
+        head.add_child(
+          new St.Label({
+            text: this._t('chat.history_running'),
+            style_class: 'muta-badge muta-history-status-running',
+            y_align: Clutter.ActorAlign.CENTER,
+          })
+        );
+      } else if (rtState === 'queued') {
+        head.add_child(
+          new St.Label({
+            text: this._t('chat.history_queued'),
+            style_class: 'muta-badge muta-history-status-queued',
+            y_align: Clutter.ActorAlign.CENTER,
+          })
+        );
+      } else if (isUnread) {
+        head.add_child(
+          new St.Label({
+            text: this._t('chat.history_unread'),
+            style_class: 'muta-badge muta-history-status-unread',
+            y_align: Clutter.ActorAlign.CENTER,
+          })
+        );
+      }
+
+      const isPinned = Boolean(t.pinned);
+      const pinBtn = new St.Button({
+        label: this._t('chat.history_pin'),
+        style_class: isPinned
+          ? 'muta-history-pin-btn muta-history-pin-active'
+          : 'muta-history-pin-btn',
+      });
+      pinBtn.connect('clicked', () => {
+        this._historyCardPressing = false;
+        this._daemon
+          .setChatPinned(t.id, !isPinned)
+          .then(() => {
+            this._historyRenderSig = '';
+            this._refreshChatThreads();
+          })
+          .catch((e) => logError(e, 'Muta: setChatPinned failed'));
+      });
+      head.add_child(pinBtn);
+
       const delBtn = new St.Button({ label: '×', style_class: 'muta-history-del-btn' });
       delBtn.connect('clicked', () => {
         this._historyCardPressing = false;
@@ -4831,25 +5899,34 @@ export class MutaSidebar {
       const winPart = winCount > 0 ? ` · ${this._t('chat.history_wins', { n: winCount })}` : '';
       const instPart = t.has_custom_instructions ? ` · ${this._t('chat.history_inst')}` : '';
       const metaLine = `${t.updated_label} · ${this._t('chat.history_count', { n: t.message_count })}${winPart}${instPart} · ${t.driver}${t.has_backend_session ? ` · ${this._t('chat.history_ctx')}` : ''}`;
-      card.add_child(new St.Label({ text: metaLine, style_class: 'muta-history-meta' }));
+      const metaRow = new St.BoxLayout({ style_class: 'muta-tabs', x_expand: true });
+      metaRow.add_child(new St.Label({ text: metaLine, style_class: 'muta-history-meta', x_expand: true }));
+      if (!isPinned && typeof t.expires_in_days === 'number' && t.expires_in_days <= 7) {
+        const ttlText =
+          t.expires_in_days <= 0
+            ? this._t('chat.history_expires_today')
+            : this._t('chat.history_expires_days', { d: t.expires_in_days });
+        metaRow.add_child(new St.Label({ text: ttlText, style_class: 'muta-history-ttl' }));
+      }
+      card.add_child(metaRow);
 
-      // Make the entire card clickable (excluding the × delete button) with drag tolerance
+      // Make the entire card clickable (excluding pin & × delete buttons) with drag tolerance
       let pressed = false;
       let pressX = 0;
       let pressY = 0;
-      const isInsideDeleteBtn = (ev: any): boolean => {
+      const isInsideActionBtn = (ev: any): boolean => {
         let cur: any = ev.get_source?.() ?? null;
         while (cur) {
-          if (cur === delBtn) return true;
+          if (cur === delBtn || cur === pinBtn) return true;
           if (cur === card) break;
           cur = cur.get_parent?.() ?? null;
         }
         const [ex, ey] = ev.get_coords();
-        return this._isPointInsideActor(delBtn, ex, ey);
+        return this._isPointInsideActor(delBtn, ex, ey) || this._isPointInsideActor(pinBtn, ex, ey);
       };
 
       card.connect('button-press-event', (_actor: any, ev: any) => {
-        if (ev.get_button() !== 1 || isInsideDeleteBtn(ev)) {
+        if (ev.get_button() !== 1 || isInsideActionBtn(ev)) {
           return Clutter.EVENT_PROPAGATE;
         }
         pressed = true;
@@ -4873,7 +5950,7 @@ export class MutaSidebar {
         pressed = false;
         this._historyCardPressing = false;
         if (!card.is_destroyed?.()) card.style_class = baseCardCls;
-        if (isInsideDeleteBtn(ev)) {
+        if (isInsideActionBtn(ev)) {
           return Clutter.EVENT_PROPAGATE;
         }
         const [rx, ry] = ev.get_coords();
@@ -4914,6 +5991,20 @@ export class MutaSidebar {
     this._daemon
       .getBoostState()
       .then((st) => this.setBoostState(st.active, st.paused))
+      .catch(() => {});
+    this._daemon
+      .getThreadRuntimeStates()
+      .then((res) => {
+        this._threadStates.clear();
+        for (const [tid, st] of Object.entries(res?.threads || {})) {
+          this._threadStates.set(tid, st);
+        }
+        this._syncThinkingFromActiveState();
+        this._updateTabStyles();
+        if (this._activeTab === 'chat') {
+          this.render();
+        }
+      })
       .catch(() => {});
     this._loadAgentModels(false);
     this._loadActiveChatThread(true);

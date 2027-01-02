@@ -124,6 +124,11 @@ _STRINGS: dict[str, dict[ResolvedLang, str]] = {
     "pol.read_scope.sub": {"ja": "未譲渡ウィンドウの読み取り可否を制御します", "en": "Controls whether AI can read non-handed-over windows"},
     "pol.read_scope.flagged": {"ja": "許可フラグ付きのみ (flagged_only)", "en": "Flagged Windows Only"},
     "pol.read_scope.all": {"ja": "全ウィンドウ (all_windows)", "en": "All Windows"},
+    "pol.overlay_default.title": {"ja": "AI ウィンドウオーバーレイを既定で許可", "en": "Allow AI Window Overlays by Default"},
+    "pol.overlay_default.sub": {
+        "ja": "AI が閲覧可能なウィンドウ上に透明な注釈（文字・画像・図形）を描画することを既定で許可します（各チャットのカスタム指示からも個別に ON/OFF 切替可能）",
+        "en": "Allow AI to draw transparent click-through annotations (text, images, shapes) on readable windows by default (can also be toggled per chat in Custom Instructions)",
+    },
     "pol.group.dirs": {"ja": "隔離コンソール許可ディレクトリ", "en": "Allowed Console Directories"},
     "pol.group.dirs.desc": {
         "ja": "専用 bwrap コンソールへマウントするフォルダと権限（RW / RO / Deny）",
@@ -133,6 +138,43 @@ _STRINGS: dict[str, dict[ResolvedLang, str]] = {
     "pol.dirs.empty": {"ja": "許可ディレクトリがありません", "en": "No allowed directories configured"},
     "pol.group.io": {"ja": "コンソール・ネットワーク・クリップボード", "en": "Console, Network & Clipboard"},
     "pol.net.title": {"ja": "コンソールからのネットワーク通信", "en": "Console Network Access"},
+    # Autonomous Chat, Parallelism & History TTL
+    "plat.group.autonomy": {
+        "ja": "チャット自律実行・並列処理・履歴保持",
+        "en": "Chat Autonomy, Parallelism & History",
+    },
+    "plat.autonomous.title": {
+        "ja": "自律タスク完遂モード（基本設定）",
+        "en": "Autonomous Task Mode (Default)",
+    },
+    "plat.autonomous.sub": {
+        "ja": "1 命令で計画・実行・検証・必要時の質問応答まで自動継続して完遂を目指します（各チャットでも個別に切替可能）",
+        "en": "Auto-continue multi-step tasks end-to-end with progress logs, pause wait, and user handoff (can also be toggled per chat)",
+    },
+    "plat.max_cycles.title": {
+        "ja": "自律モードの最大継続サイクル数",
+        "en": "Autonomous Mode Max Cycles",
+    },
+    "plat.max_cycles.sub": {
+        "ja": "上限到達時は進捗を報告しユーザーに続行を確認します（1 サイクル最大 50 ステップ、0 = 無制限）",
+        "en": "Ask user before continuing once this many 50-step cycles run (0 = unlimited)",
+    },
+    "plat.max_parallel.title": {
+        "ja": "最大並列チャットスレッド数",
+        "en": "Max Parallel Chat Threads",
+    },
+    "plat.max_parallel.sub": {
+        "ja": "通常モード時にバックグラウンドで同時実行できるスレッド上限（Boost 中は安全のため常に 1 本ずつ直列実行）",
+        "en": "Maximum background chat threads running concurrently (Boost Mode always runs serially 1 at a time)",
+    },
+    "plat.history_ttl.title": {
+        "ja": "未使用チャット履歴の自動削除（日数）",
+        "en": "Auto-Delete Inactive Chats (Days)",
+    },
+    "plat.history_ttl.sub": {
+        "ja": "最終利用日時（閲覧または送受信）から指定日数経過した未ピン留めスレッドを自動削除（0 = 無効）",
+        "en": "Automatically delete unpinned threads idle longer than this many days since last view/message (0 = disabled)",
+    },
     "pol.clip_r.title": {"ja": "AI クリップボード読み取り", "en": "AI Clipboard Read"},
     "pol.clip_w.title": {"ja": "AI クリップボード書き込み", "en": "AI Clipboard Write"},
     "pol.adv.title": {"ja": "詳細ルール（コマンド・GUI 入力）", "en": "Advanced Rules (Commands & GUI Input)"},

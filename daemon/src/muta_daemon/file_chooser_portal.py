@@ -254,15 +254,30 @@ def build_restricted_picker_bwrap_argv(
         "--tmpfs", "/run",
         "--tmpfs", home,
         "--dir", runtime_dir,
-        "--setenv", "HOME", home,
-        "--setenv", "XDG_RUNTIME_DIR", runtime_dir,
-        "--setenv", "WAYLAND_DISPLAY", wl,
-        "--setenv", "GDK_BACKEND", "wayland",
-        "--setenv", "GTK_USE_PORTAL", "0",
     ]
     for sys_dir in ("/usr", "/lib", "/lib64", "/bin", "/sbin", "/etc"):
         if os.path.exists(sys_dir):
             argv.extend(["--ro-bind", sys_dir, sys_dir])
+
+    from .policy import mask_privilege_escalation_binaries
+
+    mask_privilege_escalation_binaries(argv)
+    argv.extend([
+        "--clearenv",
+        "--setenv", "HOME", home,
+        "--setenv", "USER", os.environ.get("USER", "user"),
+        "--setenv", "LOGNAME", os.environ.get("LOGNAME", os.environ.get("USER", "user")),
+        "--setenv", "PATH", "/usr/local/bin:/usr/bin:/bin",
+        "--setenv", "LANG", os.environ.get("LANG", "C.UTF-8"),
+        "--setenv", "XDG_RUNTIME_DIR", runtime_dir,
+        "--setenv", "WAYLAND_DISPLAY", wl,
+        "--setenv", "GDK_BACKEND", "wayland",
+        "--setenv", "GTK_USE_PORTAL", "0",
+    ])
+    for safe_var in ("LC_ALL", "XDG_DATA_DIRS", "GSK_RENDERER", "GTK_THEME"):
+        val = os.environ.get(safe_var)
+        if val:
+            argv.extend(["--setenv", safe_var, val])
 
     # Mount Wayland socket + GPU DRI for GTK4 rendering
     wl_sock = Path(runtime_dir) / wl
@@ -656,10 +671,11 @@ class MutaFileChooserPortalService:
         return eng, boost_active
 
     def _resolve_owner(self, app_id: str, parent_window: str) -> str:
+        """Resolve portal caller window ownership; fail closed to OWNER_AI on D-Bus errors (SEC-07/SEC-24)."""
         from gi.repository import Gio, GLib
 
         if self._conn is None:
-            return "OWNER_USER"
+            return "OWNER_AI"
         try:
             res = self._conn.call_sync(
                 COMPOSITOR_BUS_NAME,
@@ -668,7 +684,7 @@ class MutaFileChooserPortalService:
                 "ResolvePortalOwner",
                 GLib.Variant("(ss)", (app_id or "", parent_window or "")),
                 None,
-                Gio.DBusCallFlags.NONE,
+                Gio.DBusCallFlags.NO_AUTO_START,
                 2000,
                 None,
             )
@@ -677,7 +693,7 @@ class MutaFileChooserPortalService:
                 return owner
         except Exception:
             pass
-        return "OWNER_USER"
+        return "OWNER_AI"
 
     def _proxy_to_upstream(
         self,

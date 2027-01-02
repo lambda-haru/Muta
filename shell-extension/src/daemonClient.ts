@@ -3,10 +3,14 @@ import GLib from 'gi://GLib';
 
 import type {
   BoostSandboxMode,
+  ChatMessage,
   ChatThreadInstructions,
   InstructionsConfig,
   PolicyConfig,
   PolicyProfile,
+  ThreadRuntimeState,
+  UserQuestionRequest,
+  WindowConflictItem,
   WindowContextEntry,
 } from './types.js';
 
@@ -19,7 +23,10 @@ export class DaemonClient {
   private _nameWatchId = 0;
   private _onPolicyChanged?: (policy: PolicyConfig) => void;
   private _onInstructionsChanged?: (instructions: InstructionsConfig) => void;
-  private _onChatMessage?: (role: string, text: string, meta: Record<string, string>) => void;
+  private _onChatMessage?: (role: string, text: string, meta: Record<string, any>) => void;
+  private _onThreadStateChanged?: (threadId: string, state: ThreadRuntimeState) => void;
+  private _onUserQuestionRequested?: (questionId: string, threadId: string, payload: UserQuestionRequest) => void;
+  private _onUserQuestionResolved?: (questionId: string, threadId: string) => void;
   private _onBoostStateChanged?: (active: boolean, paused: boolean, sandboxMode: BoostSandboxMode) => void;
   private _onPowerStateChanged?: (clamshell: boolean, displayOff: boolean) => void;
   private _onDaemonReady?: () => void;
@@ -27,7 +34,10 @@ export class DaemonClient {
   connectSignals(handlers: {
     onPolicyChanged?: (policy: PolicyConfig) => void;
     onInstructionsChanged?: (instructions: InstructionsConfig) => void;
-    onChatMessage?: (role: string, text: string, meta: Record<string, string>) => void;
+    onChatMessage?: (role: string, text: string, meta: Record<string, any>) => void;
+    onThreadStateChanged?: (threadId: string, state: ThreadRuntimeState) => void;
+    onUserQuestionRequested?: (questionId: string, threadId: string, payload: UserQuestionRequest) => void;
+    onUserQuestionResolved?: (questionId: string, threadId: string) => void;
     onBoostStateChanged?: (active: boolean, paused: boolean, sandboxMode: BoostSandboxMode) => void;
     onPowerStateChanged?: (clamshell: boolean, displayOff: boolean) => void;
     onDaemonReady?: () => void;
@@ -35,6 +45,9 @@ export class DaemonClient {
     this._onPolicyChanged = handlers.onPolicyChanged;
     this._onInstructionsChanged = handlers.onInstructionsChanged;
     this._onChatMessage = handlers.onChatMessage;
+    this._onThreadStateChanged = handlers.onThreadStateChanged;
+    this._onUserQuestionRequested = handlers.onUserQuestionRequested;
+    this._onUserQuestionResolved = handlers.onUserQuestionResolved;
     this._onBoostStateChanged = handlers.onBoostStateChanged;
     this._onPowerStateChanged = handlers.onPowerStateChanged;
     this._onDaemonReady = handlers.onDaemonReady;
@@ -103,6 +116,67 @@ export class DaemonClient {
             this._onChatMessage?.(role, text, JSON.parse(metaJson || '{}'));
           } catch (e) {
             logError(e, 'Muta: Failed to parse ChatMessagePosted signal');
+          }
+        }
+      )
+    );
+
+    this._signalSubs.push(
+      Gio.DBus.session.signal_subscribe(
+        DAEMON_BUS,
+        DAEMON_IFACE,
+        'ThreadStateChanged',
+        DAEMON_PATH,
+        null,
+        Gio.DBusSignalFlags.NONE,
+        (_conn: any, _sender: string, _path: string, _iface: string, _sig: string, params: any) => {
+          try {
+            const [threadId, stateJson] = params.deepUnpack();
+            this._onThreadStateChanged?.(String(threadId), JSON.parse(stateJson || '{}'));
+          } catch (e) {
+            logError(e, 'Muta: Failed to parse ThreadStateChanged signal');
+          }
+        }
+      )
+    );
+
+    this._signalSubs.push(
+      Gio.DBus.session.signal_subscribe(
+        DAEMON_BUS,
+        DAEMON_IFACE,
+        'UserQuestionRequested',
+        DAEMON_PATH,
+        null,
+        Gio.DBusSignalFlags.NONE,
+        (_conn: any, _sender: string, _path: string, _iface: string, _sig: string, params: any) => {
+          try {
+            const [qid, threadId, payloadJson] = params.deepUnpack();
+            this._onUserQuestionRequested?.(
+              String(qid),
+              String(threadId),
+              JSON.parse(payloadJson || '{}')
+            );
+          } catch (e) {
+            logError(e, 'Muta: Failed to parse UserQuestionRequested signal');
+          }
+        }
+      )
+    );
+
+    this._signalSubs.push(
+      Gio.DBus.session.signal_subscribe(
+        DAEMON_BUS,
+        DAEMON_IFACE,
+        'UserQuestionResolved',
+        DAEMON_PATH,
+        null,
+        Gio.DBusSignalFlags.NONE,
+        (_conn: any, _sender: string, _path: string, _iface: string, _sig: string, params: any) => {
+          try {
+            const [qid, threadId] = params.deepUnpack();
+            this._onUserQuestionResolved?.(String(qid), String(threadId));
+          } catch (e) {
+            logError(e, 'Muta: Failed to parse UserQuestionResolved signal');
           }
         }
       )
@@ -236,6 +310,109 @@ export class DaemonClient {
     );
   }
 
+  async submitChatToThread(
+    threadId: string,
+    text: string,
+    attachedWindowIds: number[] = [],
+    conflictMode: 'ask' | 'wait' | 'exclude' = 'ask'
+  ): Promise<{
+    status: string;
+    thread_id?: string;
+    reason?: string;
+    conflicts?: WindowConflictItem[];
+    locked_window_ids?: number[];
+  }> {
+    const [raw] = await this._callAsync(
+      'SubmitChatToThread',
+      new GLib.Variant('(ssats)', [threadId, text, attachedWindowIds, conflictMode])
+    );
+    return JSON.parse(raw || '{}');
+  }
+
+  async queueChatMessage(threadId: string, text: string): Promise<{ ok: boolean; item?: any }> {
+    const [raw] = await this._callAsync(
+      'QueueChatMessage',
+      new GLib.Variant('(ss)', [threadId, text])
+    );
+    return JSON.parse(raw || '{}');
+  }
+
+  async cancelQueuedMessage(threadId: string, itemId: string): Promise<boolean> {
+    const [ok] = await this._callAsync(
+      'CancelQueuedMessage',
+      new GLib.Variant('(ss)', [threadId, itemId])
+    );
+    return Boolean(ok);
+  }
+
+  async steerChatThread(threadId: string, itemId = ''): Promise<boolean> {
+    const [ok] = await this._callAsync(
+      'SteerChatThread',
+      new GLib.Variant('(ss)', [threadId, itemId])
+    );
+    return Boolean(ok);
+  }
+
+  async stopChatThread(threadId: string): Promise<boolean> {
+    const [ok] = await this._callAsync(
+      'StopChatThread',
+      new GLib.Variant('(s)', [threadId])
+    );
+    return Boolean(ok);
+  }
+
+  async stopAllChats(): Promise<number> {
+    const [cnt] = await this._callAsync('StopAllChats', null);
+    return Number(cnt || 0);
+  }
+
+  async getThreadRuntimeStates(): Promise<{
+    threads: Record<string, ThreadRuntimeState>;
+    locked_windows: Record<string, string>;
+    pending_queue: Array<{ thread_id: string; reason: string; waiting_for_windows: number[] }>;
+  }> {
+    const [raw] = await this._callAsync('GetThreadRuntimeStates', null);
+    return JSON.parse(raw || '{}');
+  }
+
+  async resolveUserQuestion(
+    questionId: string,
+    response: { status: 'answered' | 'completed' | 'cancelled'; answer?: string; selected_choice?: string }
+  ): Promise<boolean> {
+    const [ok] = await this._callAsync(
+      'ResolveUserQuestion',
+      new GLib.Variant('(ss)', [questionId, JSON.stringify(response)])
+    );
+    return Boolean(ok);
+  }
+
+  async setChatPinned(threadId: string, pinned: boolean): Promise<boolean> {
+    const [ok] = await this._callAsync(
+      'SetChatPinned',
+      new GLib.Variant('(sb)', [threadId, pinned])
+    );
+    return Boolean(ok);
+  }
+
+  async getChatThreadMessages(
+    threadId: string,
+    beforeIndex = -1,
+    limit = 50
+  ): Promise<{
+    thread_id: string;
+    messages: ChatMessage[];
+    start_index: number;
+    end_index: number;
+    total_count: number;
+    has_more: boolean;
+  }> {
+    const [raw] = await this._callAsync(
+      'GetChatThreadMessages',
+      new GLib.Variant('(siu)', [threadId, beforeIndex, limit])
+    );
+    return JSON.parse(raw || '{}');
+  }
+
   async getAgentDriver(): Promise<{ active: string; available: string[] }> {
     const [active, available] = await this._callAsync('GetAgentDriver', null);
     return { active: String(active), available: Array.from(available || []).map(String) };
@@ -275,7 +452,10 @@ export class DaemonClient {
       id: string;
       title: string;
       updated_at: number;
+      last_used_at?: number;
       updated_label: string;
+      pinned?: boolean;
+      expires_in_days?: number | null;
       driver: string;
       model: string;
       has_backend_session: boolean;
@@ -284,6 +464,10 @@ export class DaemonClient {
       window_contexts?: WindowContextEntry[];
       has_custom_instructions?: boolean;
       instructions?: ChatThreadInstructions;
+      runtime_state?: string;
+      unread?: boolean;
+      has_pending_question?: boolean;
+      queued_count?: number;
       preview: string;
     }>;
   }> {
@@ -294,12 +478,14 @@ export class DaemonClient {
   async getChatThread(threadId = ''): Promise<{
     id: string;
     title: string;
+    pinned?: boolean;
     driver: string;
     model: string;
     backend_session_id: string;
-    messages: Array<{ role: string; text: string; timestamp?: string; meta?: Record<string, string> }>;
+    messages: ChatMessage[];
     window_contexts?: WindowContextEntry[];
     instructions?: ChatThreadInstructions;
+    runtime?: ThreadRuntimeState;
   }> {
     const [raw] = await this._callAsync('GetChatThread', new GLib.Variant('(s)', [threadId]));
     return JSON.parse(raw);
@@ -308,12 +494,14 @@ export class DaemonClient {
   async createChatThread(): Promise<{
     id: string;
     title: string;
+    pinned?: boolean;
     driver: string;
     model: string;
     backend_session_id: string;
-    messages: Array<{ role: string; text: string; timestamp?: string; meta?: Record<string, string> }>;
+    messages: ChatMessage[];
     window_contexts?: WindowContextEntry[];
     instructions?: ChatThreadInstructions;
+    runtime?: ThreadRuntimeState;
   }> {
     const [raw] = await this._callAsync('CreateChatThread', null);
     return JSON.parse(raw);
@@ -322,12 +510,14 @@ export class DaemonClient {
   async selectChatThread(threadId: string): Promise<{
     id: string;
     title: string;
+    pinned?: boolean;
     driver: string;
     model: string;
     backend_session_id: string;
-    messages: Array<{ role: string; text: string; timestamp?: string; meta?: Record<string, string> }>;
+    messages: ChatMessage[];
     window_contexts?: WindowContextEntry[];
     instructions?: ChatThreadInstructions;
+    runtime?: ThreadRuntimeState;
   }> {
     const [raw] = await this._callAsync('SelectChatThread', new GLib.Variant('(s)', [threadId]));
     return JSON.parse(raw);
@@ -512,6 +702,11 @@ export class DaemonClient {
 
   async setBoostState(active: boolean, paused: boolean): Promise<boolean> {
     const [ok] = await this._callAsync('SetBoostState', new GLib.Variant('(bb)', [active, paused]));
+    return Boolean(ok);
+  }
+
+  async setSessionLocked(locked: boolean): Promise<boolean> {
+    const [ok] = await this._callAsync('SetSessionLocked', new GLib.Variant('(b)', [locked]), 3000);
     return Boolean(ok);
   }
 }
